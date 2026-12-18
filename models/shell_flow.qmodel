@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc">
+
+<package name="SmHub">
+
+<class name="ShellFlowCtx">
+
+    <attribute name="dirty" type="bool" visibility="private"/>
+
+    <attribute name="effects" type="Vec&lt;ShellEffect>" visibility="private"/>
+
+    <attribute name="has_document" type="bool" visibility="private"/>
+
+<statechart evt="ShellEvt">
+    <initial target="no_document"/>
+
+<state name="no_document">
+    <tran trig="NEW_MODEL">
+    <action><![CDATA[
+me.effects.push(ShellEffect::ShowNewDialog);
+    ]]></action>
+    </tran>
+    <tran trig="OPEN_MODEL">
+    <action><![CDATA[
+me.effects.push(ShellEffect::ShowOpenDialog);
+    ]]></action>
+    </tran>
+    <tran trig="DOCUMENT_OPENED" target="document_open">
+    <action><![CDATA[
+me.has_document = true;
+me.dirty = false;
+    ]]></action>
+    </tran>
+</state>
+
+<state name="document_open">
+    <entry><![CDATA[
+sdf
+    ]]></entry>
+    <initial target="clean"/>
+    <tran trig="OPEN_MODEL">
+    <action><![CDATA[
+me.effects.push(ShellEffect::ShowOpenDialog);
+    ]]></action>
+    </tran>
+    <tran trig="SAVE">
+    <action><![CDATA[
+me.effects.push(ShellEffect::SaveDocument);
+    ]]></action>
+    </tran>
+    <tran trig="SAVE_AS">
+    <action><![CDATA[
+me.effects.push(ShellEffect::ShowSaveAsDialog);
+    ]]></action>
+    </tran>
+    <tran trig="GENERATE">
+    <action><![CDATA[
+me.effects.push(ShellEffect::Generate);
+    ]]></action>
+    </tran>
+    <tran trig="SAVED" target="clean">
+    <action><![CDATA[
+me.dirty = false;
+    ]]></action>
+    </tran>
+    <tran trig="SAVE_AS_DONE" target="clean">
+    <action><![CDATA[
+me.dirty = false;
+    ]]></action>
+    </tran>
+    <tran trig="DOCUMENT_OPENED" target="clean">
+    <action><![CDATA[
+me.has_document = true;
+me.dirty = false;
+    ]]></action>
+    </tran>
+    <tran trig="CLOSE_DOCUMENT">
+    <choice target="no_document">
+    <guard><![CDATA[
+!me.dirty
+    ]]></guard>
+    <action><![CDATA[
+me.has_document = false;
+    ]]></action>
+    </choice>
+    <else>
+    <action><![CDATA[
+me.effects.push(ShellEffect::ShowDiscardConfirm);
+    ]]></action>
+    </else>
+    </tran>
+    <tran trig="DISCARD_DOCUMENT" target="no_document">
+    <action><![CDATA[
+me.has_document = false;
+me.dirty = false;
+    ]]></action>
+    </tran>
+</state>
+
+<state name="clean" super="document_open">
+    <tran trig="EDIT" target="dirty">
+    <action><![CDATA[
+me.dirty = true;
+    ]]></action>
+    </tran>
+</state>
+
+<state name="dirty" super="document_open">
+    <tran trig="EDIT"/>
+</state>
+</statechart>
+</class>
+</package>
+
+<file path="../crates/app/src/machines/generated/shell_flow.rs">
+    <text><![CDATA[
+#![allow(non_snake_case, non_upper_case_globals, non_camel_case_types, unused_variables)]
+
+use rs_hsm_::{Hsm, HsmStateRet, HsmTrait, SM_HSM_TOP, SM_State, StateRef};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellEvt {
+    NEW_MODEL_SIG,
+    OPEN_MODEL_SIG,
+    DOCUMENT_OPENED_SIG,
+    SAVE_SIG,
+    SAVE_AS_SIG,
+    SAVE_AS_DONE_SIG,
+    SAVED_SIG,
+    EDIT_SIG,
+    GENERATE_SIG,
+    CLOSE_DOCUMENT_SIG,
+    DISCARD_DOCUMENT_SIG,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellEffect {
+    ShowNewDialog,
+    ShowOpenDialog,
+    ShowSaveAsDialog,
+    ShowDiscardConfirm,
+    SaveDocument,
+    Generate,
+}
+
+$declare_ao${SmHub::ShellFlowCtx}
+
+pub struct ShellFlow {
+    hsm: Hsm<ShellFlowCtx>,
+    ctx: ShellFlowCtx,
+}
+
+impl ShellFlow {
+    pub fn new() -> Self {
+        let mut ctx = ShellFlowCtx {
+            has_document: false,
+            dirty: false,
+            effects: Vec::new(),
+        };
+        let hsm = Hsm::<ShellFlowCtx>::init(&mut ctx);
+        Self { hsm, ctx }
+    }
+
+    pub fn dispatch(&mut self, event: &ShellEvt) -> Vec<ShellEffect> {
+        self.hsm.dispatch(&mut self.ctx, event);
+        std::mem::take(&mut self.ctx.effects)
+    }
+
+    pub fn has_document(&self) -> bool {
+        self.ctx.has_document
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.ctx.dirty
+    }
+}
+
+$define_sm${SmHub::ShellFlowCtx}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_save_edit_close_flow() {
+        let mut flow = ShellFlow::new();
+        assert!(!flow.has_document());
+        assert!(!flow.dirty());
+
+        assert_eq!(flow.dispatch(&ShellEvt::NEW_MODEL_SIG), vec![ShellEffect::ShowNewDialog]);
+        assert_eq!(flow.dispatch(&ShellEvt::DOCUMENT_OPENED_SIG), vec![]);
+        assert!(flow.has_document());
+        assert!(!flow.dirty());
+
+        assert_eq!(flow.dispatch(&ShellEvt::SAVE_SIG), vec![ShellEffect::SaveDocument]);
+        assert_eq!(flow.dispatch(&ShellEvt::EDIT_SIG), vec![]);
+        assert!(flow.dirty());
+        assert_eq!(flow.dispatch(&ShellEvt::EDIT_SIG), vec![]);
+        assert_eq!(flow.dispatch(&ShellEvt::SAVED_SIG), vec![]);
+        assert!(!flow.dirty());
+
+        assert_eq!(flow.dispatch(&ShellEvt::EDIT_SIG), vec![]);
+        assert!(flow.dirty());
+        assert_eq!(flow.dispatch(&ShellEvt::CLOSE_DOCUMENT_SIG), vec![ShellEffect::ShowDiscardConfirm]);
+        assert!(flow.has_document());
+        assert_eq!(flow.dispatch(&ShellEvt::DISCARD_DOCUMENT_SIG), vec![]);
+        assert!(!flow.has_document());
+        assert!(!flow.dirty());
+    }
+
+    #[test]
+    fn clean_close_skips_confirm() {
+        let mut flow = ShellFlow::new();
+        flow.dispatch(&ShellEvt::DOCUMENT_OPENED_SIG);
+        assert_eq!(flow.dispatch(&ShellEvt::CLOSE_DOCUMENT_SIG), vec![]);
+        assert!(!flow.has_document());
+    }
+
+    #[test]
+    fn no_document_ignores_document_events() {
+        let mut flow = ShellFlow::new();
+        assert_eq!(flow.dispatch(&ShellEvt::SAVE_SIG), vec![]);
+        assert_eq!(flow.dispatch(&ShellEvt::CLOSE_DOCUMENT_SIG), vec![]);
+        assert!(!flow.has_document());
+    }
+}
+    ]]></text>
+</file>
+
+</model>

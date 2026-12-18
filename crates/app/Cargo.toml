@@ -1,0 +1,16 @@
+[package]
+name = "sm_hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qmodel-core = { path = "../qmodel-core" }
+rs_hsm_ = { path = "../../../rs_hsm_" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+

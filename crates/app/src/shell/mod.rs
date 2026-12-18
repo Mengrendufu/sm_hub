@@ -1,0 +1,2906 @@
+use gpui_kit::base::actions::{Cancel, Confirm};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, WindowExt as _, v_flex};
+use gpui_kit::*;
+use qmodel_core::check;
+use qmodel_core::layout;
+use qmodel_core::ops;
+use qmodel_core::xml::{self, Doc, Problem, Severity};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+mod memory;
+use memory::{DEFAULT_LANGUAGE, ModelMemory, model_key};
+
+use crate::components::explorer_pane::{ExplorerContent, ExplorerEvent, ExplorerPane, NodeKind, TreeNode};
+use crate::components::inspector_pane::{InspectorEvent, InspectorOp, InspectorPane, SelectionInfo};
+use crate::components::status_bar::StatusBar;
+use crate::components::toolbar::{Toolbar, ToolbarEvent, ToolbarProps};
+use crate::components::window_space::{WindowSpace, WindowSpaceEvent};
+use crate::machines::shell_flow::{ShellEffect, ShellEvt, ShellFlow};
+
+enum SelectionAfter {
+    Keep,
+    Clear,
+    Find {
+        tag: String,
+        name: String,
+        cls: Option<String>,
+    },
+    Exact(Option<String>),
+}
+
+struct OpenDoc {
+    name: String,
+    path: PathBuf,
+    path_display: String,
+    text: String,
+    doc: Doc,
+    problems: Vec<Problem>,
+    folded: HashSet<String>,
+    language: String,
+    undo_stack: Vec<String>,
+    redo_stack: Vec<String>,
+}
+
+impl OpenDoc {
+    fn reparse(&mut self) {
+        if let Ok(doc) = xml::parse(&self.text) {
+            self.doc = doc;
+            self.problems = check::check(&self.text);
+        }
+    }
+
+    fn file_paths(&self) -> Vec<String> {
+        xml::kids(&self.doc, self.doc.root, "file")
+            .into_iter()
+            .filter_map(|f| xml::attr(&self.doc, f, "path").map(String::from))
+            .collect()
+    }
+
+    fn template_for(&self, path: &str) -> Option<String> {
+        xml::kids(&self.doc, self.doc.root, "file")
+            .into_iter()
+            .find(|&f| xml::attr(&self.doc, f, "path") == Some(path))
+            .map(|f| xml::block_text(&self.doc, f, "text").unwrap_or_default())
+    }
+
+    fn first_error(&self) -> Option<String> {
+        self.problems
+            .iter()
+            .find(|p| p.sev == Severity::Error)
+            .map(|p| format!("line {}: {}", p.line, p.msg))
+    }
+}
+
+pub struct Workspace {
+    shell: ShellFlow,
+    doc: Option<OpenDoc>,
+    selection: Option<String>,
+    status: String,
+    error: Option<String>,
+    /// Forward-looking model-bound preferences (language currently).
+    memory: ModelMemory,
+    toolbar: Entity<Toolbar>,
+    explorer: Entity<ExplorerPane>,
+    window_space: Entity<WindowSpace>,
+    inspector: Entity<InspectorPane>,
+    status_bar: Entity<StatusBar>,
+    focus_handle: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+fn dialog_cancel(window: &mut Window, cx: &mut App) {
+    window.dispatch_action(Box::new(Cancel), cx);
+}
+
+fn dialog_confirm(window: &mut Window, cx: &mut App) {
+    window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
+}
+
+fn is_model_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    match cs.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn new_model_template(class_name: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc">
+
+<package name="SMs">
+
+<class name="{}">
+
+<statechart>
+    <initial target="idle"/>
+
+<state name="idle"/>
+</statechart>
+</class>
+</package>
+
+</model>
+"#,
+        class_name
+    )
+}
+
+struct SmInfo {
+    id: String,
+    class_node: usize,
+    statechart_node: usize,
+    title: String,
+}
+
+fn sm_title(doc: &Doc, class_node: usize, statechart_node: usize) -> String {
+    let class_name = xml::attr(doc, class_node, "name").unwrap_or("?");
+    match xml::attr(doc, statechart_node, "evt")
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        Some(evt) => format!("SM — {} ({})", class_name, evt),
+        None => format!("SM — {}", class_name),
+    }
+}
+
+/// All state machines (`<statechart>` children) in document order.
+fn sm_infos(doc: &Doc) -> Vec<SmInfo> {
+    let mut out = Vec::new();
+    for c in 0..doc.nodes.len() {
+        if doc.nodes[c].tag != "class" {
+            continue;
+        }
+        if let Some(sc) = xml::kids(doc, c, "statechart").into_iter().next() {
+            out.push(SmInfo {
+                id: layout::node_key(doc, sc),
+                class_node: c,
+                statechart_node: sc,
+                title: sm_title(doc, c, sc),
+            });
+        }
+    }
+    out
+}
+
+/// Find the enclosing `<statechart>` for a node and return its SM window id and title.
+fn sm_info_for_node(doc: &Doc, node: usize) -> Option<(String, String)> {
+    let mut cur = Some(node);
+    while let Some(i) = cur {
+        if doc.nodes[i].tag == "statechart" {
+            let mut cls = Some(i);
+            while let Some(ci) = cls {
+                if doc.nodes[ci].tag == "class" {
+                    let first = xml::kids(doc, ci, "statechart").into_iter().next();
+                    if first == Some(i) {
+                        return Some((layout::node_key(doc, i), sm_title(doc, ci, i)));
+                    }
+                    return None;
+                }
+                cls = doc.nodes[ci].parent;
+            }
+        }
+        cur = doc.nodes[i].parent;
+    }
+    None
+}
+
+fn ancestor_class_name(doc: &Doc, node: usize) -> Option<String> {
+    let mut cur = Some(node);
+    while let Some(i) = cur {
+        let n = &doc.nodes[i];
+        if n.tag == "class" {
+            return xml::attr(doc, i, "name").map(String::from);
+        }
+        cur = n.parent;
+    }
+    None
+}
+
+fn find_node_by_key(doc: &Doc, key: &str) -> Option<usize> {
+    let lay = layout::layout(doc, &HashSet::new(), false, false);
+    lay.rows.iter().find(|r| r.key == key).map(|r| r.node)
+}
+
+fn find_key_for_element(
+    doc: &Doc,
+    tag: &str,
+    name: &str,
+    class_name: Option<&str>,
+) -> Option<String> {
+    let lay = layout::layout(doc, &HashSet::new(), false, false);
+    lay.rows
+        .iter()
+        .find(|r| {
+            let n = &doc.nodes[r.node];
+            n.tag == tag
+                && xml::attr(doc, r.node, "name") == Some(name)
+                && class_name
+                    .map(|c| ancestor_class_name(doc, r.node).as_deref() == Some(c))
+                    .unwrap_or(true)
+        })
+        .map(|r| r.key.clone())
+}
+
+fn node_block_text(doc: &Doc, node: usize) -> String {
+    doc.nodes[node]
+        .lines
+        .as_ref()
+        .map(|l| l.join("\n"))
+        .unwrap_or_default()
+}
+
+fn class_node_by_name(doc: &Doc, cls: &str) -> Option<usize> {
+    (0..doc.nodes.len())
+        .find(|&i| doc.nodes[i].tag == "class" && xml::attr(doc, i, "name") == Some(cls))
+}
+
+fn class_state_names(doc: &Doc, cls: &str) -> Vec<String> {
+    let Some(cn) = class_node_by_name(doc, cls) else {
+        return Vec::new();
+    };
+    xml::kids(doc, cn, "statechart")
+        .into_iter()
+        .flat_map(|m| xml::kids(doc, m, "state"))
+        .filter_map(|s| xml::attr(doc, s, "name").map(String::from))
+        .collect()
+}
+
+fn state_descendants(doc: &Doc, cls: &str, root_name: &str) -> Vec<String> {
+    let Some(cn) = class_node_by_name(doc, cls) else {
+        return Vec::new();
+    };
+    let mut sups: Vec<(String, Option<String>)> = Vec::new();
+    for sc in xml::kids(doc, cn, "statechart") {
+        for s in xml::kids(doc, sc, "state") {
+            if let Some(n) = xml::attr(doc, s, "name") {
+                sups.push((n.to_string(), xml::attr(doc, s, "super").map(String::from)));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (name, _) in &sups {
+        let mut cur = sups.iter().find(|(n, _)| n == name).and_then(|(_, p)| p.clone());
+        let mut depth = 0usize;
+        while let Some(p) = cur {
+            if p == root_name {
+                out.push(name.clone());
+                break;
+            }
+            depth += 1;
+            if depth > sups.len() + 2 {
+                break;
+            }
+            cur = sups
+                .iter()
+                .find(|(n, _)| *n == p)
+                .and_then(|(_, pp)| pp.clone());
+        }
+    }
+    out
+}
+
+fn state_target_options(doc: &Doc, cls: &str) -> Vec<String> {
+    let Some(cn) = class_node_by_name(doc, cls) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for sc in xml::kids(doc, cn, "statechart") {
+        for s in xml::kids(doc, sc, "state") {
+            let Some(name) = xml::attr(doc, s, "name") else {
+                continue;
+            };
+            if !xml::kids(doc, s, "history").is_empty() {
+                out.push(format!("{} (via history)", name));
+            }
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn owner_state_node(doc: &Doc, node: usize) -> Option<usize> {
+    let mut cur = Some(node);
+    while let Some(i) = cur {
+        if doc.nodes[i].tag == "state" {
+            return Some(i);
+        }
+        cur = doc.nodes[i].parent;
+    }
+    None
+}
+
+fn hsm_selection_info(doc: &Doc, key: &str) -> Option<SelectionInfo> {
+    let node = find_node_by_key(doc, key)?;
+    let n = &doc.nodes[node];
+    let tag = n.tag.clone();
+    let line = n.line;
+    let name = xml::attr(doc, node, "name").unwrap_or("").to_string();
+    let cls = ancestor_class_name(doc, node).unwrap_or_default();
+    let owner_state = owner_state_node(doc, node);
+    let owner_state_name = owner_state
+        .and_then(|s| xml::attr(doc, s, "name").map(String::from))
+        .unwrap_or_default();
+    let all_states = class_state_names(doc, &cls);
+    let state_targets = state_target_options(doc, &cls);
+
+    let mut info = SelectionInfo {
+        id: key.to_string(),
+        tag: tag.clone(),
+        name: name.clone(),
+        cls: cls.clone(),
+        state_name: owner_state_name.clone(),
+        line,
+        trig: xml::attr(doc, node, "trig").unwrap_or("").to_string(),
+        target: xml::attr(doc, node, "target").unwrap_or("").to_string(),
+        via: xml::attr(doc, node, "via").unwrap_or("").to_string(),
+        type_name: xml::attr(doc, node, "type").unwrap_or("").to_string(),
+        evt_type: xml::attr(doc, node, "evt").unwrap_or("").to_string(),
+        state_target_options: state_targets,
+        ..Default::default()
+    };
+
+    match tag.as_str() {
+        "state" => {
+            info.editable_name = true;
+            info.state_name = name.clone();
+            info.super_name = xml::attr(doc, node, "super").unwrap_or("").to_string();
+            let descendants = state_descendants(doc, &cls, &name);
+            let mut supers = vec!["(top-level)".to_string()];
+            for s in &all_states {
+                if s != &name && !descendants.contains(s) {
+                    supers.push(s.clone());
+                }
+            }
+            info.super_options = supers;
+            info.prologue = xml::block_text(doc, node, "prologue").unwrap_or_default();
+            info.entry = xml::block_text(doc, node, "entry").unwrap_or_default();
+            info.exit = xml::block_text(doc, node, "exit").unwrap_or_default();
+            if let Some(h) = xml::kids(doc, node, "history").into_iter().next() {
+                info.history_type = xml::attr(doc, h, "type").unwrap_or("shallow").to_string();
+            }
+            if let Some(i) = xml::kids(doc, node, "initial").into_iter().next() {
+                info.has_initial = true;
+                info.initial_target = xml::attr(doc, i, "target").unwrap_or("").to_string();
+            }
+            info.initial_targets = descendants;
+            info.title = format!("state {}", name);
+        }
+        "tran" => {
+            info.title = format!("tran {}", info.trig);
+            info.action = xml::block_text(doc, node, "action").unwrap_or_default();
+            info.has_choices = doc.nodes[node]
+                .children
+                .iter()
+                .any(|&c| matches!(doc.nodes[c].tag.as_str(), "choice" | "else"));
+            info.child_has_choice = doc.nodes[node]
+                .children
+                .iter()
+                .any(|&c| doc.nodes[c].tag == "choice");
+            info.child_has_else = doc.nodes[node]
+                .children
+                .iter()
+                .any(|&c| doc.nodes[c].tag == "else");
+            if let Some(st) = owner_state {
+                let ts = xml::kids(doc, st, "tran");
+                info.tran_index = ts.iter().position(|&t| t == node).unwrap_or(0);
+                let trig = xml::attr(doc, node, "trig");
+                info.nth = ts
+                    .iter()
+                    .copied()
+                    .filter(|&t| xml::attr(doc, t, "trig") == trig)
+                    .position(|t| t == node)
+                    .unwrap_or(0);
+            }
+        }
+        "choice" | "else" => {
+            info.guard = xml::block_text(doc, node, "guard").unwrap_or_default();
+            info.action = xml::block_text(doc, node, "action").unwrap_or_default();
+            info.has_choices = doc.nodes[node]
+                .children
+                .iter()
+                .any(|&c| matches!(doc.nodes[c].tag.as_str(), "choice" | "else"));
+            info.child_has_choice = doc.nodes[node]
+                .children
+                .iter()
+                .any(|&c| doc.nodes[c].tag == "choice");
+            info.child_has_else = doc.nodes[node]
+                .children
+                .iter()
+                .any(|&c| doc.nodes[c].tag == "else");
+            let role = if let Some(p) = doc.nodes[node].parent {
+                let branches: Vec<usize> = doc.nodes[p]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| matches!(doc.nodes[c].tag.as_str(), "choice" | "else"))
+                    .collect();
+                let idx = branches.iter().position(|&b| b == node).unwrap_or(0);
+                if tag == "else" {
+                    "else".to_string()
+                } else if idx == 0 {
+                    "if".to_string()
+                } else {
+                    "else if".to_string()
+                }
+            } else {
+                tag.clone()
+            };
+            info.branch_role = role.clone();
+            info.title = format!("{} segment", role);
+        }
+        "initial" | "history" => {
+            if owner_state_name.is_empty() {
+                info.initial_targets = all_states.clone();
+            } else {
+                info.initial_targets = state_descendants(doc, &cls, &owner_state_name);
+            }
+            info.action = xml::block_text(doc, node, "action").unwrap_or_default();
+            if tag == "history" {
+                info.history_type = xml::attr(doc, node, "type")
+                    .unwrap_or("shallow")
+                    .to_string();
+                info.title = format!(
+                    "history {}",
+                    if info.history_type == "deep" { "H*" } else { "H" }
+                );
+            } else {
+                info.title = format!("initial -> {}", info.target);
+            }
+        }
+        "entry" | "exit" => {
+            let content = node_block_text(doc, node);
+            if tag == "entry" {
+                info.entry = content;
+            } else {
+                info.exit = content;
+            }
+            info.title = format!("{} of {}", tag, info.state_name);
+        }
+        "attribute" | "operation" => {
+            info.editable_name = true;
+            info.title = format!("{} {}", tag, name);
+        }
+        "class" | "package" => {
+            info.editable_name = true;
+            info.title = format!("{} {}", tag, name);
+        }
+        "statechart" => {
+            info.title = "SM (statechart)".to_string();
+            info.initial_targets = all_states.clone();
+            if let Some(i) = xml::kids(doc, node, "initial").into_iter().next() {
+                info.has_initial = true;
+                info.initial_target = xml::attr(doc, i, "target").unwrap_or("").to_string();
+            }
+        }
+        "model" => {
+            info.title = "model".to_string();
+        }
+        "file" => {
+            let path = xml::attr(doc, node, "path").unwrap_or("").to_string();
+            info.name = path.clone();
+            info.title = format!("file {}", path);
+        }
+        other => {
+            info.title = if name.is_empty() {
+                other.to_string()
+            } else {
+                format!("{} {}", other, name)
+            };
+        }
+    }
+    Some(info)
+}
+
+fn model_outline(doc: &Doc) -> Vec<TreeNode> {
+    let lay = layout::layout(doc, &HashSet::new(), false, false);
+    let mut keys: HashMap<usize, String> = HashMap::new();
+    for row in &lay.rows {
+        keys.entry(row.node).or_insert_with(|| row.key.clone());
+    }
+    fn type_or(doc: &Doc, node: usize, fallback: &str) -> String {
+        xml::attr(doc, node, "type")
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| fallback.to_string())
+    }
+    fn member_node(doc: &Doc, key: String, child: usize) -> TreeNode {
+        let name = xml::attr(doc, child, "name").unwrap_or("?").to_string();
+        match doc.nodes[child].tag.as_str() {
+            "attribute" => TreeNode::typed(
+                key,
+                NodeKind::Attribute,
+                name,
+                type_or(doc, child, "attribute"),
+                vec![],
+            ),
+            _ => TreeNode::typed(
+                key,
+                NodeKind::Operation,
+                name,
+                type_or(doc, child, "operation"),
+                vec![],
+            ),
+        }
+    }
+    fn walk_package(
+        doc: &Doc,
+        keys: &HashMap<usize, String>,
+        node: usize,
+    ) -> Vec<TreeNode> {
+        let key_of = |n: usize| {
+            keys.get(&n)
+                .cloned()
+                .unwrap_or_else(|| layout::node_key(doc, n))
+        };
+        let mut out = Vec::new();
+        for &c in &doc.nodes[node].children {
+            match doc.nodes[c].tag.as_str() {
+                "package" => {
+                    let name = xml::attr(doc, c, "name").unwrap_or("?").to_string();
+                    let children = walk_package(doc, keys, c);
+                    out.push(TreeNode::typed(
+                        key_of(c),
+                        NodeKind::Package,
+                        name,
+                        "package",
+                        children,
+                    ));
+                }
+                "attribute" | "operation" => {
+                    out.push(member_node(doc, key_of(c), c));
+                }
+                "class" => {
+                    let mut children = Vec::new();
+                    for &child in &doc.nodes[c].children {
+                        match doc.nodes[child].tag.as_str() {
+                            "attribute" | "operation" => {
+                                children.push(member_node(doc, key_of(child), child));
+                            }
+                            "statechart" => {
+                                if xml::kids(doc, c, "statechart").first() != Some(&child) {
+                                    continue;
+                                }
+                                let meta = xml::attr(doc, child, "evt")
+                                    .filter(|e| !e.is_empty())
+                                    .unwrap_or("statechart")
+                                    .to_string();
+                                children.push(TreeNode::typed(
+                                    key_of(child),
+                                    NodeKind::Statechart,
+                                    "SM",
+                                    meta,
+                                    vec![],
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let name = xml::attr(doc, c, "name").unwrap_or("?").to_string();
+                    out.push(TreeNode::typed(
+                        key_of(c),
+                        NodeKind::Class,
+                        name,
+                        "class",
+                        children,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    walk_package(doc, &keys, doc.root)
+}
+
+fn insert_dir_path(nodes: &mut Vec<TreeNode>, segs: &[&str], acc: &str) {
+    let Some((first, rest)) = segs.split_first() else {
+        return;
+    };
+    let dir_id = format!("dir:{}{}/", acc, first);
+    let child_acc = format!("{}{}/", acc, first);
+    if let Some(idx) = nodes.iter().position(|node| node.id == dir_id) {
+        if !rest.is_empty() {
+            insert_dir_path(&mut nodes[idx].children, rest, &child_acc);
+        }
+        return;
+    }
+    let mut children = Vec::new();
+    if !rest.is_empty() {
+        insert_dir_path(&mut children, rest, &child_acc);
+    }
+    nodes.push(TreeNode::branch(dir_id, *first, children));
+}
+
+fn insert_file_path(nodes: &mut Vec<TreeNode>, segs: &[&str], acc: &str) {
+    let Some((first, rest)) = segs.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        let full = if acc.is_empty() {
+            first.to_string()
+        } else {
+            format!("{}{}", acc, first)
+        };
+        nodes.push(TreeNode::leaf(format!("file:{}", full), *first));
+        return;
+    }
+    let dir_id = format!("dir:{}{}/", acc, first);
+    let child_acc = format!("{}{}/", acc, first);
+    if let Some(idx) = nodes.iter().position(|node| node.id == dir_id) {
+        insert_file_path(&mut nodes[idx].children, rest, &child_acc);
+        return;
+    }
+    let mut children = Vec::new();
+    insert_file_path(&mut children, rest, &child_acc);
+    nodes.push(TreeNode::branch(dir_id, *first, children));
+}
+
+fn build_file_tree(paths: &[String]) -> Vec<TreeNode> {
+    let mut nodes: Vec<TreeNode> = Vec::new();
+    for path in paths {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        if path.ends_with('/') {
+            insert_dir_path(&mut nodes, &segs, "");
+        } else {
+            insert_file_path(&mut nodes, &segs, "");
+        }
+    }
+    nodes
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let shell = ShellFlow::new();
+        let toolbar = cx.new(|cx| Toolbar::new(window, cx));
+        let explorer = cx.new(|_| ExplorerPane::new());
+        let window_space = cx.new(|cx| WindowSpace::new(window, cx));
+        let inspector = cx.new(|cx| InspectorPane::new(window, cx));
+        let status_bar = cx.new(|_| StatusBar::new());
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &toolbar,
+            window,
+            |this, _, event: &ToolbarEvent, window, cx| {
+                this.on_toolbar(event.clone(), window, cx);
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &explorer,
+            window,
+            |this, _, event: &ExplorerEvent, window, cx| match event {
+                ExplorerEvent::Select { id, label } => {
+                    let id = id.clone();
+                    let label = label.clone();
+                    if let Some(path) = id.strip_prefix("file:") {
+                        let path = path.to_string();
+                        let content = this
+                            .doc
+                            .as_ref()
+                            .and_then(|doc| doc.template_for(&path))
+                            .unwrap_or_default();
+                        this.window_space.update(cx, |space, cx| {
+                            space.ensure_file_window(&path, &content, window, cx)
+                        });
+                        this.status = format!("outline: {}", label);
+                        this.error = None;
+                    } else {
+                        let sm = this.doc.as_ref().and_then(|doc| {
+                            find_node_by_key(&doc.doc, &id)
+                                .and_then(|node| sm_info_for_node(&doc.doc, node))
+                        });
+                        if let Some((sm_id, title)) = sm {
+                            this.window_space.update(cx, |space, cx| {
+                                space.ensure_sm_window(&sm_id, &title, cx)
+                            });
+                        }
+                    }
+                    this.select(id, window, cx);
+                }
+                ExplorerEvent::AddPackage { parent } => {
+                    let parent = parent.clone();
+                    this.open_new_package_dialog(parent, window, cx);
+                }
+                ExplorerEvent::AddClass { package } => {
+                    let package = package.clone();
+                    this.open_new_class_dialog(package, window, cx);
+                }
+                ExplorerEvent::AddAttribute { class } => {
+                    let class = class.clone();
+                    this.open_new_attribute_dialog(class, window, cx);
+                }
+                ExplorerEvent::AddFile { parent } => {
+                    let parent = parent.clone();
+                    this.open_generated_entry_dialog(parent, false, window, cx);
+                }
+                ExplorerEvent::AddFolder { parent } => {
+                    let parent = parent.clone();
+                    this.open_generated_entry_dialog(parent, true, window, cx);
+                }
+                ExplorerEvent::Delete { target } => {
+                    let target = target.clone();
+                    this.delete_generated_entry(&target, window, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &window_space,
+            window,
+            |this, _, event: &WindowSpaceEvent, window, cx| match event {
+                WindowSpaceEvent::Select(id) => this.select(id.clone(), window, cx),
+                WindowSpaceEvent::ToggleFold(key) => {
+                    if let Some(doc) = this.doc.as_mut() {
+                        if !doc.folded.remove(key) {
+                            doc.folded.insert(key.clone());
+                        }
+                    }
+                    this.refresh_ui(window, cx);
+                    cx.notify();
+                }
+                WindowSpaceEvent::Delete(key) => {
+                    let key = key.clone();
+                    this.delete_hsm_by_key(&key, window, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &inspector,
+            window,
+            |this, _, event: &InspectorEvent, window, cx| {
+                let InspectorEvent::Op(op) = event;
+                this.apply_inspector_op(op.clone(), window, cx);
+            },
+        ));
+
+        let mut ws = Self {
+            shell,
+            doc: None,
+            selection: None,
+            status: "ready".to_string(),
+            error: None,
+            memory: ModelMemory::default(),
+            toolbar,
+            explorer,
+            window_space,
+            inspector,
+            status_bar,
+            focus_handle,
+            _subs: subs,
+        };
+        ws.refresh_ui(window, cx);
+        ws
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+
+        // Dialogs own Enter/Escape while open.
+        if window.has_active_dialog(cx) {
+            return;
+        }
+
+        if ctrl {
+            let action = if !shift && key.eq_ignore_ascii_case("n") {
+                Some(ToolbarEvent::NewModel)
+            } else if !shift && key.eq_ignore_ascii_case("o") {
+                Some(ToolbarEvent::OpenModel)
+            } else if shift && key.eq_ignore_ascii_case("s") {
+                Some(ToolbarEvent::SaveAs)
+            } else if !shift && key.eq_ignore_ascii_case("s") {
+                Some(ToolbarEvent::Save)
+            } else if !shift && key.eq_ignore_ascii_case("w") {
+                Some(ToolbarEvent::CloseDocument)
+            } else if shift && key.eq_ignore_ascii_case("z") || !shift && key.eq_ignore_ascii_case("y") {
+                Some(ToolbarEvent::Redo)
+            } else if !shift && key.eq_ignore_ascii_case("z") {
+                Some(ToolbarEvent::Undo)
+            } else if !shift && key.eq_ignore_ascii_case("g") {
+                Some(ToolbarEvent::Generate)
+            } else {
+                None
+            };
+            if let Some(action) = action {
+                self.on_toolbar(action, window, cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+
+        if key == "escape" {
+            if self.selection.take().is_some() {
+                self.inspector
+                    .update(cx, |pane, cx| pane.set_target(None, window, cx));
+                self.status = "selection cleared".to_string();
+                self.error = None;
+                self.refresh_ui(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        if key == "delete" || key == "backspace" {
+            if let Some(sel) = self.selection.clone() {
+                if sel.starts_with("file:") || sel.starts_with("dir:") {
+                    self.delete_generated_entry(&sel, window, cx);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        if key == "enter" {
+            if let Some(sel) = self.selection.clone() {
+                if let Some(path) = sel.strip_prefix("file:") {
+                    let path = path.to_string();
+                    let content = self
+                        .doc
+                        .as_ref()
+                        .and_then(|doc| doc.template_for(&path))
+                        .unwrap_or_default();
+                    self.window_space.update(cx, |space, cx| {
+                        space.ensure_file_window(&path, &content, window, cx)
+                    });
+                    cx.notify();
+                } else {
+                    let sm = self.doc.as_ref().and_then(|doc| {
+                        find_node_by_key(&doc.doc, &sel)
+                            .and_then(|node| sm_info_for_node(&doc.doc, node))
+                    });
+                    if let Some((sm_id, title)) = sm {
+                        self.window_space.update(cx, |space, cx| {
+                            space.ensure_sm_window(&sm_id, &title, cx)
+                        });
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = match &self.doc {
+            Some(doc) => format!("{} — sm_hub", doc.name),
+            None => "sm_hub".to_string(),
+        };
+        window.set_window_title(&title);
+        let props = ToolbarProps {
+            has_document: self.doc.is_some(),
+            dirty: self.shell.dirty(),
+            can_undo: self
+                .doc
+                .as_ref()
+                .map(|doc| !doc.undo_stack.is_empty())
+                .unwrap_or(false),
+            can_redo: self
+                .doc
+                .as_ref()
+                .map(|doc| !doc.redo_stack.is_empty())
+                .unwrap_or(false),
+        };
+        let language = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.language.clone())
+            .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string());
+        self.toolbar.update(cx, |toolbar, cx| {
+            toolbar.set_props(props);
+            toolbar.set_language(&language, window, cx);
+        });
+
+        let selected = self.selection.clone();
+        let (hsm_doc, folded) = match &self.doc {
+            Some(doc) => (Some(doc.doc.clone()), doc.folded.clone()),
+            None => (None, HashSet::new()),
+        };
+        let sm_list = hsm_doc.as_ref().map(sm_infos).unwrap_or_default();
+        let scopes: HashMap<String, (usize, usize)> = sm_list
+            .iter()
+            .map(|info| {
+                (
+                    info.id.clone(),
+                    (info.class_node, info.statechart_node),
+                )
+            })
+            .collect();
+        self.window_space.update(cx, |space, cx| {
+            for (id, pane) in space.sm_views() {
+                let scope = scopes.get(&id).copied();
+                pane.update(cx, |pane, cx| {
+                    pane.set_view(
+                        hsm_doc.clone(),
+                        scope.map(|s| s.0),
+                        scope.map(|s| s.1),
+                        folded.clone(),
+                        selected.clone(),
+                    );
+                    cx.notify();
+                });
+            }
+            cx.notify();
+        });
+
+        let content = self.explorer_content();
+        self.explorer.update(cx, |explorer, cx| {
+            explorer.set_content(content, selected);
+            cx.notify();
+        });
+
+        let status = self.status.clone();
+        let error = self.error.clone();
+        self.status_bar.update(cx, |bar, cx| {
+            bar.set(status, error);
+            cx.notify();
+        });
+    }
+
+    fn explorer_content(&self) -> ExplorerContent {
+        let Some(doc) = &self.doc else {
+            return ExplorerContent::default();
+        };
+        let model = model_outline(&doc.doc);
+        let files = build_file_tree(&doc.file_paths());
+        ExplorerContent {
+            has_document: true,
+            model,
+            files,
+        }
+    }
+
+    fn dispatch_shell(&mut self, event: ShellEvt, window: &mut Window, cx: &mut Context<Self>) {
+        let effects = self.shell.dispatch(&event);
+        if !self.shell.has_document() && self.doc.is_some() {
+            self.doc = None;
+            self.selection = None;
+            self.status = "document closed".to_string();
+            self.error = None;
+            self.window_space
+                .update(cx, |space, cx| space.clear_windows(cx));
+            self.inspector
+                .update(cx, |pane, cx| pane.set_target(None, window, cx));
+        }
+        self.refresh_ui(window, cx);
+        self.run_effects(effects, window, cx);
+    }
+
+    fn run_effects(
+        &mut self,
+        effects: Vec<ShellEffect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for effect in effects {
+            match effect {
+                ShellEffect::ShowNewDialog => self.open_new_dialog(window, cx),
+                ShellEffect::ShowOpenDialog => self.open_open_dialog(window, cx),
+                ShellEffect::ShowSaveAsDialog => self.open_save_as_dialog(window, cx),
+                ShellEffect::ShowDiscardConfirm => self.open_discard_confirm(window, cx),
+                ShellEffect::SaveDocument => {
+                    let write = match &self.doc {
+                        Some(doc) => std::fs::write(&doc.path, &doc.text).map(|_| doc.name.clone()),
+                        None => Ok(String::new()),
+                    };
+                    match write {
+                        Ok(name) => {
+                            self.status = format!("saved {}", name);
+                            self.error = self.doc.as_ref().and_then(|d| d.first_error());
+                            self.dispatch_shell(ShellEvt::SAVED_SIG, window, cx);
+                        }
+                        Err(e) => {
+                            self.status = "save failed".to_string();
+                            self.error = Some(format!("save failed: {}", e));
+                            self.refresh_ui(window, cx);
+                        }
+                    }
+                }
+                ShellEffect::Generate => {
+                    let language = self
+                        .doc
+                        .as_ref()
+                        .map(|doc| doc.language.clone())
+                        .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string());
+                    self.status = format!("generated (mock): 1 file for {}", language);
+                    self.error = self.doc.as_ref().and_then(|d| d.first_error());
+                    self.refresh_ui(window, cx);
+                }
+            }
+        }
+    }
+
+    fn on_toolbar(&mut self, event: ToolbarEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ToolbarEvent::NewModel => self.dispatch_shell(ShellEvt::NEW_MODEL_SIG, window, cx),
+            ToolbarEvent::OpenModel => self.dispatch_shell(ShellEvt::OPEN_MODEL_SIG, window, cx),
+            ToolbarEvent::Save => {
+                // Ctrl+S / Save commits all pending Inspector field edits first, without
+                // reloading fields between ops (keeps remaining drafts and caret/scroll).
+                let pending = self.inspector.update(cx, |pane, cx| pane.pending_ops(cx));
+                if !pending.is_empty() {
+                    for op in pending {
+                        self.apply_inspector_op_ex(op, false, window, cx);
+                        if self.inspector.read(cx).mode() == "error" {
+                            return;
+                        }
+                    }
+                    let info = self.current_selection_info();
+                    self.inspector
+                        .update(cx, |pane, cx| pane.set_target(info, window, cx));
+                }
+                if self.shell.has_document() {
+                    self.dispatch_shell(ShellEvt::SAVE_SIG, window, cx);
+                }
+            }
+            ToolbarEvent::SaveAs => {
+                if self.shell.has_document() {
+                    self.dispatch_shell(ShellEvt::SAVE_AS_SIG, window, cx);
+                }
+            }
+            ToolbarEvent::CloseDocument => {
+                self.dispatch_shell(ShellEvt::CLOSE_DOCUMENT_SIG, window, cx)
+            }
+            ToolbarEvent::Undo => self.undo(window, cx),
+            ToolbarEvent::Redo => self.redo(window, cx),
+            ToolbarEvent::Generate => {
+                if self.shell.has_document() {
+                    self.dispatch_shell(ShellEvt::GENERATE_SIG, window, cx);
+                }
+            }
+            ToolbarEvent::LanguageChanged(lang) => {
+                if let Some(doc) = self.doc.as_mut() {
+                    doc.language = lang.clone();
+                    let key = model_key(&doc.path_display);
+                    let name = doc.name.clone();
+                    self.memory.remember_language(&key, &lang);
+                    self.status = format!("language: {} (bound to {})", lang, name);
+                } else {
+                    self.status = format!("language: {} (no model open)", lang);
+                }
+                self.error = None;
+                self.refresh_ui(window, cx);
+            }
+        }
+    }
+
+    fn selection_info_for_key(&self, id: &str) -> Option<SelectionInfo> {
+        let doc = self.doc.as_ref()?;
+        hsm_selection_info(&doc.doc, id)
+    }
+
+    fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        let info = self.selection_info_for_key(&id);
+        self.selection = Some(id);
+        self.inspector
+            .update(cx, |pane, cx| pane.set_target(info, window, cx));
+        self.refresh_ui(window, cx);
+    }
+
+    fn current_selection_info(&self) -> Option<SelectionInfo> {
+        let id = self.selection.as_ref()?;
+        self.selection_info_for_key(id)
+    }
+
+    fn inspector_fail(&mut self, msg: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.status = "operation failed".to_string();
+        self.error = Some(msg.to_string());
+        self.inspector
+            .update(cx, |pane, cx| pane.apply_failed(msg, cx));
+        self.refresh_ui(window, cx);
+    }
+
+    fn write_document_to_disk(&self) -> Result<(), String> {
+        let Some(doc) = self.doc.as_ref() else {
+            return Ok(());
+        };
+        std::fs::write(&doc.path, &doc.text).map_err(|e| format!("save failed: {}", e))
+    }
+
+    /// Persist after every successful model edit; on failure stay dirty and report.
+    fn commit_document_change(
+        &mut self,
+        status: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.write_document_to_disk() {
+            Ok(()) => {
+                self.status = format!("{} · saved", status);
+                self.error = self.doc.as_ref().and_then(|d| d.first_error());
+                self.dispatch_shell(ShellEvt::SAVED_SIG, window, cx);
+            }
+            Err(err) => {
+                self.status = status;
+                self.error = Some(err);
+                self.dispatch_shell(ShellEvt::EDIT_SIG, window, cx);
+            }
+        }
+    }
+
+    fn finish_inspector_op(
+        &mut self,
+        res: Result<Vec<ops::Edit>, ops::OpError>,
+        after: SelectionAfter,
+        status: String,
+        reload_fields: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edits = match res {
+            Ok(edits) => edits,
+            Err(err) => {
+                self.inspector_fail(&err.msg, window, cx);
+                return;
+            }
+        };
+        let Some(old_text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return;
+        };
+        if edits.is_empty() {
+            self.status = format!("{} (no change)", status);
+            self.error = self.doc.as_ref().and_then(|d| d.first_error());
+            if reload_fields {
+                let info = self.current_selection_info();
+                self.inspector
+                    .update(cx, |pane, cx| pane.set_target(info, window, cx));
+            }
+            self.refresh_ui(window, cx);
+            return;
+        }
+        let applied = match ops::apply(&old_text, &edits) {
+            Ok(applied) => applied,
+            Err(err) => {
+                self.inspector_fail(&err.msg, window, cx);
+                return;
+            }
+        };
+        if let Some(doc) = self.doc.as_mut() {
+            doc.undo_stack.push(old_text);
+            doc.redo_stack.clear();
+            doc.text = applied.text;
+            doc.reparse();
+        }
+        let new_sel = match after {
+            SelectionAfter::Clear => None,
+            SelectionAfter::Keep => self.selection.clone(),
+            SelectionAfter::Find { tag, name, cls } => self
+                .doc
+                .as_ref()
+                .and_then(|doc| find_key_for_element(&doc.doc, &tag, &name, cls.as_deref())),
+            SelectionAfter::Exact(id) => id,
+        };
+        self.selection = new_sel;
+        if reload_fields {
+            let info = self.current_selection_info();
+            self.inspector
+                .update(cx, |pane, cx| pane.set_target(info, window, cx));
+        }
+        self.commit_document_change(status, window, cx);
+    }
+
+    fn apply_inspector_op(
+        &mut self,
+        op: InspectorOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_inspector_op_ex(op, true, window, cx);
+    }
+
+    fn apply_inspector_op_ex(
+        &mut self,
+        op: InspectorOp,
+        reload_fields: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self.current_selection_info() else {
+            return;
+        };
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return;
+        };
+        let cls = if info.cls.is_empty() {
+            None
+        } else {
+            Some(info.cls.as_str())
+        };
+        let old_doc = xml::parse(&text).ok();
+        let res: Result<Vec<ops::Edit>, ops::OpError>;
+        let after: SelectionAfter;
+        let status: String;
+
+        match op {
+            InspectorOp::RenameName { new_name } => {
+                let new_name = new_name.trim().to_string();
+                if new_name.is_empty() {
+                    self.inspector_fail("name cannot be empty", window, cx);
+                    return;
+                }
+                if new_name == info.name {
+                    let info = self.current_selection_info();
+                    self.inspector
+                        .update(cx, |pane, cx| pane.set_target(info, window, cx));
+                    return;
+                }
+                status = format!("renamed {} -> {}", info.name, new_name);
+                after = match info.tag.as_str() {
+                    "state" => SelectionAfter::Find {
+                        tag: "state".to_string(),
+                        name: new_name.clone(),
+                        cls: Some(info.cls.clone()),
+                    },
+                    "class" => SelectionAfter::Find {
+                        tag: "class".to_string(),
+                        name: new_name.clone(),
+                        cls: None,
+                    },
+                    "package" => SelectionAfter::Find {
+                        tag: "package".to_string(),
+                        name: new_name.clone(),
+                        cls: None,
+                    },
+                    "attribute" | "operation" => SelectionAfter::Find {
+                        tag: info.tag.clone(),
+                        name: new_name.clone(),
+                        cls: Some(info.cls.clone()),
+                    },
+                    _ => SelectionAfter::Keep,
+                };
+                res = match info.tag.as_str() {
+                    "state" => ops::rename_state(&text, cls, &info.name, &new_name),
+                    "class" => ops::rename_class(&text, &info.name, &new_name),
+                    "package" => ops::rename_package(&text, &info.name, &new_name),
+                    "attribute" | "operation" => {
+                        ops::set_attribute(&text, info.line, "name", Some(&new_name))
+                    }
+                    _ => Err(ops::OpError {
+                        msg: format!("rename unsupported for <{}>", info.tag),
+                    }),
+                };
+            }
+            InspectorOp::SetSuper { super_state } => {
+                status = format!(
+                    "reparent {} -> {}",
+                    info.state_name,
+                    super_state.as_deref().unwrap_or("(top-level)")
+                );
+                after = SelectionAfter::Keep;
+                res = ops::reparent(&text, cls, &info.state_name, super_state.as_deref());
+            }
+            InspectorOp::SyncStateBlock { kind, content } => {
+                status = format!("updated {} of {}", kind, info.state_name);
+                after = SelectionAfter::Keep;
+                let lines: Vec<String> = content.split('\n').map(String::from).collect();
+                res = ops::sync_state_block(&text, cls, &info.state_name, &kind, &lines);
+            }
+            InspectorOp::SetHistory { history_type } => {
+                status = match &history_type {
+                    Some(t) => format!("history {} = {}", info.state_name, t),
+                    None => format!("history removed from {}", info.state_name),
+                };
+                after = SelectionAfter::Keep;
+                res = ops::set_history(&text, cls, &info.state_name, history_type.as_deref());
+            }
+            InspectorOp::SetInitialTarget { target } => {
+                status = match info.tag.as_str() {
+                    "statechart" => format!("top initial -> {}", target),
+                    _ => format!("initial -> {}", target),
+                };
+                after = SelectionAfter::Keep;
+                match info.tag.as_str() {
+                    "statechart" => {
+                        let initial_line = old_doc.as_ref().and_then(|d| {
+                            let sc = find_node_by_key(d, &info.id)?;
+                            xml::kids(d, sc, "initial")
+                                .into_iter()
+                                .next()
+                                .map(|i| d.nodes[i].line)
+                        });
+                        res = match initial_line {
+                            Some(line) => ops::connect(&text, line, &target, None),
+                            None => ops::add_top_initial(&text, cls, &target),
+                        };
+                    }
+                    "state" => {
+                        let initial_line = old_doc.as_ref().and_then(|d| {
+                            let st = find_node_by_key(d, &info.id)?;
+                            xml::kids(d, st, "initial")
+                                .into_iter()
+                                .next()
+                                .map(|i| d.nodes[i].line)
+                        });
+                        res = match initial_line {
+                            Some(line) => ops::connect(&text, line, &target, None),
+                            None => ops::add_initial(&text, cls, &info.state_name, &target),
+                        };
+                    }
+                    "initial" => {
+                        res = ops::connect(&text, info.line, &target, None);
+                    }
+                    _ => return,
+                }
+            }
+            InspectorOp::AddTran { trig, target } => {
+                let trig = trig.trim().to_string();
+                if trig.is_empty() {
+                    self.inspector_fail("trigger cannot be empty", window, cx);
+                    return;
+                }
+                status = format!("added tran {} in {}", trig, info.state_name);
+                after = SelectionAfter::Keep;
+                res = ops::add_tran(&text, cls, &info.state_name, &trig, target.as_deref());
+            }
+            InspectorOp::AddChildState { name } => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    self.inspector_fail("state name cannot be empty", window, cx);
+                    return;
+                }
+                status = format!("added state {} under {}", name, info.state_name);
+                after = SelectionAfter::Find {
+                    tag: "state".to_string(),
+                    name: name.clone(),
+                    cls: Some(info.cls.clone()),
+                };
+                res = ops::add_state(&text, cls, Some(&info.state_name), &name);
+            }
+            InspectorOp::MoveState { dir } => {
+                status = format!("moved state {}", info.state_name);
+                after = SelectionAfter::Keep;
+                res = ops::move_state(&text, cls, &info.state_name, dir);
+            }
+            InspectorOp::SetTrig { trig } => {
+                let trig = trig.trim().to_string();
+                if trig.is_empty() {
+                    self.inspector_fail("trigger cannot be empty", window, cx);
+                    return;
+                }
+                status = format!("set trigger {}", trig);
+                let parent = info
+                    .id
+                    .rsplit_once('/')
+                    .map(|(p, _)| p.to_string());
+                let new_key = match parent {
+                    Some(p) => format!("{}/tran:{}", p, trig),
+                    None => format!("tran:{}", trig),
+                };
+                after = SelectionAfter::Exact(Some(new_key));
+                res = ops::set_attribute(&text, info.line, "trig", Some(&trig));
+            }
+            InspectorOp::SyncAction { content } => {
+                status = "updated action".to_string();
+                after = SelectionAfter::Keep;
+                let lines: Vec<String> = content.split('\n').map(String::from).collect();
+                res = ops::sync_block_at(&text, info.line, "action", &lines);
+            }
+            InspectorOp::SetGuard { guard } => {
+                status = "updated guard".to_string();
+                after = SelectionAfter::Keep;
+                res = ops::set_guard(&text, info.line, &guard);
+            }
+            InspectorOp::Connect {
+                target,
+                via_history,
+            } => {
+                status = match (&target, via_history) {
+                    (None, _) => "target cleared (internal)".to_string(),
+                    (Some(t), true) => format!("target -> {} (via history)", t),
+                    (Some(t), false) => format!("target -> {}", t),
+                };
+                after = SelectionAfter::Keep;
+                res = match target {
+                    None => {
+                        ops::set_attributes(&text, info.line, &[("target", None), ("via", None)])
+                    }
+                    Some(t) => ops::connect(
+                        &text,
+                        info.line,
+                        &t,
+                        if via_history { Some("history") } else { None },
+                    ),
+                };
+            }
+            InspectorOp::AddBranch { guard } => {
+                status = if guard.is_some() {
+                    "added choice segment".to_string()
+                } else {
+                    "added else segment".to_string()
+                };
+                after = SelectionAfter::Keep;
+                res = ops::add_branch(&text, info.line, guard.as_deref());
+            }
+            InspectorOp::MoveBranch { dir } => {
+                status = "moved segment".to_string();
+                let new_key = if info.tag == "choice" {
+                    old_doc.as_ref().and_then(|d| {
+                        let node = find_node_by_key(d, &info.id)?;
+                        let parent = d.nodes[node].parent?;
+                        let parent_key = layout::node_key(d, parent);
+                        let choices: Vec<usize> = d.nodes[parent]
+                            .children
+                            .iter()
+                            .copied()
+                            .filter(|&c| d.nodes[c].tag == "choice")
+                            .collect();
+                        let idx = choices.iter().position(|&c| c == node)?;
+                        let next = idx as i32 + dir;
+                        if next < 0 {
+                            return None;
+                        }
+                        Some(if parent_key.is_empty() {
+                            format!("choice#{}", next)
+                        } else {
+                            format!("{}/choice#{}", parent_key, next)
+                        })
+                    })
+                } else {
+                    None
+                };
+                after = SelectionAfter::Exact(new_key);
+                res = ops::move_branch(&text, info.line, dir);
+            }
+            InspectorOp::MoveTran { dir } => {
+                status = "moved transition".to_string();
+                after = SelectionAfter::Keep;
+                res = ops::move_tran(&text, cls, &info.state_name, info.tran_index, dir);
+            }
+            InspectorOp::SetType { value } => {
+                status = format!("set type {}", value);
+                after = SelectionAfter::Keep;
+                res = ops::set_attribute(&text, info.line, "type", Some(&value));
+            }
+            InspectorOp::DeleteAttribute => {
+                status = "deleted attribute".to_string();
+                after = SelectionAfter::Clear;
+                res = ops::delete_attribute(&text, info.line);
+            }
+            InspectorOp::MoveAttribute { dir } => {
+                status = "moved attribute".to_string();
+                after = SelectionAfter::Keep;
+                res = ops::move_attribute(&text, info.line, dir);
+            }
+            InspectorOp::AddTopState { name } => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    self.inspector_fail("state name cannot be empty", window, cx);
+                    return;
+                }
+                status = format!("added state {}", name);
+                after = SelectionAfter::Find {
+                    tag: "state".to_string(),
+                    name: name.clone(),
+                    cls: Some(info.cls.clone()),
+                };
+                res = ops::add_state(&text, cls, None, &name);
+            }
+            InspectorOp::SetEvt { evt } => {
+                status = "updated event type".to_string();
+                after = SelectionAfter::Keep;
+                res = ops::set_attribute(&text, info.line, "evt", evt.as_deref());
+            }
+        }
+
+        self.finish_inspector_op(res, after, status, reload_fields, window, cx);
+    }
+
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let Some(previous) = doc.undo_stack.pop() else {
+            self.status = "nothing to undo".to_string();
+            self.error = None;
+            self.refresh_ui(window, cx);
+            return;
+        };
+        let current = std::mem::replace(&mut doc.text, previous);
+        doc.redo_stack.push(current);
+        doc.reparse();
+        self.status = "undo".to_string();
+        self.error = self.doc.as_ref().and_then(|d| d.first_error());
+        self.after_text_changed(window, cx);
+    }
+
+    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let Some(next) = doc.redo_stack.pop() else {
+            self.status = "nothing to redo".to_string();
+            self.error = None;
+            self.refresh_ui(window, cx);
+            return;
+        };
+        let current = std::mem::replace(&mut doc.text, next);
+        doc.undo_stack.push(current);
+        doc.reparse();
+        self.status = "redo".to_string();
+        self.error = self.doc.as_ref().and_then(|d| d.first_error());
+        self.after_text_changed(window, cx);
+    }
+
+    fn after_text_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let valid = match (&self.doc, &self.selection) {
+            (Some(doc), Some(sel)) => {
+                find_node_by_key(&doc.doc, sel).is_some() || sel.starts_with("file:")
+            }
+            _ => true,
+        };
+        if !valid {
+            self.selection = None;
+            self.inspector
+                .update(cx, |pane, cx| pane.set_target(None, window, cx));
+        } else if let Some(sel) = self.selection.clone() {
+            if let Some(info) = self.selection_info_for_key(&sel) {
+                self.inspector
+                    .update(cx, |pane, cx| pane.set_target(Some(info), window, cx));
+            }
+        }
+        let status = self.status.clone();
+        self.commit_document_change(status, window, cx);
+    }
+
+    fn create_document(
+        &mut self,
+        file_name: String,
+        class_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let class = class_name.trim().to_string();
+        if !is_model_ident(&class) {
+            self.status = "create failed".to_string();
+            self.error = Some("class name must be a valid identifier".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let raw = file_name.trim();
+        if raw.is_empty() || raw.contains('\\') {
+            self.status = "create failed".to_string();
+            self.error = Some("file name must be non-empty and use '/' separators".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let mut file = raw.to_string();
+        if !file.ends_with(".qmodel") {
+            file.push_str(".qmodel");
+        }
+        let path = if file.contains('/') || Path::new(&file).is_absolute() {
+            PathBuf::from(&file)
+        } else {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let models = cwd.join("models");
+            let dir = if models.is_dir() { models } else { cwd };
+            dir.join(&file)
+        };
+        if path.exists() {
+            self.status = "create failed".to_string();
+            self.error = Some(format!("file exists: {}", path.display()));
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    self.status = "create failed".to_string();
+                    self.error = Some(format!("cannot create directory: {}", e));
+                    self.refresh_ui(window, cx);
+                    return false;
+                }
+            }
+        }
+        let text = new_model_template(&class);
+        if let Err(e) = std::fs::write(&path, &text) {
+            self.status = "create failed".to_string();
+            self.error = Some(format!("cannot write {}: {}", path.display(), e));
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        self.open_document_path(path, "created", window, cx)
+    }
+
+    fn open_document_path(
+        &mut self,
+        path: PathBuf,
+        verb: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.status = "open failed".to_string();
+                self.error = Some(format!("cannot read {}: {}", path.display(), e));
+                self.refresh_ui(window, cx);
+                return false;
+            }
+        };
+        let parsed = match xml::parse(&text) {
+            Ok(doc) => doc,
+            Err(e) => {
+                self.status = "open failed".to_string();
+                self.error = Some(format!("parse error: {}", e));
+                self.refresh_ui(window, cx);
+                return false;
+            }
+        };
+        let problems = check::check(&text);
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.qmodel")
+            .to_string();
+        let path_display = path.display().to_string();
+        let language = self.memory.language_for(&model_key(&path_display));
+        let sms: Vec<(String, String)> = sm_infos(&parsed)
+            .into_iter()
+            .map(|info| (info.id, info.title))
+            .collect();
+        self.doc = Some(OpenDoc {
+            name: name.clone(),
+            path,
+            path_display,
+            text,
+            doc: parsed,
+            problems,
+            folded: HashSet::new(),
+            language,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        });
+        self.selection = None;
+        self.inspector
+            .update(cx, |pane, cx| pane.set_target(None, window, cx));
+        self.window_space
+            .update(cx, |space, cx| space.reset_for_document(&sms, cx));
+        self.status = format!("{} {}", verb, name);
+        self.error = self.doc.as_ref().and_then(|d| d.first_error());
+        self.dispatch_shell(ShellEvt::DOCUMENT_OPENED_SIG, window, cx);
+        true
+    }
+
+    fn save_as(
+        &mut self,
+        dir: PathBuf,
+        file_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = if file_name.trim().is_empty() {
+            "untitled.qmodel".to_string()
+        } else if file_name.ends_with(".qmodel") {
+            file_name.trim().to_string()
+        } else {
+            format!("{}.qmodel", file_name.trim())
+        };
+        let path = dir.join(&file);
+        let Some((text, old_name)) = self
+            .doc
+            .as_ref()
+            .map(|doc| (doc.text.clone(), doc.name.clone()))
+        else {
+            return;
+        };
+        if let Err(e) = std::fs::write(&path, &text) {
+            self.status = "save as failed".to_string();
+            self.error = Some(format!("save as failed: {}", e));
+            self.refresh_ui(window, cx);
+            return;
+        }
+        if let Some(doc) = self.doc.as_mut() {
+            doc.name = file.clone();
+            doc.path = path.clone();
+            doc.path_display = path.display().to_string();
+            let key = model_key(&doc.path_display);
+            let lang = doc.language.clone();
+            self.memory.remember_language(&key, &lang);
+        }
+        self.status = format!("saved as {} (from {})", path.display(), old_name);
+        self.error = None;
+        self.dispatch_shell(ShellEvt::SAVE_AS_DONE_SIG, window, cx);
+    }
+
+    #[cfg(windows)]
+    fn dialog_start_dir(&self) -> PathBuf {
+        if let Some(doc) = &self.doc {
+            let path = doc.path.clone();
+            if path.is_file() {
+                if let Some(parent) = path.parent() {
+                    if parent.is_dir() {
+                        return parent.to_path_buf();
+                    }
+                }
+            }
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let models = cwd.join("models");
+        if models.is_dir() {
+            return models;
+        }
+        if cwd.is_dir() {
+            return cwd;
+        }
+        windows_default_dir()
+    }
+
+    fn open_new_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("name.qmodel")
+                .default_value("new_model.qmodel")
+        });
+        let class_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("ClassName")
+                .default_value("NewModel")
+        });
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let name_for_ok = name_input.clone();
+            let class_for_ok = class_input.clone();
+            dialog
+                .title("New model")
+                .w(px(440.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("v0 shell creates a mock document."),
+                        )
+                        .child(div().text_sm().child("File name"))
+                        .child(Input::new(&name_input).w_full().with_size(Size::Small))
+                        .child(div().text_sm().child("Class name"))
+                        .child(Input::new(&class_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("new-cancel").with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("new-create").with_size(Size::Small)
+                                .label("Create")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let file = name_for_ok.read(cx).value().trim().to_string();
+                    let class = class_for_ok.read(cx).value().trim().to_string();
+                    weak.update(cx, |this, cx| {
+                        this.create_document(file, class, window, cx)
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn open_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let start = self.dialog_start_dir();
+            if let Some(path) = crate::winfile::open_file(&start) {
+                self.open_document_path(path, "opened", window, cx);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.prompt_open_path(window, cx);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn prompt_open_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.path_display.clone())
+            .unwrap_or_else(|| "models/model.qmodel".to_string());
+        let path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("models/model.qmodel")
+                .default_value(initial)
+        });
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let input_for_ok = path_input.clone();
+            dialog
+                .title("Open model")
+                .w(px(480.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Path to .qmodel"),
+                        )
+                        .child(Input::new(&path_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("open-cancel").with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("open-ok").with_size(Size::Small)
+                                .label("Open")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let raw = input_for_ok.read(cx).value().trim().to_string();
+                    if raw.is_empty() {
+                        return false;
+                    }
+                    let path = PathBuf::from(raw);
+                    weak.update(cx, |this, cx| {
+                        this.open_document_path(path, "opened", window, cx)
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn open_save_as_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let start = self.dialog_start_dir();
+            let initial = self
+                .doc
+                .as_ref()
+                .map(|doc| doc.name.clone())
+                .unwrap_or_else(|| "model.qmodel".to_string());
+            if let Some(path) = crate::winfile::save_file(&start, &initial, "Save .qmodel") {
+                let dir = path
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_default();
+                let file = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.qmodel")
+                    .to_string();
+                self.save_as(dir, file, window, cx);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.prompt_save_as_path(window, cx);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn prompt_save_as_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.path_display.clone())
+            .unwrap_or_else(|| "models/model.qmodel".to_string());
+        let path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("models/model.qmodel")
+                .default_value(initial)
+        });
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let input_for_ok = path_input.clone();
+            dialog
+                .title("Save As")
+                .w(px(480.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Target .qmodel path"),
+                        )
+                        .child(Input::new(&path_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("saveas-cancel").with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("saveas-save").with_size(Size::Small)
+                                .label("Save")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let raw = input_for_ok.read(cx).value().trim().to_string();
+                    if raw.is_empty() {
+                        return false;
+                    }
+                    let path = PathBuf::from(raw);
+                    let dir = path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_default();
+                    let file = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("model.qmodel")
+                        .to_string();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.save_as(dir, file, window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn delete_hsm_by_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self
+            .doc
+            .as_ref()
+            .and_then(|doc| hsm_selection_info(&doc.doc, key))
+        else {
+            return;
+        };
+        self.select(key.to_string(), window, cx);
+        self.delete_hsm_node(&info, window, cx);
+    }
+
+    fn delete_hsm_node(
+        &mut self,
+        info: &SelectionInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return;
+        };
+        let cls = if info.cls.is_empty() {
+            None
+        } else {
+            Some(info.cls.as_str())
+        };
+        let (res, status) = match info.tag.as_str() {
+            "state" => (
+                ops::delete_state(&text, cls, &info.state_name),
+                format!("deleted state {}", info.state_name),
+            ),
+            "tran" => (
+                ops::delete_tran(&text, cls, &info.state_name, &info.trig, info.nth),
+                format!("deleted tran {}", info.trig),
+            ),
+            "choice" | "else" => (
+                ops::delete_branch(&text, info.line),
+                "deleted segment".to_string(),
+            ),
+            "history" => (
+                ops::set_history(&text, cls, &info.state_name, None),
+                format!("history removed from {}", info.state_name),
+            ),
+            "initial" => {
+                if info.state_name.is_empty() {
+                    return;
+                }
+                (
+                    ops::delete_block(&text, cls, &info.state_name, "initial"),
+                    format!("deleted initial of {}", info.state_name),
+                )
+            }
+            "entry" | "exit" => (
+                ops::delete_block(&text, cls, &info.state_name, &info.tag),
+                format!("deleted {} of {}", info.tag, info.state_name),
+            ),
+            _ => return,
+        };
+        self.finish_inspector_op(
+            res,
+            SelectionAfter::Clear,
+            status,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    fn open_new_package_dialog(
+        &mut self,
+        parent: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("PackageName"));
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let input_for_ok = name_input.clone();
+            let parent_for_ok = parent.clone();
+            dialog
+                .title("New package")
+                .w(px(420.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("In package {}", parent_for_ok)),
+                        )
+                        .child(div().text_sm().child("Name"))
+                        .child(Input::new(&name_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("new-pkg-cancel")
+                                .with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("new-pkg-create")
+                                .with_size(Size::Small)
+                                .label("Create")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let name = input_for_ok.read(cx).value().trim().to_string();
+                    weak.update(cx, |this, cx| {
+                        this.add_package_entry(&parent_for_ok, &name, window, cx)
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn open_new_class_dialog(
+        &mut self,
+        package: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("ClassName"));
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let input_for_ok = name_input.clone();
+            let package_for_ok = package.clone();
+            dialog
+                .title("New class")
+                .w(px(420.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("In package {}", package_for_ok)),
+                        )
+                        .child(div().text_sm().child("Name"))
+                        .child(Input::new(&name_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("new-class-cancel")
+                                .with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("new-class-create")
+                                .with_size(Size::Small)
+                                .label("Create")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let name = input_for_ok.read(cx).value().trim().to_string();
+                    weak.update(cx, |this, cx| {
+                        this.add_class_entry(&package_for_ok, &name, window, cx)
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn open_new_attribute_dialog(
+        &mut self,
+        class: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("name"));
+        let type_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("type (e.g. bool)")
+                .default_value("bool")
+        });
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let name_for_ok = name_input.clone();
+            let type_for_ok = type_input.clone();
+            let class_for_ok = class.clone();
+            dialog
+                .title("New attribute")
+                .w(px(420.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("In class {}", class_for_ok)),
+                        )
+                        .child(div().text_sm().child("Name"))
+                        .child(Input::new(&name_input).w_full().with_size(Size::Small))
+                        .child(div().text_sm().child("Type"))
+                        .child(Input::new(&type_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("new-attr-cancel")
+                                .with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("new-attr-create")
+                                .with_size(Size::Small)
+                                .label("Create")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let name = name_for_ok.read(cx).value().trim().to_string();
+                    let type_name = type_for_ok.read(cx).value().trim().to_string();
+                    weak.update(cx, |this, cx| {
+                        this.add_attribute_entry(&class_for_ok, &name, &type_name, window, cx)
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn finish_outline_add(
+        &mut self,
+        res: Result<Vec<ops::Edit>, ops::OpError>,
+        status: String,
+        after: SelectionAfter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let edits = match res {
+            Ok(edits) => edits,
+            Err(err) => {
+                self.status = "add failed".to_string();
+                self.error = Some(err.msg);
+                self.refresh_ui(window, cx);
+                return false;
+            }
+        };
+        let Some(old_text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return false;
+        };
+        let applied = match ops::apply(&old_text, &edits) {
+            Ok(applied) => applied,
+            Err(err) => {
+                self.status = "add failed".to_string();
+                self.error = Some(err.msg);
+                self.refresh_ui(window, cx);
+                return false;
+            }
+        };
+        if let Some(doc) = self.doc.as_mut() {
+            doc.undo_stack.push(old_text);
+            doc.redo_stack.clear();
+            doc.text = applied.text;
+            doc.reparse();
+        }
+        self.selection = match after {
+            SelectionAfter::Clear => None,
+            SelectionAfter::Keep => self.selection.clone(),
+            SelectionAfter::Find { tag, name, cls } => self
+                .doc
+                .as_ref()
+                .and_then(|doc| find_key_for_element(&doc.doc, &tag, &name, cls.as_deref())),
+            SelectionAfter::Exact(id) => id,
+        };
+        let info = self.current_selection_info();
+        self.inspector
+            .update(cx, |pane, cx| pane.set_target(info, window, cx));
+        self.commit_document_change(status, window, cx);
+        true
+    }
+
+    fn add_package_entry(
+        &mut self,
+        parent: &str,
+        raw_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            self.status = "add failed".to_string();
+            self.error = Some("package name cannot be empty".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return false;
+        };
+        let res = ops::add_package(&text, Some(parent), name);
+        let status = format!("added package {}", name);
+        self.finish_outline_add(
+            res,
+            status,
+            SelectionAfter::Find {
+                tag: "package".to_string(),
+                name: name.to_string(),
+                cls: None,
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn add_class_entry(
+        &mut self,
+        package: &str,
+        raw_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            self.status = "add failed".to_string();
+            self.error = Some("class name cannot be empty".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return false;
+        };
+        let res = ops::add_class(&text, Some(package), name);
+        let status = format!("added class {}", name);
+        self.finish_outline_add(
+            res,
+            status,
+            SelectionAfter::Find {
+                tag: "class".to_string(),
+                name: name.to_string(),
+                cls: None,
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn add_attribute_entry(
+        &mut self,
+        class: &str,
+        raw_name: &str,
+        raw_type: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = raw_name.trim();
+        let type_name = raw_type.trim();
+        if name.is_empty() {
+            self.status = "add failed".to_string();
+            self.error = Some("attribute name cannot be empty".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        if type_name.is_empty() {
+            self.status = "add failed".to_string();
+            self.error = Some("attribute type cannot be empty".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return false;
+        };
+        let res = ops::add_attribute(&text, Some(class), name, type_name);
+        let status = format!("added attribute {}: {}", name, type_name);
+        self.finish_outline_add(
+            res,
+            status,
+            SelectionAfter::Find {
+                tag: "attribute".to_string(),
+                name: name.to_string(),
+                cls: Some(class.to_string()),
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn open_generated_entry_dialog(
+        &mut self,
+        parent: String,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = if is_dir {
+            "New generated folder"
+        } else {
+            "New generated file"
+        };
+        let placeholder = if is_dir {
+            "folder name"
+        } else {
+            "file name (e.g. foo.rs)"
+        };
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let weak = cx.entity().downgrade();
+        let target_label = if parent.is_empty() {
+            "model root".to_string()
+        } else {
+            parent.clone()
+        };
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let input_for_ok = name_input.clone();
+            let parent_for_ok = parent.clone();
+            dialog
+                .title(title)
+                .w(px(460.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("Target: {} (mock)", target_label)),
+                        )
+                        .child(Input::new(&name_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("gen-entry-cancel").with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("gen-entry-create").with_size(Size::Small)
+                                .label("Create")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let raw = input_for_ok.read(cx).value().trim().to_string();
+                    weak.update(cx, |this, cx| {
+                        this.add_generated_entry(&parent_for_ok, &raw, is_dir, window, cx)
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn add_generated_entry(
+        &mut self,
+        parent: &str,
+        raw: &str,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = raw.trim();
+        if name.is_empty() || name.starts_with('/') || name.contains('\\') {
+            self.status = "add failed".to_string();
+            self.error = Some(
+                "name must be non-empty, relative, and use '/' separators".to_string(),
+            );
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let mut full = format!("{}{}", parent, name.trim_start_matches("./"));
+        while full.contains("//") {
+            full = full.replace("//", "/");
+        }
+        if is_dir {
+            full = format!("{}/", full.trim_end_matches('/'));
+        } else {
+            full = full.trim_end_matches('/').to_string();
+        }
+        let Some(text) = self.doc.as_ref().map(|doc| doc.text.clone()) else {
+            return false;
+        };
+        let res = if is_dir {
+            ops::add_folder(&text, &full)
+        } else {
+            ops::add_file(&text, &full, &[])
+        };
+        let edits = match res {
+            Ok(edits) => edits,
+            Err(err) => {
+                self.status = "add failed".to_string();
+                self.error = Some(err.msg.clone());
+                self.refresh_ui(window, cx);
+                return false;
+            }
+        };
+        let applied = match ops::apply(&text, &edits) {
+            Ok(applied) => applied,
+            Err(err) => {
+                self.status = "add failed".to_string();
+                self.error = Some(err.msg.clone());
+                self.refresh_ui(window, cx);
+                return false;
+            }
+        };
+        if let Some(doc) = self.doc.as_mut() {
+            doc.undo_stack.push(text);
+            doc.redo_stack.clear();
+            doc.text = applied.text;
+            doc.reparse();
+        }
+        let status = format!(
+            "added generated {} {}",
+            if is_dir { "folder" } else { "file" },
+            full
+        );
+        self.commit_document_change(status, window, cx);
+        true
+    }
+
+    fn delete_generated_entry(
+        &mut self,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (is_dir, path) = if let Some(p) = target.strip_prefix("file:") {
+            (p.ends_with('/'), p.to_string())
+        } else if let Some(p) = target.strip_prefix("dir:") {
+            (true, p.to_string())
+        } else {
+            return;
+        };
+        let prefix = path.trim_end_matches('/').to_string();
+        let Some(initial_text) = self.doc.as_ref().map(|doc| doc.text.clone()) else {
+            return;
+        };
+        let mut text = initial_text.clone();
+        let mut removed = 0usize;
+        loop {
+            let Ok(doc) = xml::parse(&text) else {
+                break;
+            };
+            let found = xml::kids(&doc, doc.root, "file").into_iter().find(|&f| {
+                let p = xml::attr(&doc, f, "path").unwrap_or("");
+                if is_dir {
+                    let tp = p.trim_end_matches('/');
+                    tp == prefix || tp.starts_with(&format!("{}/", prefix))
+                } else {
+                    p == path
+                }
+            });
+            let Some(f) = found else {
+                break;
+            };
+            let line = doc.nodes[f].line;
+            let edits = match ops::delete_file(&text, line) {
+                Ok(edits) => edits,
+                Err(_) => break,
+            };
+            let applied = match ops::apply(&text, &edits) {
+                Ok(applied) => applied,
+                Err(_) => break,
+            };
+            text = applied.text;
+            removed += 1;
+        }
+        let kind = if is_dir { "folder" } else { "file" };
+        if removed == 0 {
+            self.status = format!("nothing removed for generated {} {}", kind, path);
+            self.error = Some(format!("no entry matched {}", path));
+            self.refresh_ui(window, cx);
+            return;
+        }
+        if let Some(doc) = self.doc.as_mut() {
+            doc.undo_stack.push(initial_text);
+            doc.redo_stack.clear();
+            doc.text = text;
+            doc.reparse();
+        }
+
+        let selection_affected = self
+            .selection
+            .as_deref()
+            .map(|sel| {
+                if sel == target {
+                    return true;
+                }
+                if is_dir {
+                    let sub = format!("{}/", prefix);
+                    let rest = sel
+                        .strip_prefix("file:")
+                        .or_else(|| sel.strip_prefix("dir:"))
+                        .unwrap_or("");
+                    rest.trim_end_matches('/') == prefix || rest.starts_with(&sub)
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if selection_affected {
+            self.selection = None;
+            self.inspector
+                .update(cx, |pane, cx| pane.set_target(None, window, cx));
+        }
+        self.window_space.update(cx, |space, cx| {
+            space.remove_file_views_under(&prefix, is_dir, cx);
+        });
+        let status = format!("removed generated {} {}", kind, path);
+        self.commit_document_change(status, window, cx);
+    }
+
+    fn open_discard_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let weak = weak.clone();
+            dialog
+                .title("Discard changes?")
+                .w(px(420.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .child("The document has unsaved edits. Discard them?"),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("discard-cancel").with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("discard-ok").with_size(Size::Small)
+                                .label("Discard")
+                                .danger()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.dispatch_shell(ShellEvt::DISCARD_DOCUMENT_SIG, window, cx);
+                    });
+                    true
+                })
+        });
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let split = h_resizable("workspace-main-split")
+            .child(
+                resizable_panel()
+                    .size(px(210.0))
+                    .size_range(px(160.0)..px(340.0))
+                    .child(self.explorer.clone()),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(310.0))
+                    .size_range(px(220.0)..px(480.0))
+                    .child(self.inspector.clone()),
+            )
+            .child(resizable_panel().child(self.window_space.clone()));
+
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_key_down(event, window, cx);
+            }))
+            .child(self.toolbar.clone())
+            .child(div().flex_1().min_h(px(0.0)).w_full().child(split))
+            .child(self.status_bar.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        find_key_for_element, hsm_selection_info, model_outline, new_model_template, sm_infos,
+    };
+    use crate::components::explorer_pane::NodeKind;
+    use qmodel_core::{check, layout, ops, xml};
+    use qmodel_core::xml::Severity;
+    use std::collections::HashSet;
+
+    #[test]
+    fn statechart_info_lists_all_states_for_top_initial() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/shell_flow.qmodel");
+        let text = std::fs::read_to_string(path).expect("read model");
+        let doc = xml::parse(&text).expect("parse");
+        let lay = layout::layout(&doc, &HashSet::new(), false, false);
+        let sc_row = lay
+            .rows
+            .iter()
+            .find(|r| r.kind == qmodel_core::layout::RowKind::Statechart)
+            .expect("statechart row");
+        let info = hsm_selection_info(&doc, &sc_row.key).expect("statechart info");
+        assert_eq!(info.tag, "statechart");
+        assert!(info.has_initial);
+        assert_eq!(info.initial_target, "no_document");
+        assert!(info.initial_targets.contains(&"dirty".to_string()));
+        assert!(info.initial_targets.contains(&"document_open".to_string()));
+        let initial_line = xml::kids(&doc, sc_row.node, "initial")
+            .into_iter()
+            .next()
+            .map(|i| doc.nodes[i].line)
+            .expect("top initial");
+        let edits = ops::connect(&text, initial_line, "dirty", None).expect("connect nested");
+        let applied = ops::apply(&text, &edits).expect("apply").text;
+        assert!(applied.contains("<initial target=\"dirty\"/>"));
+        assert!(check::check(&applied).iter().all(|p| p.sev != Severity::Error));
+    }
+
+    #[test]
+    fn repo_model_parses_and_outlines() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/shell_flow.qmodel");
+        let text = std::fs::read_to_string(path).expect("read model");
+        let doc = xml::parse(&text).expect("parse");
+        let problems = check::check(&text);
+        assert!(problems.iter().all(|p| p.sev != Severity::Error));
+        let outline = model_outline(&doc);
+        assert!(!outline.is_empty());
+        assert!(outline
+            .iter()
+            .any(|n| n.kind == Some(NodeKind::Package) && n.meta.as_deref() == Some("package")));
+        assert!(outline[0]
+            .children
+            .iter()
+            .any(|c| c.kind == Some(NodeKind::Class)));
+        let lay = layout::layout(&doc, &HashSet::new(), false, false);
+        let state_row = lay
+            .rows
+            .iter()
+            .find(|r| doc.nodes[r.node].tag == "state")
+            .expect("state row");
+        let info = hsm_selection_info(&doc, &state_row.key).expect("info");
+        assert_eq!(info.tag, "state");
+        assert!(info.editable_name);
+    }
+
+    #[test]
+    fn inspector_info_populates_hsm_fields() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/shell_flow.qmodel");
+        let text = std::fs::read_to_string(path).expect("read model");
+        let doc = xml::parse(&text).expect("parse");
+        let lay = layout::layout(&doc, &HashSet::new(), false, false);
+        let state_row = lay
+            .rows
+            .iter()
+            .find(|r| {
+                doc.nodes[r.node].tag == "state"
+                    && xml::attr(&doc, r.node, "name") == Some("dirty")
+            })
+            .expect("dirty state row");
+        let info = hsm_selection_info(&doc, &state_row.key).expect("state info");
+        assert_eq!(info.tag, "state");
+        assert_eq!(info.super_name, "document_open");
+        assert!(info.super_options.contains(&"(top-level)".to_string()));
+        assert!(!info.super_options.contains(&"dirty".to_string()));
+
+        let tran_row = lay
+            .rows
+            .iter()
+            .find(|r| {
+                doc.nodes[r.node].tag == "tran"
+                    && xml::attr(&doc, r.node, "target") == Some("dirty")
+            })
+            .expect("EDIT tran row");
+        let tran = hsm_selection_info(&doc, &tran_row.key).expect("tran info");
+        assert_eq!(tran.tag, "tran");
+        assert_eq!(tran.trig, "EDIT");
+        assert_eq!(tran.target, "dirty");
+        assert_eq!(tran.state_name, "clean");
+    }
+
+    #[test]
+    fn scoped_sm_layout_and_outline_split_by_class() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc">
+
+<package name="P">
+
+<class name="Alpha">
+
+    <attribute name="x" type="u32" visibility="private"/>
+
+<statechart evt="Evt">
+    <initial target="a"/>
+
+<state name="a">
+    <tran trig="GO" target="b"/>
+</state>
+
+<state name="b"/>
+</statechart>
+</class>
+
+<class name="Beta">
+
+<statechart>
+    <initial target="x"/>
+
+<state name="x"/>
+</statechart>
+</class>
+</package>
+
+</model>
+"#;
+        let parsed = xml::parse(text).expect("parse");
+        let infos = sm_infos(&parsed);
+        assert_eq!(infos.len(), 2);
+        assert!(infos[0].title.contains("Alpha"));
+        assert!(infos[1].title.contains("Beta"));
+        let outline = model_outline(&parsed);
+        let pkg = &outline[0];
+        assert_eq!(pkg.label, "P");
+        let alpha = pkg
+            .children
+            .iter()
+            .find(|c| c.kind == Some(NodeKind::Class) && c.label == "Alpha")
+            .expect("Alpha node");
+        assert!(alpha.children.iter().any(|c| {
+            c.kind == Some(NodeKind::Attribute)
+                && c.label == "x"
+                && c.meta.as_deref() == Some("u32")
+        }));
+        let sm = alpha
+            .children
+            .iter()
+            .find(|c| c.kind == Some(NodeKind::Statechart))
+            .expect("SM leaf");
+        assert_eq!(sm.label, "SM");
+        assert_eq!(sm.meta.as_deref(), Some("Evt"));
+        assert!(sm.children.is_empty(), "SM must not expose its internal outline");
+        let layout = layout::layout_statechart(
+            &parsed,
+            infos[0].class_node,
+            infos[0].statechart_node,
+            &HashSet::new(),
+            false,
+            false,
+        );
+        for row in &layout.rows {
+            let tag = parsed.nodes[row.node].tag.as_str();
+            assert!(
+                matches!(
+                    tag,
+                    "statechart"
+                        | "state"
+                        | "tran"
+                        | "initial"
+                        | "history"
+                        | "choice"
+                        | "else"
+                        | "entry"
+                        | "exit"
+                        | "prologue"
+                        | "action"
+                        | "guard"
+                ),
+                "unexpected tag {} in scoped layout",
+                tag
+            );
+            assert!(!row.key.contains("class:Beta"));
+            assert!(!row.key.contains("attribute"));
+        }
+        assert!(layout
+            .rows
+            .iter()
+            .any(|r| r.kind == qmodel_core::layout::RowKind::State));
+        assert!(!layout.links.is_empty());
+    }
+
+    #[test]
+    fn new_template_is_valid_and_rename_state_roundtrips() {
+        let text = new_model_template("Demo");
+        let parsed = xml::parse(&text).expect("template parses");
+        let problems = check::check(&text);
+        assert!(
+            problems.iter().all(|p| p.sev != Severity::Error),
+            "template must be clean"
+        );
+        let edits = ops::rename_state(&text, Some("Demo"), "idle", "ready").expect("rename");
+        let applied = ops::apply(&text, &edits).expect("apply");
+        let re = xml::parse(&applied.text).expect("reparse");
+        assert!(check::check(&applied.text).iter().all(|p| p.sev != Severity::Error));
+        let lay = layout::layout(&re, &HashSet::new(), false, false);
+        assert!(lay.rows.iter().any(|r| {
+            re.nodes[r.node].tag == "state" && xml::attr(&re, r.node, "name") == Some("ready")
+        }));
+        let key = find_key_for_element(&re, "state", "ready", Some("Demo")).expect("key");
+        let info = hsm_selection_info(&re, &key).expect("selection info");
+        assert_eq!(info.tag, "state");
+        assert_eq!(info.name, "ready");
+        assert!(info.editable_name);
+        assert!(parsed.nodes.len() > 1);
+    }
+}
+
+#[cfg(windows)]
+fn windows_default_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        for sub in ["Documents", "OneDrive\\Documents", "Desktop"] {
+            let d = profile.join(sub);
+            if d.is_dir() {
+                return d;
+            }
+        }
+        if profile.is_dir() {
+            return profile;
+        }
+    }
+    PathBuf::from("C:\\")
+}
