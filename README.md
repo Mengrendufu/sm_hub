@@ -42,7 +42,7 @@ note / 依赖），降低人和 agent 用 UML 哲学沟通的成本。
 ```text
 crates/app/                    GPUI 应用（二进制 sm_hub）
   src/main.rs                  入口（gpui-kit init + open_window）
-  src/shell/                   Workspace：编排、真实文档、对话框、快捷键、语言记忆
+  src/shell/                   Workspace：编排、真实文档、对话框、快捷键、model codegen 语言记忆
   src/components/              Toolbar / ExplorerPane / WindowSpace / HsmDiagramPane /
                                UmlDiagramPane / FileEditorPane / InspectorPane / StatusBar
   src/winfile.rs               Windows 原生文件对话框（仅 Windows 编译）
@@ -192,8 +192,8 @@ WindowSpace 占据剩余空间。
 - Save / Save As：真实 `std::fs::write`；Save As 后路径/标题/语言记忆同步更新；
 - Undo / Redo：真实文本快照（`OpenDoc.undo_stack / redo_stack`）；
 - StatusBar：操作结果、解析/检查错误（首条 error）、当前语言绑定等；
-- 语言记忆（`shell/memory.rs`）：按模型路径记忆所选语言，默认 `Rust`；当前代码生成语言只保留 C / Rust（已移除 TypeScript）；
-  打开/新建文档时恢复并同步 Toolbar Select；Save As 新路径沿用当前语言。
+- 语言记忆：写在模型根标签 `codegen="C"` / `codegen="Rust"`（缺省按 `Rust`）；切换语言即改写并保存模型，
+  下一次打开模型时从该标签恢复并同步 Toolbar Select；当前代码生成语言只保留 C / Rust（已移除 TypeScript）。
 - Generate（Toolbar / `Ctrl+G`）：先提交 Inspector 未提交草稿，再按当前语言调用 `qmodel_core::codegen::generate_files`，
   以模型文件所在目录为基准解析 `<file path>`（拒绝绝对路径与反斜杠），自动建父目录，清只读→写文件→设回只读
   （Windows 下 WSL UNC 路径通过 `wsl.exe chmod` 设置/清除只读）；成功状态栏显示生成文件数，失败显示 `generate failed` 并保留 error。

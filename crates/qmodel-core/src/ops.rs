@@ -253,6 +253,20 @@ fn delete_children(doc: &Doc, parent: usize, gone: &[usize]) -> Vec<Edit> {
 
 // ------------------------------------------------------------- operations --
 
+/// Set the model-level remembered code generation language (root codegen attr).
+pub fn set_codegen_language(text: &str, lang: &str) -> OpResult<Vec<Edit>> {
+    if !matches!(lang, "C" | "Rust") {
+        return Err(OpError::new(format!("unsupported language: {}", lang)));
+    }
+    let doc = parse_doc(text)?;
+    let root = doc.root;
+    if doc.nodes[root].tag != "model" {
+        return Err(OpError::new("root must be <model>"));
+    }
+    let attrs = set_attr(&doc.nodes[root].attrs, "codegen", Some(lang));
+    Ok(vec![retag_node(&doc, root, &attrs, None)])
+}
+
 pub fn rename_state(text: &str, cls: Option<&str>, old_name: &str, new_name: &str) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     if !is_name(new_name) {

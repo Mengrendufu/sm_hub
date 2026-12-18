@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<model format="qmodel-1" framework="qpc">
+<model format="qmodel-1" framework="qpc" codegen="Rust">
 
 <package name="SmHub">
 

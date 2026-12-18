@@ -437,7 +437,7 @@ pub fn esc_attr(v: &str) -> String {
 
 pub(crate) fn attr_order(tag: &str) -> &'static [&'static str] {
     match tag {
-        "model" => &["format", "framework"],
+        "model" => &["format", "framework", "codegen"],
         "package" => &["name"],
         "class" => &["name", "super"],
         "attribute" => &["name", "type", "visibility", "modifiers"],

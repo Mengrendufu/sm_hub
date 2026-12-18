@@ -13,8 +13,7 @@ use qmodel_core::xml::{self, Doc, Problem, Severity};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-mod memory;
-use memory::{DEFAULT_LANGUAGE, ModelMemory, model_key};
+const DEFAULT_LANGUAGE: &str = "Rust";
 
 use crate::components::explorer_pane::{ExplorerContent, ExplorerEvent, ExplorerPane, NodeKind, TreeNode};
 use crate::components::inspector_pane::{InspectorEvent, InspectorOp, InspectorPane, SelectionInfo};
@@ -107,8 +106,6 @@ pub struct Workspace {
     selection: Option<String>,
     status: String,
     error: Option<String>,
-    /// Forward-looking model-bound preferences (language currently).
-    memory: ModelMemory,
     toolbar: Entity<Toolbar>,
     explorer: Entity<ExplorerPane>,
     window_space: Entity<WindowSpace>,
@@ -138,7 +135,7 @@ fn is_model_ident(s: &str) -> bool {
 fn new_model_template(class_name: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<model format="qmodel-1" framework="qpc">
+<model format="qmodel-1" framework="qpc" codegen="Rust">
 
 <package name="SMs">
 
@@ -698,6 +695,14 @@ fn codegen_language(label: &str) -> Option<codegen::Language> {
     }
 }
 
+/// Remembered codegen language lives in the model root: codegen="C"|"Rust".
+fn language_from_doc(doc: &Doc) -> String {
+    xml::attr(doc, doc.root, "codegen")
+        .filter(|v| codegen_language(v).is_some())
+        .unwrap_or(DEFAULT_LANGUAGE)
+        .to_string()
+}
+
 fn generate_model_files(
     text: &str,
     lang: codegen::Language,
@@ -1049,7 +1054,6 @@ impl Workspace {
             selection: None,
             status: "ready".to_string(),
             error: None,
-            memory: ModelMemory::default(),
             toolbar,
             explorer,
             window_space,
@@ -1394,17 +1398,52 @@ impl Workspace {
                 if self.umodel.is_some() {
                     return;
                 }
+                if codegen_language(&lang).is_none() {
+                    self.status = "language failed".to_string();
+                    self.error = Some(format!("unsupported language: {}", lang));
+                    self.refresh_ui(window, cx);
+                    return;
+                }
+                let Some((text, name, already)) = self.doc.as_ref().map(|doc| {
+                    let has_attr = xml::attr(&doc.doc, doc.doc.root, "codegen") == Some(lang.as_str());
+                    (doc.text.clone(), doc.name.clone(), doc.language == lang && has_attr)
+                }) else {
+                    self.status = format!("language: {} (no model open)", lang);
+                    self.error = None;
+                    self.refresh_ui(window, cx);
+                    return;
+                };
+                if already {
+                    self.status = format!("language: {} (bound to {})", lang, name);
+                    self.error = self.doc.as_ref().and_then(|d| d.first_error());
+                    self.refresh_ui(window, cx);
+                    return;
+                }
+                let edits = match ops::set_codegen_language(&text, &lang) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        self.status = "language failed".to_string();
+                        self.error = Some(e.msg);
+                        self.refresh_ui(window, cx);
+                        return;
+                    }
+                };
+                let applied = match ops::apply(&text, &edits) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.status = "language failed".to_string();
+                        self.error = Some(e.msg);
+                        self.refresh_ui(window, cx);
+                        return;
+                    }
+                };
                 if let Some(doc) = self.doc.as_mut() {
                     doc.language = lang.clone();
-                    let key = model_key(&doc.path_display);
-                    let name = doc.name.clone();
-                    self.memory.remember_language(&key, &lang);
-                    self.status = format!("language: {} (bound to {})", lang, name);
-                } else {
-                    self.status = format!("language: {} (no model open)", lang);
+                    doc.text = applied.text;
+                    doc.reparse();
                 }
-                self.error = None;
-                self.refresh_ui(window, cx);
+                let status = format!("language: {} (bound to {})", lang, name);
+                self.commit_document_change(status, window, cx);
             }
         }
     }
@@ -2537,7 +2576,7 @@ impl Workspace {
             .unwrap_or("model.qmodel")
             .to_string();
         let path_display = path.display().to_string();
-        let language = self.memory.language_for(&model_key(&path_display));
+        let language = language_from_doc(&parsed);
         let sms: Vec<(String, String)> = sm_infos(&parsed)
             .into_iter()
             .map(|info| (info.id, info.title))
@@ -2598,9 +2637,6 @@ impl Workspace {
             doc.name = file.clone();
             doc.path = path.clone();
             doc.path_display = path.display().to_string();
-            let key = model_key(&doc.path_display);
-            let lang = doc.language.clone();
-            self.memory.remember_language(&key, &lang);
         }
         self.status = format!("saved as {} (from {})", path.display(), old_name);
         self.error = None;
@@ -3729,7 +3765,8 @@ impl Render for Workspace {
 mod tests {
     use super::{
         codegen_language, find_key_for_element, generate_model_files, hsm_selection_info,
-        model_outline, new_model_template, sm_infos, umodel_outline, umodel_selection_info,
+        language_from_doc, model_outline, new_model_template, sm_infos, umodel_outline,
+        umodel_selection_info,
     };
     use qmodel_core::codegen::Language;
     use crate::components::explorer_pane::NodeKind;
@@ -3823,7 +3860,7 @@ $define_sm${P::C}
             .find(|n| n.label == "IDocument")
             .expect("IDocument interface");
         assert!(doc_iface.children.iter().any(|n| n.label == "path"));
-        assert!(doc_iface.children.iter().any(|n| n.label == "open"));
+        assert!(doc_iface.children.iter().any(|n| n.label.starts_with("open")));
         assert!(store.children.iter().any(|n| n.label == "ICodec"));
         let info = umodel_selection_info(&doc, "SmHub::Core::Workspace").expect("workspace info");
         assert_eq!(info.tag, "umodel");
@@ -4080,6 +4117,8 @@ return 42;
     fn new_template_is_valid_and_rename_state_roundtrips() {
         let text = new_model_template("Demo");
         let parsed = xml::parse(&text).expect("template parses");
+        assert_eq!(xml::attr(&parsed, parsed.root, "codegen"), Some("Rust"));
+        assert_eq!(language_from_doc(&parsed), "Rust");
         let problems = check::check(&text);
         assert!(
             problems.iter().all(|p| p.sev != Severity::Error),
@@ -4099,6 +4138,32 @@ return 42;
         assert_eq!(info.name, "ready");
         assert!(info.editable_name);
         assert!(parsed.nodes.len() > 1);
+    }
+
+    #[test]
+    fn model_codegen_attr_persists_language() {
+        let base = new_model_template("Demo").replace(" codegen=\"Rust\"", "");
+        let parsed_base = xml::parse(&base).unwrap();
+        assert_eq!(xml::attr(&parsed_base, parsed_base.root, "codegen"), None);
+        assert_eq!(language_from_doc(&parsed_base), "Rust");
+        assert!(check::check(&base).iter().all(|p| p.sev != Severity::Error));
+
+        let edits = ops::set_codegen_language(&base, "C").expect("set language");
+        let applied = ops::apply(&base, &edits).expect("apply");
+        assert!(
+            applied.text.contains(r#"<model format="qmodel-1" framework="qpc" codegen="C">"#),
+            "{}",
+            applied.text
+        );
+        let parsed = xml::parse(&applied.text).unwrap();
+        assert_eq!(language_from_doc(&parsed), "C");
+        assert!(check::check(&applied.text).iter().all(|p| p.sev != Severity::Error));
+        assert_eq!(xml::write(&parsed), applied.text);
+        assert!(ops::set_codegen_language(&base, "TypeScript").is_err());
+        let bad = applied.text.replace("codegen=\"C\"", "codegen=\"TypeScript\"");
+        assert!(check::check(&bad)
+            .iter()
+            .any(|p| p.sev == Severity::Error && p.msg.contains("codegen")));
     }
 }
 

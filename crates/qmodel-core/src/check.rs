@@ -32,6 +32,11 @@ pub fn check(text: &str) -> Vec<Problem> {
     if !matches!(attr(&doc, root, "framework"), Some("qpc") | Some("qpcpp")) {
         probs.push(Problem { sev: Severity::Error, line: doc.nodes[root].line, msg: "framework must be \"qpc\" or \"qpcpp\"".into() });
     }
+    if let Some(lang) = attr(&doc, root, "codegen") {
+        if !matches!(lang, "C" | "Rust") {
+            probs.push(Problem { sev: Severity::Error, line: doc.nodes[root].line, msg: "codegen must be \"C\" or \"Rust\"".into() });
+        }
+    }
 
     fn walk(doc: &Doc, idx: usize, parent: Option<usize>, probs: &mut Vec<Problem>) {
         let n = &doc.nodes[idx];
