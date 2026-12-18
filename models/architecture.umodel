@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+
+    <package name="SmHub">
+
+        <subsystem name="Core">
+
+            <component name="Workspace">
+
+                <interface name="IWorkspace" role="provides"/>
+
+                <note><![CDATA[
+one model per process; Open spawns a new process when a model is already open
+                ]]></note>
+            </component>
+
+            <component name="Inspector">
+
+                <interface name="IInspector" role="provides"/>
+            </component>
+
+            <component name="DocumentStore">
+
+                <interface name="IDocument" role="provides">
+                    <attribute name="path" type="String"/>
+                    <operation name="open(file)" type="bool"/>
+                    <operation name="close(file)" type="void">
+                        <code><![CDATA[
+flush();
+                        ]]></code>
+                    </operation>
+                </interface>
+
+                <interface name="ICodec" role="requires"/>
+            </component>
+        </subsystem>
+
+        <subsystem name="Views">
+
+            <component name="HsmView"/>
+
+            <component name="UmlView"/>
+
+            <component name="OutlinePane"/>
+        </subsystem>
+
+        <subsystem name="Kernel">
+
+            <component name="QModelCore"/>
+
+            <component name="UModelCore"/>
+
+            <interface name="IKernelVersion" role="provides"/>
+        </subsystem>
+
+        <note><![CDATA[
+sm_hub linear architecture example (umodel-1)
+        ]]></note>
+    </package>
+    <dependency from="SmHub::Core::Workspace" to="SmHub::Core::DocumentStore::IDocument" label="open/save"/>
+    <dependency from="SmHub::Core::Inspector" to="SmHub::Core::Workspace::IWorkspace"/>
+    <dependency from="SmHub::Views::HsmView" to="SmHub::Core::Inspector"/>
+    <dependency from="SmHub::Views::UmlView" to="SmHub::Kernel::UModelCore"/>
+    <dependency from="SmHub::Views::OutlinePane" to="SmHub::Core::DocumentStore"/>
+    <realize from="SmHub::Core::DocumentStore" to="SmHub::Core::DocumentStore::IDocument" label="implements"/>
+    <realize from="SmHub::Core::DocumentStore" to="SmHub::Core::DocumentStore::ICodec"/>
+</umodel>

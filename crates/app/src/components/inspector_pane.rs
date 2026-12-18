@@ -44,6 +44,8 @@ pub struct SelectionInfo {
     pub type_name: String,
     pub op_code: String,
     pub evt_type: String,
+    // umodel
+    pub umodel_role: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +70,16 @@ pub enum InspectorOp {
     DeleteAttribute,
     MoveAttribute { dir: i32 },
     SetEvt { evt: Option<String> },
+    UmodelRename { new_name: String },
+    UmodelSetKind { kind: String },
+    UmodelSetNote { note: String },
+    UmodelSetInterfaceRole { role: String },
+    UmodelSetRelKind { kind: String },
+    UmodelSetRelLabel { label: String },
+    UmodelSetRelNote { note: String },
+    UmodelSetMemberType { type_name: String },
+    UmodelMove { dir: i32 },
+    UmodelMoveRel { dir: i32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,25 +173,37 @@ fn commit_field(
     let tag = info.tag.clone();
     let op = match field {
         CommitField::Name => {
-            if !info.editable_name {
-                return;
-            }
             let new_name = this.name_input.read(cx).value().trim().to_string();
-            InspectorOp::RenameName { new_name }
+            if matches!(tag.as_str(), "umodel" | "umodel_attr" | "umodel_op") {
+                InspectorOp::UmodelRename { new_name }
+            } else {
+                if !info.editable_name {
+                    return;
+                }
+                InspectorOp::RenameName { new_name }
+            }
         }
         CommitField::Trig => {
-            if tag != "tran" {
-                return;
-            }
             let trig = this.trig_input.read(cx).value().trim().to_string();
-            InspectorOp::SetTrig { trig }
+            if tag == "umodel_rel" {
+                InspectorOp::UmodelSetRelLabel { label: trig }
+            } else {
+                if tag != "tran" {
+                    return;
+                }
+                InspectorOp::SetTrig { trig }
+            }
         }
         CommitField::Type => {
-            if !matches!(tag.as_str(), "attribute" | "operation") {
-                return;
-            }
             let value = this.type_input.read(cx).value().trim().to_string();
-            InspectorOp::SetType { value }
+            if matches!(tag.as_str(), "umodel_attr" | "umodel_op") {
+                InspectorOp::UmodelSetMemberType { type_name: value }
+            } else {
+                if !matches!(tag.as_str(), "attribute" | "operation") {
+                    return;
+                }
+                InspectorOp::SetType { value }
+            }
         }
         CommitField::Evt => {
             if tag != "statechart" {
@@ -221,14 +245,20 @@ fn commit_field(
             }
         }
         CommitField::Action => {
-            if !matches!(
-                tag.as_str(),
-                "tran" | "choice" | "else" | "initial" | "history"
-            ) {
-                return;
-            }
             let content = this.action_input.read(cx).value().to_string();
-            InspectorOp::SyncAction { content }
+            if tag == "umodel" {
+                InspectorOp::UmodelSetNote { note: content }
+            } else if tag == "umodel_rel" {
+                InspectorOp::UmodelSetRelNote { note: content }
+            } else {
+                if !matches!(
+                    tag.as_str(),
+                    "tran" | "choice" | "else" | "initial" | "history"
+                ) {
+                    return;
+                }
+                InspectorOp::SyncAction { content }
+            }
         }
         CommitField::OpCode => {
             if tag != "operation" {
@@ -631,6 +661,36 @@ impl InspectorPane {
                     ops.push(InspectorOp::SyncOpCode { content: code });
                 }
             }
+            "umodel" => {
+                let new_name = self.name_input.read(cx).value().trim().to_string();
+                if new_name != info.name {
+                    ops.push(InspectorOp::UmodelRename { new_name });
+                }
+                let note = self.action_input.read(cx).value().to_string();
+                if note != info.action {
+                    ops.push(InspectorOp::UmodelSetNote { note });
+                }
+            }
+            "umodel_attr" | "umodel_op" => {
+                let new_name = self.name_input.read(cx).value().trim().to_string();
+                if new_name != info.name {
+                    ops.push(InspectorOp::UmodelRename { new_name });
+                }
+                let value = self.type_input.read(cx).value().trim().to_string();
+                if value != info.type_name {
+                    ops.push(InspectorOp::UmodelSetMemberType { type_name: value });
+                }
+            }
+            "umodel_rel" => {
+                let label = self.trig_input.read(cx).value().trim().to_string();
+                if label != info.trig {
+                    ops.push(InspectorOp::UmodelSetRelLabel { label });
+                }
+                let note = self.action_input.read(cx).value().to_string();
+                if note != info.action {
+                    ops.push(InspectorOp::UmodelSetRelNote { note });
+                }
+            }
             "statechart" => {
                 let raw = self.evt_input.read(cx).value().trim().to_string();
                 let evt = if raw.is_empty() { None } else { Some(raw) };
@@ -705,6 +765,44 @@ impl InspectorPane {
                             .with_size(Size::Small)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 cx.emit(InspectorEvent::Op(InspectorOp::MoveBranch { dir: 1 }));
+                            })),
+                    );
+            }
+            "umodel" | "umodel_attr" | "umodel_op" => {
+                row = row
+                    .child(
+                        Button::new("insp-uml-up")
+                            .label("Move up")
+                            .with_size(Size::Small)
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                cx.emit(InspectorEvent::Op(InspectorOp::UmodelMove { dir: -1 }));
+                            })),
+                    )
+                    .child(
+                        Button::new("insp-uml-down")
+                            .label("Move down")
+                            .with_size(Size::Small)
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                cx.emit(InspectorEvent::Op(InspectorOp::UmodelMove { dir: 1 }));
+                            })),
+                    );
+            }
+            "umodel_rel" => {
+                row = row
+                    .child(
+                        Button::new("insp-uml-dep-up")
+                            .label("Move up")
+                            .with_size(Size::Small)
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                cx.emit(InspectorEvent::Op(InspectorOp::UmodelMoveRel { dir: -1 }));
+                            })),
+                    )
+                    .child(
+                        Button::new("insp-uml-dep-down")
+                            .label("Move down")
+                            .with_size(Size::Small)
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                cx.emit(InspectorEvent::Op(InspectorOp::UmodelMoveRel { dir: 1 }));
                             })),
                     );
             }
@@ -1064,6 +1162,107 @@ impl InspectorPane {
             .child(Input::new(&self.evt_input).w_full().with_size(Size::Small))
     }
 
+    fn render_umodel(&self, info: &SelectionInfo, cx: &mut Context<Self>) -> Div {
+        let mut col = v_flex().w_full().gap_1();
+        col = col.child(lbl("Kind"));
+        for pair in [["package", "subsystem"], ["component", "interface"]] {
+            let mut row = h_flex().gap_1();
+            for kind in pair {
+                row = row.child(
+                    Button::new(format!("uml-kind-{}", kind))
+                        .label(kind)
+                        .with_size(Size::Small)
+                        .when(info.type_name == kind, |b| b.primary())
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.emit(InspectorEvent::Op(InspectorOp::UmodelSetKind {
+                                kind: kind.to_string(),
+                            }));
+                        })),
+                );
+            }
+            col = col.child(row);
+        }
+        if info.type_name == "interface" {
+            col = col.child(lbl("Role"));
+            let current = if info.umodel_role.is_empty() {
+                "provides"
+            } else {
+                info.umodel_role.as_str()
+            };
+            let mut row = h_flex().gap_1();
+            for role in ["provides", "requires"] {
+                row = row.child(
+                    Button::new(format!("uml-interface-role-{}", role))
+                        .label(role)
+                        .with_size(Size::Small)
+                        .when(current == role, |b| b.primary())
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.emit(InspectorEvent::Op(InspectorOp::UmodelSetInterfaceRole {
+                                role: role.to_string(),
+                            }));
+                        })),
+                );
+            }
+            col = col.child(row);
+        }
+        col = col.child(lbl("Name"));
+        col = col.child(Input::new(&self.name_input).w_full().with_size(Size::Small));
+        col = col.child(lbl("Note"));
+        col = col.child(
+            Textarea::new(&self.action_input)
+                .w_full()
+                .h(px(140.0))
+                .with_size(Size::Small),
+        );
+        col
+    }
+
+    fn render_umodel_rel(&self, info: &SelectionInfo, cx: &mut Context<Self>) -> Div {
+        let mut col = v_flex().w_full().gap_1();
+        col = col.child(lbl("Kind"));
+        let mut krow = h_flex().gap_1();
+        for kind in ["dependency", "realize"] {
+            krow = krow.child(
+                Button::new(format!("uml-rel-kind-{}", kind))
+                    .label(kind)
+                    .with_size(Size::Small)
+                    .when(info.type_name == kind, |b| b.primary())
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(InspectorEvent::Op(InspectorOp::UmodelSetRelKind {
+                            kind: kind.to_string(),
+                        }));
+                    })),
+            );
+        }
+        col = col.child(krow);
+        col = col.child(lbl("From"));
+        col = col.child(div().text_sm().child(info.super_name.clone()));
+        col = col.child(lbl("To"));
+        col = col.child(div().text_sm().child(info.target.clone()));
+        col = col.child(lbl("Label"));
+        col = col.child(Input::new(&self.trig_input).w_full().with_size(Size::Small));
+        col = col.child(lbl("Note"));
+        col = col.child(
+            Textarea::new(&self.action_input)
+                .w_full()
+                .h(px(120.0))
+                .with_size(Size::Small),
+        );
+        col
+    }
+
+    fn render_umodel_member(&self, _info: &SelectionInfo, cx: &mut Context<Self>, is_op: bool) -> Div {
+        let _ = cx;
+        let mut col = v_flex().w_full().gap_1();
+        col = col.child(lbl("Kind"));
+        col = col.child(div().text_sm().child(if is_op { "operation" } else { "attribute" }));
+        col = col.child(lbl("Name"));
+        col = col.child(Input::new(&self.name_input).w_full().with_size(Size::Small));
+        col = col.child(lbl("Type"));
+        col = col.child(Input::new(&self.type_input).w_full().with_size(Size::Small));
+        col
+    }
+
     fn render_named(&self, info: &SelectionInfo, cx: &mut Context<Self>) -> Div {
         let _ = (info, cx);
         v_flex()
@@ -1119,12 +1318,17 @@ impl Render for InspectorPane {
         if let Some(actions) = self.render_top_actions(&info, cx) {
             col = col.child(actions);
         }
-        col = col.child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Enter commits inputs · Ctrl+Enter commits code · empty code deletes block"),
-        );
+        if !matches!(
+            info.tag.as_str(),
+            "umodel" | "umodel_rel" | "umodel_attr" | "umodel_op"
+        ) {
+            col = col.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Enter commits inputs · Ctrl+Enter commits code · empty code deletes block"),
+            );
+        }
 
         let body: AnyElement = match info.tag.as_str() {
             "state" => self.render_state(&info, cx).into_any_element(),
@@ -1136,6 +1340,10 @@ impl Render for InspectorPane {
             "attribute" | "operation" => self.render_attr_op(&info, cx).into_any_element(),
             "statechart" => self.render_statechart().into_any_element(),
             "class" | "package" => self.render_named(&info, cx).into_any_element(),
+            "umodel" => self.render_umodel(&info, cx).into_any_element(),
+            "umodel_rel" => self.render_umodel_rel(&info, cx).into_any_element(),
+            "umodel_attr" => self.render_umodel_member(&info, cx, false).into_any_element(),
+            "umodel_op" => self.render_umodel_member(&info, cx, true).into_any_element(),
             _ => div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
@@ -1144,12 +1352,17 @@ impl Render for InspectorPane {
         };
         col = col.child(body);
 
-        col = col.child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("edit session: {}", self.flow.mode())),
-        );
+        if !matches!(
+            info.tag.as_str(),
+            "umodel" | "umodel_rel" | "umodel_attr" | "umodel_op"
+        ) {
+            col = col.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("edit session: {}", self.flow.mode())),
+            );
+        }
         if !self.flow.error_text().is_empty() {
             col = col.child(
                 div()

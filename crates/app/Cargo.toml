@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 qmodel-core = { path = "../qmodel-core" }
+umodel-core = { path = "../umodel-core" }
 rs_hsm_ = { path = "../../../rs_hsm_" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -20,8 +20,11 @@ use crate::components::explorer_pane::{ExplorerContent, ExplorerEvent, ExplorerP
 use crate::components::inspector_pane::{InspectorEvent, InspectorOp, InspectorPane, SelectionInfo};
 use crate::components::status_bar::StatusBar;
 use crate::components::toolbar::{Toolbar, ToolbarEvent, ToolbarProps};
+use crate::components::uml_diagram_pane::UmlAction;
 use crate::components::window_space::{WindowSpace, WindowSpaceEvent};
 use crate::machines::shell_flow::{ShellEffect, ShellEvt, ShellFlow};
+use umodel_core::layout as um_layout;
+use umodel_core::xml as um_xml;
 
 enum SelectionAfter {
     Keep,
@@ -77,9 +80,30 @@ impl OpenDoc {
     }
 }
 
+struct UModelOpen {
+    name: String,
+    path: PathBuf,
+    #[allow(dead_code)]
+    path_display: String,
+    text: String,
+    doc: um_xml::Doc,
+    problems: Vec<um_xml::Problem>,
+    folded: HashSet<String>,
+}
+
+impl UModelOpen {
+    fn first_error(&self) -> Option<String> {
+        self.problems
+            .iter()
+            .find(|p| p.sev == um_xml::Severity::Error)
+            .map(|p| format!("line {}: {}", p.line, p.msg))
+    }
+}
+
 pub struct Workspace {
     shell: ShellFlow,
     doc: Option<OpenDoc>,
+    umodel: Option<UModelOpen>,
     selection: Option<String>,
     status: String,
     error: Option<String>,
@@ -784,6 +808,110 @@ fn set_readonly(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn umodel_outline(doc: &um_xml::Doc) -> Vec<TreeNode> {
+    fn kind_of(tag: &str) -> Option<NodeKind> {
+        match tag {
+            "package" => Some(NodeKind::Package),
+            "subsystem" => Some(NodeKind::Subsystem),
+            "component" => Some(NodeKind::Component),
+            "interface" => Some(NodeKind::Interface),
+            _ => None,
+        }
+    }
+    fn walk(doc: &um_xml::Doc, node: usize) -> Vec<TreeNode> {
+        let mut out = Vec::new();
+        for &c in &doc.nodes[node].children {
+            let tag = doc.nodes[c].tag.as_str();
+            if umodel_core::is_member(tag) {
+                let key = umodel_core::node_key(doc, c);
+                let name = um_xml::attr(doc, c, "name").unwrap_or("?").to_string();
+                let ty = um_xml::attr(doc, c, "type").unwrap_or("").to_string();
+                let meta = if ty.is_empty() { tag.to_string() } else { ty };
+                let kind = if tag == "attribute" {
+                    NodeKind::Attribute
+                } else {
+                    NodeKind::Operation
+                };
+                out.push(TreeNode::typed(key, kind, name, meta, vec![]));
+                continue;
+            }
+            let Some(kind) = kind_of(tag) else {
+                continue;
+            };
+            let key = umodel_core::node_key(doc, c);
+            let name = um_xml::attr(doc, c, "name").unwrap_or("?").to_string();
+            let meta = if tag == "interface" {
+                let role = um_xml::attr(doc, c, "role").unwrap_or("provides");
+                format!("interface · {}", role)
+            } else {
+                kind_label(tag).to_string()
+            };
+            let kids = walk(doc, c);
+            out.push(TreeNode::typed(key, kind, name, meta, kids));
+        }
+        out
+    }
+    walk(doc, doc.root)
+}
+
+fn kind_label(tag: &str) -> &'static str {
+    match tag {
+        "package" => "package",
+        "subsystem" => "subsystem",
+        "component" => "component",
+        "interface" => "interface",
+        "note" => "note",
+        _ => "",
+    }
+}
+
+fn umodel_selection_info(doc: &um_xml::Doc, key: &str) -> Option<SelectionInfo> {
+    let info = um_layout::info_for_key(doc, key)?;
+    let mut s = SelectionInfo::default();
+    s.id = key.to_string();
+    s.line = info.line;
+    if umodel_core::is_member(&info.kind) {
+        s.tag = if info.kind == "attribute" {
+            "umodel_attr"
+        } else {
+            "umodel_op"
+        }
+        .to_string();
+        s.title = format!("{} {}", info.kind, info.name);
+        s.name = info.name;
+        s.type_name = info.type_name;
+        s.op_code = info.code;
+        s.action = info.note;
+    } else if umodel_core::is_relation(&info.kind) {
+        s.tag = "umodel_rel".to_string();
+        s.title = format!(
+            "{} {} → {}",
+            info.kind,
+            info.from.rsplit("::").next().unwrap_or(&info.from),
+            info.to.rsplit("::").next().unwrap_or(&info.to)
+        );
+        s.type_name = info.kind;
+        s.super_name = info.from;
+        s.target = info.to;
+        s.trig = info.label;
+        s.action = info.note;
+    } else {
+        s.tag = "umodel".to_string();
+        s.title = format!("{} {}", info.kind, info.name);
+        s.name = info.name;
+        if info.kind == "interface" {
+            s.umodel_role = if info.role.is_empty() {
+                "provides".to_string()
+            } else {
+                info.role
+            };
+        }
+        s.type_name = info.kind;
+        s.action = info.note;
+    }
+    Some(s)
+}
+
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
@@ -821,6 +949,13 @@ impl Workspace {
                         });
                         this.status = format!("outline: {}", label);
                         this.error = None;
+                    } else if let Some(u) = this.umodel.as_ref() {
+                        let title = format!("UML — {}", u.name);
+                        let key = id.clone();
+                        this.window_space.update(cx, |space, cx| {
+                            space.ensure_uml_window(&title, cx)
+                        });
+                        this.select(key, window, cx);
                     } else {
                         let sm = this.doc.as_ref().and_then(|doc| {
                             find_node_by_key(&doc.doc, &id)
@@ -866,7 +1001,11 @@ impl Workspace {
             |this, _, event: &WindowSpaceEvent, window, cx| match event {
                 WindowSpaceEvent::Select(id) => this.select(id.clone(), window, cx),
                 WindowSpaceEvent::ToggleFold(key) => {
-                    if let Some(doc) = this.doc.as_mut() {
+                    if let Some(u) = this.umodel.as_mut() {
+                        if !u.folded.remove(key) {
+                            u.folded.insert(key.clone());
+                        }
+                    } else if let Some(doc) = this.doc.as_mut() {
                         if !doc.folded.remove(key) {
                             doc.folded.insert(key.clone());
                         }
@@ -887,6 +1026,11 @@ impl Workspace {
                     let target = target.clone();
                     this.apply_top_initial(&key, &target, window, cx);
                 }
+                WindowSpaceEvent::UmlAction { key, action } => {
+                    let key = key.clone();
+                    let action = action.clone();
+                    this.apply_uml_action(&key, action, window, cx);
+                }
             },
         ));
         subs.push(cx.subscribe_in(
@@ -901,6 +1045,7 @@ impl Workspace {
         let mut ws = Self {
             shell,
             doc: None,
+            umodel: None,
             selection: None,
             status: "ready".to_string(),
             error: None,
@@ -1020,13 +1165,14 @@ impl Workspace {
     }
 
     fn refresh_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = match &self.doc {
-            Some(doc) => format!("{} — sm_hub", doc.name),
-            None => "sm_hub".to_string(),
+        let title = match (&self.doc, &self.umodel) {
+            (Some(doc), _) => format!("{} — sm_hub", doc.name),
+            (_, Some(u)) => format!("{} — sm_hub", u.name),
+            _ => "sm_hub".to_string(),
         };
         window.set_window_title(&title);
         let props = ToolbarProps {
-            has_document: self.doc.is_some(),
+            has_document: self.doc.is_some() || self.umodel.is_some(),
             dirty: self.shell.dirty(),
             can_undo: self
                 .doc
@@ -1038,6 +1184,7 @@ impl Workspace {
                 .as_ref()
                 .map(|doc| !doc.redo_stack.is_empty())
                 .unwrap_or(false),
+            is_umodel: self.umodel.is_some(),
         };
         let language = self
             .doc
@@ -1054,6 +1201,12 @@ impl Workspace {
             Some(doc) => (Some(doc.doc.clone()), doc.folded.clone()),
             None => (None, HashSet::new()),
         };
+        let uml_doc = self.umodel.as_ref().map(|u| u.doc.clone());
+        let uml_folded = self
+            .umodel
+            .as_ref()
+            .map(|u| u.folded.clone())
+            .unwrap_or_default();
         let sm_list = hsm_doc.as_ref().map(sm_infos).unwrap_or_default();
         let scopes: HashMap<String, (usize, usize)> = sm_list
             .iter()
@@ -1078,6 +1231,12 @@ impl Workspace {
                     cx.notify();
                 });
             }
+            if let Some(pane) = space.uml_view() {
+                pane.update(cx, |pane, cx| {
+                    pane.set_view(uml_doc.clone(), uml_folded.clone(), selected.clone());
+                    cx.notify();
+                });
+            }
             cx.notify();
         });
 
@@ -1096,6 +1255,14 @@ impl Workspace {
     }
 
     fn explorer_content(&self) -> ExplorerContent {
+        if let Some(u) = &self.umodel {
+            return ExplorerContent {
+                has_document: true,
+                is_umodel: true,
+                model: umodel_outline(&u.doc),
+                files: Vec::new(),
+            };
+        }
         let Some(doc) = &self.doc else {
             return ExplorerContent::default();
         };
@@ -1103,6 +1270,7 @@ impl Workspace {
         let files = build_file_tree(&doc.file_paths());
         ExplorerContent {
             has_document: true,
+            is_umodel: false,
             model,
             files,
         }
@@ -1110,8 +1278,9 @@ impl Workspace {
 
     fn dispatch_shell(&mut self, event: ShellEvt, window: &mut Window, cx: &mut Context<Self>) {
         let effects = self.shell.dispatch(&event);
-        if !self.shell.has_document() && self.doc.is_some() {
+        if !self.shell.has_document() && (self.doc.is_some() || self.umodel.is_some()) {
             self.doc = None;
+            self.umodel = None;
             self.selection = None;
             self.status = "document closed".to_string();
             self.error = None;
@@ -1137,9 +1306,15 @@ impl Workspace {
                 ShellEffect::ShowSaveAsDialog => self.open_save_as_dialog(window, cx),
                 ShellEffect::ShowDiscardConfirm => self.open_discard_confirm(window, cx),
                 ShellEffect::SaveDocument => {
-                    let write = match &self.doc {
-                        Some(doc) => std::fs::write(&doc.path, &doc.text).map(|_| doc.name.clone()),
-                        None => Ok(String::new()),
+                    let write = if let Some(u) = &self.umodel {
+                        std::fs::write(&u.path, &u.text).map(|_| u.name.clone())
+                    } else {
+                        match &self.doc {
+                            Some(doc) => {
+                                std::fs::write(&doc.path, &doc.text).map(|_| doc.name.clone())
+                            }
+                            None => Ok(String::new()),
+                        }
                     };
                     match write {
                         Ok(name) => {
@@ -1183,6 +1358,9 @@ impl Workspace {
                 }
             }
             ToolbarEvent::SaveAs => {
+                if self.umodel.is_some() {
+                    return;
+                }
                 if self.shell.has_document() {
                     self.dispatch_shell(ShellEvt::SAVE_AS_SIG, window, cx);
                 }
@@ -1193,6 +1371,9 @@ impl Workspace {
             ToolbarEvent::Undo => self.undo(window, cx),
             ToolbarEvent::Redo => self.redo(window, cx),
             ToolbarEvent::Generate => {
+                if self.umodel.is_some() {
+                    return;
+                }
                 if self.shell.has_document() {
                     let pending = self.inspector.update(cx, |pane, cx| pane.pending_ops(cx));
                     if !pending.is_empty() {
@@ -1210,6 +1391,9 @@ impl Workspace {
                 }
             }
             ToolbarEvent::LanguageChanged(lang) => {
+                if self.umodel.is_some() {
+                    return;
+                }
                 if let Some(doc) = self.doc.as_mut() {
                     doc.language = lang.clone();
                     let key = model_key(&doc.path_display);
@@ -1226,6 +1410,9 @@ impl Workspace {
     }
 
     fn selection_info_for_key(&self, id: &str) -> Option<SelectionInfo> {
+        if let Some(u) = &self.umodel {
+            return umodel_selection_info(&u.doc, id);
+        }
         let doc = self.doc.as_ref()?;
         hsm_selection_info(&doc.doc, id)
     }
@@ -1289,6 +1476,10 @@ impl Workspace {
     }
 
     fn write_document_to_disk(&self) -> Result<(), String> {
+        if let Some(u) = &self.umodel {
+            return std::fs::write(&u.path, &u.text)
+                .map_err(|e| format!("save failed: {}", e));
+        }
         let Some(doc) = self.doc.as_ref() else {
             return Ok(());
         };
@@ -1377,6 +1568,477 @@ impl Workspace {
         self.commit_document_change(status, window, cx);
     }
 
+    fn apply_uml_action(
+        &mut self,
+        key: &str,
+        action: UmlAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = self.umodel.as_ref().map(|u| u.text.clone()) else {
+            return;
+        };
+        match action {
+            UmlAction::MoveUp | UmlAction::MoveDown => {
+                if key.is_empty() {
+                    return;
+                }
+                let dir = if matches!(action, UmlAction::MoveUp) { -1 } else { 1 };
+                let Some(kind) = self
+                    .umodel
+                    .as_ref()
+                    .and_then(|u| um_layout::info_for_key(&u.doc, key))
+                    .map(|i| i.kind)
+                else {
+                    return;
+                };
+                let res = if matches!(kind.as_str(), "dependency" | "realize") {
+                    umodel_core::ops::move_dependency(&text, key, dir)
+                } else {
+                    umodel_core::ops::move_element(&text, key, dir)
+                };
+                let status = format!("moved {} {}", kind, if dir < 0 { "up" } else { "down" });
+                self.finish_umodel_text(res, status, Some(key.to_string()), false, window, cx);
+            }
+            UmlAction::Delete => {
+                if key.is_empty() {
+                    return;
+                }
+                let res = umodel_core::ops::delete_node(&text, key);
+                self.finish_umodel_text(res, "deleted UML node".to_string(), None, true, window, cx);
+            }
+            UmlAction::AddElement(kind) => {
+                let parent = key.to_string();
+                self.open_umodel_new_element_dialog(parent, kind, window, cx);
+            }
+            UmlAction::AddMember(kind) => {
+                let iface = key.to_string();
+                self.open_umodel_new_member_dialog(iface, kind, window, cx);
+            }
+            UmlAction::AddDependency(to) => {
+                self.add_uml_relation(key, &to, "dependency", &text, window, cx);
+            }
+            UmlAction::AddRealize(to) => {
+                self.add_uml_relation(key, &to, "realize", &text, window, cx);
+            }
+            UmlAction::ChangeRelationTarget(to) => {
+                let Some(kind) = self
+                    .umodel
+                    .as_ref()
+                    .and_then(|u| um_layout::info_for_key(&u.doc, key))
+                    .map(|i| i.kind)
+                    .filter(|k| k == "dependency" || k == "realize")
+                else {
+                    return;
+                };
+                let res = umodel_core::ops::set_relation_target(&text, key, &to);
+                self.finish_umodel_text(
+                    res,
+                    format!(
+                        "changed {} target -> {}",
+                        kind,
+                        to.rsplit("::").next().unwrap_or(&to)
+                    ),
+                    Some(key.to_string()),
+                    false,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn add_uml_relation(
+        &mut self,
+        from: &str,
+        to: &str,
+        tag: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if from.is_empty() || to.is_empty() {
+            return;
+        }
+        let res = if tag == "realize" {
+            umodel_core::ops::add_realize(text, from, to)
+        } else {
+            umodel_core::ops::add_dependency(text, from, to)
+        };
+        let new_key = res.as_ref().ok().and_then(|new_text| {
+            let doc = um_xml::parse(new_text).ok()?;
+            let last = doc.nodes[doc.root]
+                .children
+                .iter()
+                .rev()
+                .copied()
+                .find(|&c| doc.nodes[c].tag == tag)?;
+            Some(umodel_core::node_key(&doc, last))
+        });
+        self.finish_umodel_text(
+            res,
+            format!("added {} -> {}", tag, to.rsplit("::").next().unwrap_or(to)),
+            new_key,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    fn open_umodel_new_element_dialog(
+        &mut self,
+        parent: String,
+        kind: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let type_name = kind.clone();
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let input_for_ok = name_input.clone();
+            let parent_for_ok = parent.clone();
+            let kind_for_ok = type_name.clone();
+            dialog
+                .title(format!("New {}", kind_for_ok))
+                .w(px(420.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if parent_for_ok.is_empty() {
+                                    "At model root".to_string()
+                                } else {
+                                    format!("Inside {}", parent_for_ok)
+                                }),
+                        )
+                        .child(div().text_sm().child("Name"))
+                        .child(Input::new(&name_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("uml-new-elem-cancel")
+                                .with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("uml-new-elem-create")
+                                .with_size(Size::Small)
+                                .label("Create")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let name = input_for_ok.read(cx).value().trim().to_string();
+                    weak.update(cx, |this, cx| {
+                        this.add_umodel_element_entry(
+                            &parent_for_ok,
+                            &kind_for_ok,
+                            &name,
+                            window,
+                            cx,
+                        )
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn add_umodel_element_entry(
+        &mut self,
+        parent: &str,
+        kind: &str,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = raw.trim();
+        if name.is_empty() {
+            self.inspector_fail("name cannot be empty", window, cx);
+            return false;
+        }
+        let Some(text) = self.umodel.as_ref().map(|u| u.text.clone()) else {
+            return false;
+        };
+        let parent_opt = if parent.is_empty() { None } else { Some(parent) };
+        let res = umodel_core::ops::add_element(&text, parent_opt, kind, name);
+        let new_key = if parent.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{}", parent, name)
+        };
+        self.finish_umodel_text(
+            res,
+            format!("added {} {}", kind, name),
+            Some(new_key),
+            false,
+            window,
+            cx,
+        )
+    }
+
+    fn open_umodel_new_member_dialog(
+        &mut self,
+        iface: String,
+        kind: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let type_name = kind.clone();
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("name"));
+        let default_type = if kind == "operation" { "void" } else { "u32" };
+        let ty_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("type")
+                .default_value(default_type)
+        });
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let name_for_ok = name_input.clone();
+            let ty_for_ok = ty_input.clone();
+            let iface_for_ok = iface.clone();
+            let kind_for_ok = type_name.clone();
+            dialog
+                .title(format!("New {}", kind_for_ok))
+                .w(px(440.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("In interface {}", iface_for_ok)),
+                        )
+                        .child(div().text_sm().child("Name"))
+                        .child(Input::new(&name_input).w_full().with_size(Size::Small))
+                        .child(div().text_sm().child("Type"))
+                        .child(Input::new(&ty_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("uml-new-member-cancel")
+                                .with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("uml-new-member-create")
+                                .with_size(Size::Small)
+                                .label("Create")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let name = name_for_ok.read(cx).value().trim().to_string();
+                    let ty = ty_for_ok.read(cx).value().trim().to_string();
+                    weak.update(cx, |this, cx| {
+                        this.add_umodel_member_entry(
+                            &iface_for_ok,
+                            &kind_for_ok,
+                            &name,
+                            &ty,
+                            window,
+                            cx,
+                        )
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn add_umodel_member_entry(
+        &mut self,
+        iface: &str,
+        kind: &str,
+        raw_name: &str,
+        raw_type: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = raw_name.trim();
+        let type_name = raw_type.trim();
+        if name.is_empty() {
+            self.inspector_fail("name cannot be empty", window, cx);
+            return false;
+        }
+        let Some(text) = self.umodel.as_ref().map(|u| u.text.clone()) else {
+            return false;
+        };
+        let res = umodel_core::ops::add_member(&text, iface, kind, name, type_name);
+        let new_key = format!("{}::{}:{}", iface, kind, name);
+        self.finish_umodel_text(
+            res,
+            format!("added {} {}: {}", kind, name, type_name),
+            Some(new_key),
+            false,
+            window,
+            cx,
+        )
+    }
+
+    fn finish_umodel_text(
+        &mut self,
+        res: Result<String, String>,
+        status: String,
+        new_key: Option<String>,
+        clear_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(text) = self.umodel.as_ref().map(|u| u.text.clone()) else {
+            return false;
+        };
+        let new_text = match res {
+            Ok(t) => t,
+            Err(e) => {
+                self.inspector_fail(&e, window, cx);
+                return false;
+            }
+        };
+        if new_text != text {
+            let parsed = match um_xml::parse(&new_text) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.inspector_fail(&e.to_string(), window, cx);
+                    return false;
+                }
+            };
+            let problems = umodel_core::check(&new_text);
+            let write_path = self.umodel.as_ref().map(|u| u.path.clone());
+            if let Some(u) = self.umodel.as_mut() {
+                u.text = new_text.clone();
+                u.doc = parsed;
+                u.problems = problems;
+            }
+            if clear_selection {
+                self.selection = None;
+            } else if let Some(k) = new_key {
+                self.selection = Some(k);
+            }
+            let info = self.current_selection_info();
+            self.inspector
+                .update(cx, |pane, cx| pane.set_target(info, window, cx));
+            match write_path.map(|p| std::fs::write(p, &new_text)) {
+                Some(Ok(())) => {
+                    self.status = format!("{} · saved", status);
+                    self.error = self.umodel.as_ref().and_then(|u| u.first_error());
+                    self.dispatch_shell(ShellEvt::SAVED_SIG, window, cx);
+                }
+                Some(Err(e)) => {
+                    self.status = status;
+                    self.error = Some(format!("save failed: {}", e));
+                    self.dispatch_shell(ShellEvt::EDIT_SIG, window, cx);
+                }
+                None => {}
+            }
+        } else {
+            let info = self.current_selection_info();
+            self.inspector
+                .update(cx, |pane, cx| pane.set_target(info, window, cx));
+        }
+        true
+    }
+
+    fn apply_umodel_inspector_op(
+        &mut self,
+        op: InspectorOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.selection.clone() else {
+            return;
+        };
+        let Some(text) = self.umodel.as_ref().map(|u| u.text.clone()) else {
+            return;
+        };
+        let Some(kind) = self
+            .umodel
+            .as_ref()
+            .and_then(|u| um_layout::info_for_key(&u.doc, &key))
+            .map(|i| i.kind)
+        else {
+            return;
+        };
+        let status: String;
+        let mut new_key: Option<String> = None;
+        let clear_selection = false;
+        let res = match op {
+            InspectorOp::UmodelRename { new_name } => {
+                let trimmed = new_name.trim().to_string();
+                if trimmed.is_empty() {
+                    self.inspector_fail("name cannot be empty", window, cx);
+                    return;
+                }
+                status = format!("renamed UML element -> {}", trimmed);
+                new_key = Some(umodel_core::ops::renamed_key(&key, &kind, &trimmed));
+                umodel_core::ops::rename_element(&text, &key, &trimmed)
+            }
+            InspectorOp::UmodelSetKind { kind: new_kind } => {
+                status = format!("switched UML element -> {}", new_kind);
+                umodel_core::ops::set_element_kind(&text, &key, &new_kind)
+            }
+            InspectorOp::UmodelSetNote { note } => {
+                status = if note.trim().is_empty() {
+                    "removed UML note".to_string()
+                } else {
+                    "updated UML note".to_string()
+                };
+                umodel_core::ops::set_element_note(&text, &key, &note)
+            }
+            InspectorOp::UmodelSetInterfaceRole { role } => {
+                status = format!("interface role -> {}", role);
+                umodel_core::ops::set_interface_role(&text, &key, &role)
+            }
+            InspectorOp::UmodelSetRelKind { kind } => {
+                status = format!("relation kind -> {}", kind);
+                umodel_core::ops::set_relation_kind(&text, &key, &kind)
+            }
+            InspectorOp::UmodelSetRelLabel { label } => {
+                status = if label.trim().is_empty() {
+                    "removed dependency label".to_string()
+                } else {
+                    format!("dependency label = {}", label.trim())
+                };
+                umodel_core::ops::set_relation_label(&text, &key, &label)
+            }
+            InspectorOp::UmodelSetRelNote { note } => {
+                status = if note.trim().is_empty() {
+                    "removed dependency note".to_string()
+                } else {
+                    "updated dependency note".to_string()
+                };
+                umodel_core::ops::set_element_note(&text, &key, &note)
+            }
+            InspectorOp::UmodelSetMemberType { type_name } => {
+                status = format!("member type -> {}", type_name);
+                umodel_core::ops::set_member_type(&text, &key, &type_name)
+            }
+            InspectorOp::UmodelMove { dir } => {
+                status = format!("moved UML node {}", if dir < 0 { "up" } else { "down" });
+                new_key = Some(key.clone());
+                umodel_core::ops::move_element(&text, &key, dir)
+            }
+            InspectorOp::UmodelMoveRel { dir } => {
+                status = format!("moved dependency {}", if dir < 0 { "up" } else { "down" });
+                new_key = Some(key.clone());
+                umodel_core::ops::move_dependency(&text, &key, dir)
+            }
+            _ => return,
+        };
+        self.finish_umodel_text(res, status, new_key, clear_selection, window, cx);
+    }
+
     fn apply_inspector_op(
         &mut self,
         op: InspectorOp,
@@ -1393,6 +2055,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.umodel.is_some() {
+            self.apply_umodel_inspector_op(op, window, cx);
+            return;
+        }
         let Some(info) = self.current_selection_info() else {
             return;
         };
@@ -1670,6 +2336,16 @@ impl Workspace {
                 after = SelectionAfter::Keep;
                 res = ops::set_attribute(&text, info.line, "evt", evt.as_deref());
             }
+            InspectorOp::UmodelRename { .. }
+            | InspectorOp::UmodelSetKind { .. }
+            | InspectorOp::UmodelSetNote { .. }
+            | InspectorOp::UmodelSetInterfaceRole { .. }
+            | InspectorOp::UmodelSetRelKind { .. }
+            | InspectorOp::UmodelSetRelLabel { .. }
+            | InspectorOp::UmodelSetRelNote { .. }
+            | InspectorOp::UmodelSetMemberType { .. }
+            | InspectorOp::UmodelMove { .. }
+            | InspectorOp::UmodelMoveRel { .. } => return,
         }
 
         self.finish_inspector_op(res, after, status, reload_fields, window, cx);
@@ -1807,6 +2483,44 @@ impl Workspace {
                 return false;
             }
         };
+        if path.extension().and_then(|e| e.to_str()) == Some("umodel") {
+            let parsed = match um_xml::parse(&text) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    self.status = "open failed".to_string();
+                    self.error = Some(format!("parse error: {}", e));
+                    self.refresh_ui(window, cx);
+                    return false;
+                }
+            };
+            let problems = umodel_core::check(&text);
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model.umodel")
+                .to_string();
+            let path_display = path.display().to_string();
+            self.doc = None;
+            self.umodel = Some(UModelOpen {
+                name: name.clone(),
+                path,
+                path_display,
+                text,
+                doc: parsed,
+                problems,
+                folded: HashSet::new(),
+            });
+            self.selection = None;
+            self.inspector
+                .update(cx, |pane, cx| pane.set_target(None, window, cx));
+            let title = format!("UML — {}", name);
+            self.window_space
+                .update(cx, |space, cx| space.reset_for_umodel(&title, cx));
+            self.status = format!("{} {}", verb, name);
+            self.error = self.umodel.as_ref().and_then(|u| u.first_error());
+            self.dispatch_shell(ShellEvt::DOCUMENT_OPENED_SIG, window, cx);
+            return true;
+        }
         let parsed = match xml::parse(&text) {
             Ok(doc) => doc,
             Err(e) => {
@@ -1828,6 +2542,7 @@ impl Workspace {
             .into_iter()
             .map(|info| (info.id, info.title))
             .collect();
+        self.umodel = None;
         self.doc = Some(OpenDoc {
             name: name.clone(),
             path,
@@ -1973,12 +2688,51 @@ impl Workspace {
         });
     }
 
+    fn spawn_model_process(path: &Path) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {}", e))?;
+        std::process::Command::new(exe)
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("spawn failed: {}", e))
+    }
+
+    fn open_model_request(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.doc.is_some() || self.umodel.is_some() {
+            match Self::spawn_model_process(&path) {
+                Ok(()) => {
+                    self.status = format!("opened {} in new process", path.display());
+                    self.error = None;
+                    self.refresh_ui(window, cx);
+                    true
+                }
+                Err(e) => {
+                    self.status = "open failed".to_string();
+                    self.error = Some(e);
+                    self.refresh_ui(window, cx);
+                    false
+                }
+            }
+        } else {
+            self.open_document_path(path, "opened", window, cx)
+        }
+    }
+
+    pub fn open_startup_model(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_document_path(path, "opened", window, cx);
+    }
+
     fn open_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
         {
             let start = self.dialog_start_dir();
             if let Some(path) = crate::winfile::open_file(&start) {
-                self.open_document_path(path, "opened", window, cx);
+                let _ = self.open_model_request(path, window, cx);
             }
         }
         #[cfg(not(windows))]
@@ -1993,7 +2747,7 @@ impl Workspace {
             .doc
             .as_ref()
             .map(|doc| doc.path_display.clone())
-            .unwrap_or_else(|| "models/model.qmodel".to_string());
+            .unwrap_or_else(|| self.umodel.as_ref().map(|u| u.path_display.clone()).unwrap_or_else(|| "models/model.qmodel".to_string()));
         let path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("models/model.qmodel")
@@ -2013,7 +2767,7 @@ impl Workspace {
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("Path to .qmodel"),
+                                .child("Path to .qmodel / .umodel"),
                         )
                         .child(Input::new(&path_input).w_full().with_size(Size::Small)),
                 )
@@ -2038,7 +2792,7 @@ impl Workspace {
                     }
                     let path = PathBuf::from(raw);
                     weak.update(cx, |this, cx| {
-                        this.open_document_path(path, "opened", window, cx)
+                        this.open_model_request(path, window, cx)
                     })
                     .unwrap_or(false)
                 })
@@ -2975,7 +3729,7 @@ impl Render for Workspace {
 mod tests {
     use super::{
         codegen_language, find_key_for_element, generate_model_files, hsm_selection_info,
-        model_outline, new_model_template, sm_infos,
+        model_outline, new_model_template, sm_infos, umodel_outline, umodel_selection_info,
     };
     use qmodel_core::codegen::Language;
     use crate::components::explorer_pane::NodeKind;
@@ -3031,6 +3785,72 @@ $define_sm${P::C}
         assert!(err.contains("invalid output path"), "{}", err);
         let _ = super::clear_readonly(&p);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn architecture_umodel_parses_outlines_and_selects() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/architecture.umodel");
+        let text = std::fs::read_to_string(path).expect("read umodel");
+        assert!(
+            umodel_core::check(&text)
+                .iter()
+                .all(|p| p.sev != umodel_core::xml::Severity::Error),
+            "{:?}",
+            umodel_core::check(&text)
+        );
+        let doc = umodel_core::xml::parse(&text).expect("parse");
+        let outline = umodel_outline(&doc);
+        let pkg = outline
+            .iter()
+            .find(|n| n.label == "SmHub")
+            .expect("SmHub package");
+        assert_eq!(pkg.kind, Some(NodeKind::Package));
+        let core = pkg
+            .children
+            .iter()
+            .find(|n| n.label == "Core")
+            .expect("Core subsystem");
+        assert_eq!(core.kind, Some(NodeKind::Subsystem));
+        assert!(core.children.iter().any(|n| n.label == "Workspace"));
+        let store = core
+            .children
+            .iter()
+            .find(|n| n.label == "DocumentStore")
+            .expect("DocumentStore component");
+        let doc_iface = store
+            .children
+            .iter()
+            .find(|n| n.label == "IDocument")
+            .expect("IDocument interface");
+        assert!(doc_iface.children.iter().any(|n| n.label == "path"));
+        assert!(doc_iface.children.iter().any(|n| n.label == "open"));
+        assert!(store.children.iter().any(|n| n.label == "ICodec"));
+        let info = umodel_selection_info(&doc, "SmHub::Core::Workspace").expect("workspace info");
+        assert_eq!(info.tag, "umodel");
+        assert_eq!(info.type_name, "component");
+        assert_eq!(info.name, "Workspace");
+        assert!(info.action.contains("one model per process"), "{:?}", info.action);
+        let iface = umodel_selection_info(&doc, "SmHub::Core::DocumentStore::IDocument")
+            .expect("interface info");
+        assert_eq!(iface.tag, "umodel");
+        assert_eq!(iface.type_name, "interface");
+        assert_eq!(iface.umodel_role, "provides");
+        let rel_info = umodel_selection_info(&doc, "dependency#0").expect("dependency info");
+        assert_eq!(rel_info.tag, "umodel_rel");
+        assert_eq!(rel_info.type_name, "dependency");
+        let lay = umodel_core::layout::layout(&doc, &HashSet::new());
+        assert_eq!(lay.rows.len(), 27);
+        assert_eq!(lay.links.len(), 7);
+        assert!(lay.rows.iter().any(|r| r.kind == umodel_core::layout::RowKind::Realize));
+        let rel_info2 = umodel_selection_info(&doc, "realize#0").expect("realize info");
+        assert_eq!(rel_info2.tag, "umodel_rel");
+        assert_eq!(rel_info2.type_name, "realize");
+        assert!(lay.rows.iter().any(|r| r.kind == umodel_core::layout::RowKind::Dependency));
+        assert!(lay.rows.iter().any(|r| {
+            r.kind == umodel_core::layout::RowKind::Interface
+                && r.label == "ICodec"
+                && r.role == Some(umodel_core::layout::InterfaceRole::Requires)
+        }));
     }
 
     #[test]

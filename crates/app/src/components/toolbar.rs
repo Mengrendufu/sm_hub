@@ -23,6 +23,7 @@ pub struct ToolbarProps {
     pub dirty: bool,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub is_umodel: bool,
 }
 
 pub struct Toolbar {
@@ -59,6 +60,7 @@ impl Toolbar {
                 dirty: false,
                 can_undo: false,
                 can_redo: false,
+                is_umodel: false,
             },
             lang_select,
             _lang_sub,
@@ -87,6 +89,7 @@ impl Render for Toolbar {
         let can_undo = self.props.can_undo;
         let can_redo = self.props.can_redo;
         let dirty = self.props.dirty;
+        let is_umodel = self.props.is_umodel;
         let size = Size::Small;
 
         v_flex()
@@ -133,7 +136,7 @@ impl Render for Toolbar {
                         Button::new("tb-save-as")
                             .label("Save As…")
                             .with_size(size)
-                            .disabled(!has_doc)
+                            .disabled(!has_doc || is_umodel)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 cx.emit(ToolbarEvent::SaveAs);
                             })),
@@ -188,7 +191,7 @@ impl Render for Toolbar {
                             .label("Generate")
                             .primary()
                             .with_size(size)
-                            .disabled(!has_doc)
+                            .disabled(!has_doc || is_umodel)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 cx.emit(ToolbarEvent::Generate);
                             })),
@@ -198,7 +201,7 @@ impl Render for Toolbar {
                             Select::new(&self.lang_select)
                                 .w_full()
                                 .with_size(size)
-                                .disabled(!has_doc),
+                                .disabled(!has_doc || is_umodel),
                         ),
                     )
                     .child(div().flex_1()),

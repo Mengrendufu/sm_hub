@@ -4,8 +4,9 @@ sm_hub 的目标是用同一套 **线性表示法**（无坐标，文本权威�
 HSM 状态图与普通 UML 结构设计（package / subsystem / component / interface /
 note / 依赖），降低人和 agent 用 UML 哲学沟通的成本。
 
-当前阶段：组件化操作壳 + **HSM 真实解析/布局/渲染** 已接入
-（`crates/qmodel-core` 从 rs_statechart 迁入；C / Rust 代码生成已真实接入，UML 仍为后续路线）。
+当前阶段：组件化操作壳 + **HSM 真实解析/布局/渲染** 已接入，**`.umodel` UML 第一版**
+（package / subsystem / component / interface / note + provides / requires / realizes 解析与线性层级视图）也已接入；
+`crates/qmodel-core` 从 rs_statechart 迁入，C / Rust 代码生成已真实接入。
 
 ## 视觉风格
 
@@ -43,14 +44,16 @@ crates/app/                    GPUI 应用（二进制 sm_hub）
   src/main.rs                  入口（gpui-kit init + open_window）
   src/shell/                   Workspace：编排、真实文档、对话框、快捷键、语言记忆
   src/components/              Toolbar / ExplorerPane / WindowSpace / HsmDiagramPane /
-                               DiagramPane(UML mock) / FileEditorPane / InspectorPane / StatusBar
+                               UmlDiagramPane / FileEditorPane / InspectorPane / StatusBar
   src/winfile.rs               Windows 原生文件对话框（仅 Windows 编译）
   src/machines/mod.rs          生成模块声明
   src/machines/generated/      由 models/*.qmodel 生成的只读 Rust
 crates/qmodel-core/            从 rs_statechart 迁入：xml / check / layout / ops / codegen
+crates/umodel-core/            正交的 umodel-1 解析/校验/层级布局（package/subsystem/component/interface/note + relations）
 crates/xtask/                  开发辅助：check / gen（调用本地 qmodel-core）
 models/shell_flow.qmodel       窗口壳文档生命周期 HSM（含 dirty 守卫 + effects）
 models/inspector_flow.qmodel   Inspector 编辑会话 HSM（idle/dirty/error + reset 继承）
+models/architecture.umodel      第一版 UML 架构示例（provides / requires / realizes + notes）
 run.sh / win.sh / win.ps1 / win.cmd   构建运行脚本（Linux / Windows）
 ```
 
@@ -210,9 +213,61 @@ WindowSpace 占据剩余空间。
 - 对话框：`Enter` = Confirm（Create/Open/Save/Discard），`Esc` = Cancel；
   校验失败时 Confirm 返回 false 保持对话框打开。
 
+## UML / umodel-1（第一版）
+
+`.umodel` 是与 `.qmodel` 正交的独立 UML 架构模型格式（`crates/umodel-core`）：
+
+```xml
+<umodel format="umodel-1">
+<package name="SmHub">
+    <note><![CDATA[可选补充说明，挂在任意元素下]]></note>
+    <subsystem name="Core">
+        <component name="DocumentStore">
+            <interface name="IDocument" role="provides">
+                <attribute name="path" type="String"/>
+                <operation name="open" type="bool"/>
+            </interface>
+            <interface name="ICodec" role="requires"/>
+        </component>
+        <component name="Workspace">
+            <interface name="IWorkspace" role="provides"/>
+        </component>
+    </subsystem>
+</package>
+<dependency from="SmHub::Core::Workspace" to="SmHub::Core::DocumentStore::IDocument" label="open/save"/>
+</umodel>
+```
+
+- 元素：`package` / `subsystem` / `component` / `interface`；`note` 不是独立元素，而是任意元素下的
+  `<note><![CDATA[...]]></note>` 补充说明；
+- `interface` 是 component 自有接口，`role="provides"` / `role="requires"`（缺省按 provides）决定其
+  显示形状：provides = 实心圆球，requires = 开口 socket；interface 可包含 `attribute` / `operation`
+  （形态自由：任意属性、任意嵌套子标签、name/type 可随意书写或省略，不参与代码生成，校验只保护
+  接口自身结构与引用）以及 `<note>`；
+- 跨元素依赖使用统一的 `<dependency from=... to=... label=.../>`：目标必须是
+  `component` / `interface` / `subsystem`，引用支持短名（唯一时）或 `A::B::C` 限定路径；
+- 视图 `UmlDiagramPane` 高度借鉴 HSM 线性图渲染：画布负责层级引导线、kind 图标、元素 rail、折叠三角与选中高亮；
+  dependency（实心箭头，蓝）与 realize（空心三角，紫）都作为显式的 TRANSITION 行堆叠在源元素下
+  （与 HSM transition 同思路），用 lane + 箭头指向目标元素；
+  接口图标按 provides（圆球）/ requires（socket）显示不同形状；左下角图例同步展示；
+- Inspector 支持 umodel 元素编辑：Name、Note（清空删除 `<note>` 块）、Kind 在
+  package/subsystem/component/interface 间切换（切换后自动校验结构，非法则报错不落盘）、
+  interface 的 Role（provides/requires）切换；interface 的 attribute/operation 只编辑 Name/Type（签名），
+  没有 Code 编辑框（member 内部形态自由，不改写/不校验）；dependency/realize 行可切换 Kind（dependency/realize）、
+  编辑 Label/Note（From/To 只读）；
+  各类 umodel 行（元素 / 成员 / dependency）都有 Move up/down；改名会同步更新 dependency 的引用；
+- UML 视图右键菜单：元素行可 Move up/down、Delete、按 kind 新增子元素（package/subsystem/component/interface）、
+  interface 可 New Attribute/New Operation、`Add Dependency` / `Add Realize` 子菜单直接指向目标
+  component/interface/subsystem（realize 用于配合 required interface 的反向依赖）；已建立的
+  dependency/realize 行及其箭头上右键都有 `Change Target` 子菜单，可改选它依赖的目标元素；
+  member/dependency 行可 Move up/down、Delete；空白处右键可在模型根新增顶层元素；
+- 单进程只打开一个模型：当前无模型时在当前进程打开，已有模型时 `Open` 通过 `spawn` 新进程传入路径打开；
+  启动支持 `sm_hub <path.qmodel|path.umodel>`；umodel 下 Generate / Save As / Language 置灰；
+- 示例：`models/architecture.umodel`。
+
 ## 后续路线
 
 1. 补齐 Inspector 的其余 ops 与拖拽 retarget。
 2. 接入文件监听（外部编辑自动重载）与只读生成文件确认流程。
 3. InspectorFlow 完整接线（`apply_ok` / `draft_edited`）。
-4. 按 qmodel-2 扩展 UML 语义（package / subsystem / component / interface / note / 依赖）与真实 UML 渲染。
+4. umodel 第二版：关系选中/编辑、增删元素、undo/redo、更多 UML 元素与投影。

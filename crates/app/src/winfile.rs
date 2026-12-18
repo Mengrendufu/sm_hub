@@ -63,7 +63,7 @@
     }
 
     fn filter_wide() -> Vec<u16> {
-        "qmodel files\0*.qmodel;*.xml\0All files\0*.*\0\0"
+        "model files\0*.qmodel;*.umodel;*.xml\0All files\0*.*\0\0"
             .encode_utf16()
             .collect()
     }
@@ -136,7 +136,7 @@
     }
 
     pub fn open_file(start_dir: &Path) -> Option<PathBuf> {
-        run_dialog(false, "Open statechart model", start_dir, None, None)
+        run_dialog(false, "Open model", start_dir, None, None)
     }
 
     pub fn save_file(start_dir: &Path, initial_name: &str, title: &str) -> Option<PathBuf> {

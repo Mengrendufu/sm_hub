@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use crate::components::file_editor_pane::FileEditorPane;
 use crate::components::hsm_diagram_pane::{HsmDiagramPane, HsmEvent};
+use crate::components::uml_diagram_pane::{UmlAction, UmlDiagramPane, UmlEvent};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowSpaceEvent {
@@ -15,12 +16,14 @@ pub enum WindowSpaceEvent {
     Delete(String),
     AddTopState(String),
     SetTopInitial { key: String, target: String },
+    UmlAction { key: String, action: UmlAction },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FloatKind {
     Sm,
     File,
+    Uml,
 }
 
 #[derive(Clone)]
@@ -70,6 +73,7 @@ struct ResizeState {
 pub struct WindowSpace {
     sm_views: HashMap<String, Entity<HsmDiagramPane>>,
     file_views: HashMap<String, Entity<FileEditorPane>>,
+    uml_views: HashMap<String, Entity<UmlDiagramPane>>,
     windows: Vec<FloatWindow>,
     focused: Option<String>,
     drag: Option<DragState>,
@@ -86,6 +90,7 @@ impl WindowSpace {
         Self {
             sm_views: HashMap::new(),
             file_views: HashMap::new(),
+            uml_views: HashMap::new(),
             windows: Vec::new(),
             focused: None,
             drag: None,
@@ -113,6 +118,7 @@ impl WindowSpace {
         self.windows.clear();
         self.sm_views.clear();
         self.file_views.clear();
+        self.uml_views.clear();
         self._subs.clear();
         self.focused = None;
         self.drag = None;
@@ -128,6 +134,7 @@ impl WindowSpace {
         self.windows.clear();
         self.sm_views.clear();
         self.file_views.clear();
+        self.uml_views.clear();
         self._subs.clear();
         self.drag = None;
         self.resize = None;
@@ -208,6 +215,79 @@ impl WindowSpace {
             });
         }
         self.bring_to_front(&win_id, cx);
+        cx.notify();
+    }
+
+    pub fn uml_view(&self) -> Option<Entity<UmlDiagramPane>> {
+        self.uml_views.get("uml").cloned()
+    }
+
+    pub fn reset_for_umodel(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.windows.clear();
+        self.sm_views.clear();
+        self.file_views.clear();
+        self.uml_views.clear();
+        self._subs.clear();
+        self.drag = None;
+        self.resize = None;
+        self.cascade = 0;
+
+        let view = cx.new(|_| UmlDiagramPane::new());
+        let sub = cx.subscribe(&view, |_this, _, event: &UmlEvent, cx| match event {
+            UmlEvent::Select(key) => cx.emit(WindowSpaceEvent::Select(key.clone())),
+            UmlEvent::ToggleFold(key) => cx.emit(WindowSpaceEvent::ToggleFold(key.clone())),
+            UmlEvent::Action { key, action } => cx.emit(WindowSpaceEvent::UmlAction {
+                key: key.clone(),
+                action: action.clone(),
+            }),
+        });
+        self._subs.push(sub);
+        self.uml_views.insert("uml".to_string(), view);
+        let (x, y) = self.next_pos();
+        self.windows.push(FloatWindow {
+            id: "uml".to_string(),
+            kind: FloatKind::Uml,
+            key: "uml".to_string(),
+            title: title.to_string(),
+            x,
+            y,
+            w: 520.0,
+            h: 420.0,
+        });
+        self.focused = Some("uml".to_string());
+        cx.notify();
+    }
+
+    pub fn ensure_uml_window(&mut self, title: &str, cx: &mut Context<Self>) {
+        if !self.uml_views.contains_key("uml") {
+            let view = cx.new(|_| UmlDiagramPane::new());
+            let sub = cx.subscribe(&view, |_this, _, event: &UmlEvent, cx| match event {
+                UmlEvent::Select(key) => cx.emit(WindowSpaceEvent::Select(key.clone())),
+                UmlEvent::ToggleFold(key) => cx.emit(WindowSpaceEvent::ToggleFold(key.clone())),
+                UmlEvent::Action { key, action } => cx.emit(WindowSpaceEvent::UmlAction {
+                    key: key.clone(),
+                    action: action.clone(),
+                }),
+            });
+            self._subs.push(sub);
+            self.uml_views.insert("uml".to_string(), view);
+        }
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == "uml") {
+            win.title = title.to_string();
+        } else {
+            let (x, y) = self.next_pos();
+            self.windows.push(FloatWindow {
+                id: "uml".to_string(),
+                kind: FloatKind::Uml,
+                key: "uml".to_string(),
+                title: title.to_string(),
+                x,
+                y,
+                w: 520.0,
+                h: 420.0,
+            });
+        }
+        self.bring_to_front("uml", cx);
         cx.notify();
     }
 
@@ -515,6 +595,11 @@ impl Render for WindowSpace {
                     .unwrap_or_else(|| div().into_any_element()),
                 FloatKind::File => self
                     .file_views
+                    .get(&w.key)
+                    .map(|view| view.clone().into_any_element())
+                    .unwrap_or_else(|| div().into_any_element()),
+                FloatKind::Uml => self
+                    .uml_views
                     .get(&w.key)
                     .map(|view| view.clone().into_any_element())
                     .unwrap_or_else(|| div().into_any_element()),

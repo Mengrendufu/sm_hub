@@ -12,6 +12,7 @@ use gpui_kit::*;
 use shell::Workspace;
 
 fn main() {
+    let startup_path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {
@@ -26,8 +27,11 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 let workspace = cx.new(|cx| Workspace::new(window, cx));
+                if let Some(path) = startup_path {
+                    workspace.update(cx, |ws, cx| ws.open_startup_model(path, window, cx));
+                }
                 let focus = workspace.read(cx).focus_handle();
                 window.focus(&focus, cx);
                 workspace

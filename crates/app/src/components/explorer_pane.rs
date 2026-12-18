@@ -22,6 +22,9 @@ pub enum NodeKind {
     Attribute,
     Operation,
     Statechart,
+    Subsystem,
+    Component,
+    Interface,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +81,7 @@ impl TreeNode {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExplorerContent {
     pub has_document: bool,
+    pub is_umodel: bool,
     /// Parsed model tree: package -> class -> optional SM (statechart) leaf.
     pub model: Vec<TreeNode>,
     pub files: Vec<TreeNode>,
@@ -163,6 +167,9 @@ fn model_icon(kind: NodeKind) -> (&'static str, Hsla) {
         NodeKind::Attribute => ("◇", h(0xa8d0c4)),
         NodeKind::Operation => ("ƒ", h(0xc4b4dc)),
         NodeKind::Statechart => ("◈", h(0xe0a4a4)),
+        NodeKind::Subsystem => ("▤", h(0xa8c4dc)),
+        NodeKind::Component => ("◫", h(0x9ab8cc)),
+        NodeKind::Interface => ("◇", h(0xa8d0c4)),
     }
 }
 
@@ -207,6 +214,7 @@ fn render_model_node(
     depth: usize,
     selected: Option<&str>,
     collapsed: &HashSet<String>,
+    allow_menu: bool,
     cx: &mut Context<ExplorerPane>,
 ) -> AnyElement {
     let has_children = !node.children.is_empty();
@@ -297,20 +305,31 @@ fn render_model_node(
                 })),
         );
 
-    let row: AnyElement = match node.kind {
-        Some(kind @ (NodeKind::Package | NodeKind::Class)) => {
-            let weak = cx.entity().downgrade();
-            let name = node.label.clone();
-            row.context_menu(move |menu, _, _| model_menu(menu, &weak, kind, &name))
-                .into_any_element()
+    let row: AnyElement = if allow_menu {
+        match node.kind {
+            Some(kind @ (NodeKind::Package | NodeKind::Class)) => {
+                let weak = cx.entity().downgrade();
+                let name = node.label.clone();
+                row.context_menu(move |menu, _, _| model_menu(menu, &weak, kind, &name))
+                    .into_any_element()
+            }
+            _ => row.into_any_element(),
         }
-        _ => row.into_any_element(),
+    } else {
+        row.into_any_element()
     };
 
     let mut col = v_flex().w_full().child(row);
     if has_children && !is_collapsed {
         for child in &node.children {
-            col = col.child(render_model_node(child, depth + 1, selected, collapsed, cx));
+            col = col.child(render_model_node(
+                child,
+                depth + 1,
+                selected,
+                collapsed,
+                allow_menu,
+                cx,
+            ));
         }
     }
     col.into_any_element()
@@ -487,6 +506,7 @@ fn render_section(
     nodes: &[TreeNode],
     selected: Option<&str>,
     collapsed: &HashSet<String>,
+    allow_model_menu: bool,
     cx: &mut Context<ExplorerPane>,
 ) -> AnyElement {
     let section_collapsed = collapsed.contains(key);
@@ -538,7 +558,7 @@ fn render_section(
                 col = col.child(if key == "files" {
                     render_file_node(node, 0, &[], true, selected, collapsed, cx)
                 } else {
-                    render_model_node(node, 0, selected, collapsed, cx)
+                    render_model_node(node, 0, selected, collapsed, allow_model_menu, cx)
                 });
             }
         }
@@ -576,6 +596,7 @@ impl Render for ExplorerPane {
                     &content.model,
                     selected.as_deref(),
                     &collapsed,
+                    !content.is_umodel,
                     cx,
                 ))
                 .child(render_section(
@@ -584,6 +605,7 @@ impl Render for ExplorerPane {
                     &content.files,
                     selected.as_deref(),
                     &collapsed,
+                    false,
                     cx,
                 ));
         }
