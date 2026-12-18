@@ -20,7 +20,6 @@ use std::collections::{HashMap, HashSet};
 pub enum Language {
     C,
     Rust,
-    Ts,
 }
 
 impl Language {
@@ -28,12 +27,11 @@ impl Language {
         match self {
             Language::C => "C",
             Language::Rust => "Rust",
-            Language::Ts => "TypeScript",
         }
     }
 
-    pub fn all() -> [Language; 3] {
-        [Language::C, Language::Rust, Language::Ts]
+    pub fn all() -> [Language; 2] {
+        [Language::C, Language::Rust]
     }
 }
 
@@ -44,9 +42,6 @@ pub struct GeneratedFile {
 }
 
 pub fn generate_files(text: &str, lang: Language) -> Result<Vec<GeneratedFile>, String> {
-    if lang == Language::Ts {
-        return Err(format!("code generation for {} is not implemented yet", lang.label()));
-    }
     let doc = xml::parse(text).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for f in kids(&doc, doc.root, "file") {
@@ -161,7 +156,6 @@ fn expand_directives(doc: &Doc, tmpl: &str, lang: Language) -> Result<String, St
                 CDirective::DeclareAo => gen_rust_decl_ao(doc, cls)?,
                 CDirective::RemovedDefineAo => String::new(),
             },
-            Language::Ts => unreachable!(),
         };
         out.push_str(snippet.trim_end_matches('\n'));
         pos += idx + prefix.len() + end + 1;

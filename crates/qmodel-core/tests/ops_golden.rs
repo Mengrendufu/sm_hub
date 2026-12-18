@@ -548,8 +548,7 @@ me->foo++;
     assert!(rc.content.contains("HsmStateRet::SM_HISTORY(me.hist_s1.unwrap())"));
     assert!(rc.content.contains("HsmStateRet::SM_SUPER"));
     assert!(rc.content.contains("me.hist_s1 = Some(child_state(curr, &Machine_s1));"));
-    // TypeScript still not implemented
-    assert!(generate_files(&t3, Language::Ts).unwrap_err().contains("not implemented"));
+    assert_eq!(Language::all().len(), 2);
     // unresolved reference error includes file path
     let bad: Vec<String> = vec!["$declare${Nope::Ghost}".into()];
     let e = ops::add_file(&t3, "bad.h", &bad).unwrap();

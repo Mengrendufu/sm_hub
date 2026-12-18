@@ -14,6 +14,8 @@ pub enum HsmEvent {
     Select(String),
     ToggleFold(String),
     Delete(String),
+    AddTopState(String),
+    SetTopInitial { key: String, target: String },
 }
 
 pub struct HsmDiagramPane {
@@ -158,14 +160,13 @@ struct RowCalc {
     is_top_initial: bool,
 }
 
-fn emit_delete(
+fn emit_event(
     weak: WeakEntity<HsmDiagramPane>,
-    key: &str,
+    event: HsmEvent,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-    let key = key.to_string();
     move |_, _, cx| {
-        let key = key.clone();
-        let _ = weak.update(cx, |_, cx| cx.emit(HsmEvent::Delete(key)));
+        let event = event.clone();
+        let _ = weak.update(cx, |_, cx| cx.emit(event));
     }
 }
 
@@ -178,8 +179,69 @@ fn delete_menu(
     menu.item(
         PopupMenuItem::new(label)
             .danger()
-            .on_click(emit_delete(weak.clone(), key)),
+            .on_click(emit_event(weak.clone(), HsmEvent::Delete(key.to_string()))),
     )
+}
+
+fn sm_menu(
+    menu: PopupMenu,
+    weak: &WeakEntity<HsmDiagramPane>,
+    key: &str,
+) -> PopupMenu {
+    menu.item(
+        PopupMenuItem::new("Add Top State…").on_click(emit_event(
+            weak.clone(),
+            HsmEvent::AddTopState(key.to_string()),
+        )),
+    )
+}
+
+fn top_initial_menu(
+    menu: PopupMenu,
+    weak: &WeakEntity<HsmDiagramPane>,
+    key: &str,
+    states: &[String],
+    current: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let weak_sub = weak.clone();
+    let key_sub = key.to_string();
+    let states_sub = states.to_vec();
+    let current_sub = current.map(String::from);
+    menu.submenu("Set Top Initial", window, cx, move |mut menu, _, _| {
+        if states_sub.is_empty() {
+            return menu.item(PopupMenuItem::new("(no states)").disabled(true));
+        }
+        for name in &states_sub {
+            let checked = current_sub.as_deref() == Some(name.as_str());
+            menu = menu.item(
+                PopupMenuItem::new(name.clone())
+                    .checked(checked)
+                    .on_click(emit_event(
+                        weak_sub.clone(),
+                        HsmEvent::SetTopInitial {
+                            key: key_sub.clone(),
+                            target: name.clone(),
+                        },
+                    )),
+            );
+        }
+        menu
+    })
+}
+
+fn attach_sm_menu(
+    el: Stateful<Div>,
+    weak: WeakEntity<HsmDiagramPane>,
+    key: Option<String>,
+) -> AnyElement {
+    if let Some(key) = key {
+        el.context_menu(move |menu, _, _| sm_menu(menu, &weak, &key))
+            .into_any_element()
+    } else {
+        el.into_any_element()
+    }
 }
 
 struct RowVis {
@@ -590,6 +652,32 @@ impl Render for HsmDiagramPane {
         let mut content_w = 900.0f32;
         let mut content_h = 400.0f32;
         let mut selected_row: Option<usize> = None;
+        let sm_key = self
+            .doc
+            .as_ref()
+            .zip(self.statechart_node)
+            .map(|(doc, sc)| qmodel_core::layout::node_key(doc, sc));
+        let sm_states: Vec<String> = self
+            .doc
+            .as_ref()
+            .zip(self.statechart_node)
+            .map(|(doc, sc)| {
+                xml::kids(doc, sc, "state")
+                    .into_iter()
+                    .filter_map(|s| xml::attr(doc, s, "name").map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sm_initial: Option<String> = self
+            .doc
+            .as_ref()
+            .zip(self.statechart_node)
+            .and_then(|(doc, sc)| {
+                xml::kids(doc, sc, "initial")
+                    .into_iter()
+                    .next()
+                    .and_then(|i| xml::attr(doc, i, "target").map(String::from))
+            });
 
         let lay = self.scoped_layout();
 
@@ -718,6 +806,7 @@ impl Render for HsmDiagramPane {
             .size_full()
             .overflow_scroll()
             .bg(rgb(0x595959));
+        let weak_menu = cx.entity().downgrade();
         if row_calcs.is_empty() {
             let empty = div()
                 .size_full()
@@ -733,7 +822,7 @@ impl Render for HsmDiagramPane {
                 } else {
                     "Empty state machine."
                 });
-            return scroll.child(empty);
+            return attach_sm_menu(scroll.child(empty), weak_menu, sm_key);
         }
 
         let rows_vis: Vec<RowVis> = row_calcs
@@ -903,6 +992,12 @@ impl Render for HsmDiagramPane {
                     }),
                 );
             let hit: AnyElement = match rc.kind {
+                RowKind::Statechart => {
+                    let weak = weak.clone();
+                    let key = rc.key.clone();
+                    hit.context_menu(move |menu, _, _| sm_menu(menu, &weak, &key))
+                        .into_any_element()
+                }
                 RowKind::State => {
                     let weak = weak.clone();
                     let key = rc.key.clone();
@@ -912,11 +1007,24 @@ impl Render for HsmDiagramPane {
                     .into_any_element()
                 }
                 RowKind::Initial => {
+                    let weak = weak.clone();
+                    let key = rc.key.clone();
                     if rc.is_top_initial {
-                        hit.into_any_element()
+                        let states = sm_states.clone();
+                        let current = sm_initial.clone();
+                        hit.context_menu(move |menu, window, cx| {
+                            top_initial_menu(
+                                menu,
+                                &weak,
+                                &key,
+                                &states,
+                                current.as_deref(),
+                                window,
+                                cx,
+                            )
+                        })
+                        .into_any_element()
                     } else {
-                        let weak = weak.clone();
-                        let key = rc.key.clone();
                         hit.context_menu(move |menu, _, _| {
                             delete_menu(menu, &weak, &key, "Delete Initial")
                         })
@@ -991,6 +1099,6 @@ impl Render for HsmDiagramPane {
             inner = inner.child(fold_hit);
         }
 
-        scroll.child(inner)
+        attach_sm_menu(scroll.child(inner), weak_menu, sm_key)
     }
 }

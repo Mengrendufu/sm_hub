@@ -49,9 +49,9 @@ mod tests {
     fn remembers_language_per_model() {
         let mut memory = ModelMemory::default();
         memory.remember_language("models/a.qmodel", "C");
-        memory.remember_language("models/b.qmodel", "TypeScript");
+        memory.remember_language("models/b.qmodel", "Rust");
         assert_eq!(memory.language_for("models/a.qmodel"), "C");
-        assert_eq!(memory.language_for("models/b.qmodel"), "TypeScript");
+        assert_eq!(memory.language_for("models/b.qmodel"), "Rust");
         assert_eq!(memory.language_for("models/c.qmodel"), "Rust");
     }
 }

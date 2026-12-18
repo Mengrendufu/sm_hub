@@ -13,6 +13,8 @@ pub enum WindowSpaceEvent {
     Select(String),
     ToggleFold(String),
     Delete(String),
+    AddTopState(String),
+    SetTopInitial { key: String, target: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,12 +44,23 @@ struct DragState {
     start_y: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ResizeEdges {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
 #[derive(Clone)]
 struct ResizeState {
     id: String,
     start_pointer: Point<Pixels>,
+    start_x: f32,
+    start_y: f32,
     start_w: f32,
     start_h: f32,
+    edges: ResizeEdges,
 }
 
 /// Middle "window space": hosts one floating window per projected state machine
@@ -128,6 +141,15 @@ impl WindowSpace {
                     cx.emit(WindowSpaceEvent::ToggleFold(key.clone()))
                 }
                 HsmEvent::Delete(key) => cx.emit(WindowSpaceEvent::Delete(key.clone())),
+                HsmEvent::AddTopState(key) => {
+                    cx.emit(WindowSpaceEvent::AddTopState(key.clone()))
+                }
+                HsmEvent::SetTopInitial { key, target } => {
+                    cx.emit(WindowSpaceEvent::SetTopInitial {
+                        key: key.clone(),
+                        target: target.clone(),
+                    })
+                }
             });
             self._subs.push(sub);
             self.sm_views.insert(id.clone(), view);
@@ -156,6 +178,15 @@ impl WindowSpace {
                     cx.emit(WindowSpaceEvent::ToggleFold(key.clone()))
                 }
                 HsmEvent::Delete(key) => cx.emit(WindowSpaceEvent::Delete(key.clone())),
+                HsmEvent::AddTopState(key) => {
+                    cx.emit(WindowSpaceEvent::AddTopState(key.clone()))
+                }
+                HsmEvent::SetTopInitial { key, target } => {
+                    cx.emit(WindowSpaceEvent::SetTopInitial {
+                        key: key.clone(),
+                        target: target.clone(),
+                    })
+                }
             });
             self._subs.push(sub);
             self.sm_views.insert(id.to_string(), view);
@@ -296,21 +327,48 @@ impl WindowSpace {
             }
             cx.notify();
         } else if let Some(resize) = self.resize.clone() {
+            const MIN_W: f32 = 240.0;
+            const MIN_H: f32 = 150.0;
             let dw = f32::from(ev.position.x - resize.start_pointer.x);
             let dh = f32::from(ev.position.y - resize.start_pointer.y);
             if let Some(win) = self.windows.iter_mut().find(|w| w.id == resize.id) {
-                let max_w = if cw > 0.0 {
-                    (cw - win.x).max(240.0)
+                if resize.edges.left {
+                    let right = resize.start_x + resize.start_w;
+                    let max_w = if cw > 0.0 { right.max(MIN_W) } else { f32::MAX };
+                    let w = (resize.start_w - dw).clamp(MIN_W, max_w);
+                    win.w = w;
+                    win.x = right - w;
+                } else if resize.edges.right {
+                    let max_w = if cw > 0.0 {
+                        (cw - resize.start_x).max(MIN_W)
+                    } else {
+                        f32::MAX
+                    };
+                    win.w = (resize.start_w + dw).clamp(MIN_W, max_w);
+                    win.x = resize.start_x;
                 } else {
-                    f32::MAX
-                };
-                let max_h = if ch > 0.0 {
-                    (ch - win.y).max(150.0)
+                    win.w = resize.start_w;
+                    win.x = resize.start_x;
+                }
+
+                if resize.edges.top {
+                    let bottom = resize.start_y + resize.start_h;
+                    let max_h = if ch > 0.0 { bottom.max(MIN_H) } else { f32::MAX };
+                    let h = (resize.start_h - dh).clamp(MIN_H, max_h);
+                    win.h = h;
+                    win.y = bottom - h;
+                } else if resize.edges.bottom {
+                    let max_h = if ch > 0.0 {
+                        (ch - resize.start_y).max(MIN_H)
+                    } else {
+                        f32::MAX
+                    };
+                    win.h = (resize.start_h + dh).clamp(MIN_H, max_h);
+                    win.y = resize.start_y;
                 } else {
-                    f32::MAX
-                };
-                win.w = (resize.start_w + dw).clamp(240.0, max_w);
-                win.h = (resize.start_h + dh).clamp(150.0, max_h);
+                    win.h = resize.start_h;
+                    win.y = resize.start_y;
+                }
             }
             cx.notify();
         }
@@ -326,6 +384,73 @@ impl WindowSpace {
         self.drag = None;
         self.resize = None;
         self.bring_to_front(id, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resize_zone(
+        cx: &mut Context<Self>,
+        win_id: &str,
+        suffix: &str,
+        edges: ResizeEdges,
+        cursor: CursorStyle,
+        left: Option<f32>,
+        right: Option<f32>,
+        top: Option<f32>,
+        bottom: Option<f32>,
+        width: f32,
+        height: f32,
+        start_x: f32,
+        start_y: f32,
+        start_w: f32,
+        start_h: f32,
+        grip: Option<&'static str>,
+    ) -> AnyElement {
+        let mut zone = div()
+            .id(ElementId::Name(
+                format!("win-resize-{}-{}", suffix, win_id).into(),
+            ))
+            .absolute()
+            .cursor(cursor)
+            .w(px(width))
+            .h(px(height));
+        if let Some(v) = left {
+            zone = zone.left(px(v));
+        }
+        if let Some(v) = right {
+            zone = zone.right(px(v));
+        }
+        if let Some(v) = top {
+            zone = zone.top(px(v));
+        }
+        if let Some(v) = bottom {
+            zone = zone.bottom(px(v));
+        }
+        if let Some(g) = grip {
+            zone = zone
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(g);
+        }
+        let id = win_id.to_string();
+        zone.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.resize = Some(ResizeState {
+                    id: id.clone(),
+                    start_pointer: ev.position,
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                    edges,
+                });
+                cx.notify();
+            }),
+        )
+        .into_any_element()
     }
 }
 
@@ -400,7 +525,6 @@ impl Render for WindowSpace {
             let start_x = w.x;
             let start_y = w.y;
             let close_id = w.id.clone();
-            let resize_id = w.id.clone();
             let start_w = w.w;
             let start_h = w.h;
 
@@ -495,34 +619,150 @@ impl Render for WindowSpace {
                         .w_full()
                         .child(content),
                 )
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("win-resize-{}", w.id).into()))
-                        .absolute()
-                        .right(px(0.0))
-                        .bottom(px(0.0))
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .cursor(CursorStyle::ResizeUpRightDownLeft)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("◢")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                this.resize = Some(ResizeState {
-                                    id: resize_id.clone(),
-                                    start_pointer: ev.position,
-                                    start_w,
-                                    start_h,
-                                });
-                                cx.notify();
-                            }),
-                        ),
-                );
+                .child(Self::resize_zone(
+                    cx,
+                    &w.id,
+                    "left",
+                    ResizeEdges { left: true, ..Default::default() },
+                    CursorStyle::ResizeLeftRight,
+                    Some(0.0),
+                    None,
+                    Some(14.0),
+                    None,
+                    6.0,
+                    (w.h - 28.0).max(0.0),
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                    None,
+                ))
+                .child(Self::resize_zone(
+                    cx,
+                    &w.id,
+                    "right",
+                    ResizeEdges { right: true, ..Default::default() },
+                    CursorStyle::ResizeLeftRight,
+                    None,
+                    Some(0.0),
+                    Some(14.0),
+                    None,
+                    6.0,
+                    (w.h - 28.0).max(0.0),
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                    None,
+                ))
+                .child(Self::resize_zone(
+                    cx,
+                    &w.id,
+                    "top",
+                    ResizeEdges { top: true, ..Default::default() },
+                    CursorStyle::ResizeUpDown,
+                    Some(14.0),
+                    None,
+                    Some(0.0),
+                    None,
+                    (w.w - 28.0).max(0.0),
+                    6.0,
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                    None,
+                ))
+                .child(Self::resize_zone(
+                    cx,
+                    &w.id,
+                    "bottom",
+                    ResizeEdges { bottom: true, ..Default::default() },
+                    CursorStyle::ResizeUpDown,
+                    Some(14.0),
+                    None,
+                    None,
+                    Some(0.0),
+                    (w.w - 28.0).max(0.0),
+                    6.0,
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                    None,
+                ))
+                .child(Self::resize_zone(
+                    cx,
+                    &w.id,
+                    "tl",
+                    ResizeEdges { left: true, top: true, ..Default::default() },
+                    CursorStyle::ResizeUpLeftDownRight,
+                    Some(0.0),
+                    None,
+                    Some(0.0),
+                    None,
+                    14.0,
+                    14.0,
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                    None,
+                ))
+                .child(Self::resize_zone(
+                    cx,
+                    &w.id,
+                    "tr",
+                    ResizeEdges { right: true, top: true, ..Default::default() },
+                    CursorStyle::ResizeUpRightDownLeft,
+                    None,
+                    Some(0.0),
+                    Some(0.0),
+                    None,
+                    14.0,
+                    14.0,
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                    None,
+                ))
+                .child(Self::resize_zone(
+                    cx,
+                    &w.id,
+                    "bl",
+                    ResizeEdges { left: true, bottom: true, ..Default::default() },
+                    CursorStyle::ResizeUpRightDownLeft,
+                    Some(0.0),
+                    None,
+                    None,
+                    Some(0.0),
+                    14.0,
+                    14.0,
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                    None,
+                ))
+                .child(Self::resize_zone(
+                    cx,
+                    &w.id,
+                    "br",
+                    ResizeEdges { right: true, bottom: true, ..Default::default() },
+                    CursorStyle::ResizeUpLeftDownRight,
+                    None,
+                    Some(0.0),
+                    None,
+                    Some(0.0),
+                    14.0,
+                    14.0,
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                    Some("◢"),
+                ));
 
             canvas = canvas.child(body);
         }

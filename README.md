@@ -135,13 +135,16 @@ StatusBar（底部）
     选中线），汇合点随选中 lane 变琥珀色；选中行底色/描边/强调条与 state rail 在连线之上重绘；
   - 多个 SM 窗口可同时打开、各自拖动/缩放/折叠/独立滚动；左栏点击 SM/state/tran 节点会打开/置顶对应窗口；
   - 点击窗口内元素通过 `WindowSpaceEvent` 回传 Workspace，统一 Selection + Inspector；
-  - 右键上下文菜单只保留删除（`HsmEvent::Delete`）：
-    - state 行：`Delete State`；history 行：`Delete History`；tran 行：`Delete Transition`；
-    - choice/else 行：`Delete Segment`；entry/exit 行：`Delete Entry/Exit`；非顶层 initial 行：`Delete Initial`；
-    - statechart/顶层 initial 行及窗口空白处不再弹菜单（编辑操作统一在 Inspector）；
+  - 右键上下文菜单：
+    - statechart 行及窗口空白处：只有 `Add Top State…`（弹框输入名称）；
+    - top-initial 行：只有 `Set Top Initial` 子菜单（列出该 state machine 内全部 state，含嵌套 state，
+      点击即设为目标；当前目标带勾选）；
+    - 其余只保留删除：state `Delete State`、history `Delete History`、tran `Delete Transition`、
+      choice/else `Delete Segment`、entry/exit `Delete Entry/Exit`、非顶层 initial `Delete Initial`；
 - **File 窗口**：`FileEditorPane`（Textarea 显示对应 `<file>` 模板文本），按路径各自一个窗口，由左栏文件节点按需打开；
   点击行 → 选中并联动 Inspector/大纲；点击折叠三角 → 折叠/展开并重排 layout；
-- 窗口交互：标题栏拖动、右下角改大小、点击置顶、`×` 关闭；关闭后可从左栏大纲节点重新打开；
+- 窗口交互：标题栏拖动、**四边和四角**都可拖拽改大小（左/右/上/下边 + 四个角，右下角保留 `◢` 手柄）、
+  点击置顶、`×` 关闭；关闭后可从左栏大纲节点重新打开；
 - 打开/新建文档时重置为模型里所有 SM 窗口的级联堆叠；关闭文档清空；UML 暂搁置。
 
 ### 左二 Inspector（HSM 部分已接入）
@@ -161,8 +164,7 @@ StatusBar（底部）
   - **history**：Type（shallow/deep 按钮）、Default target 下拉、Action（清空即删除）；删除只走 HSM 右键；
   - **entry / exit**：Action code 文本域（清空即删除）；删除只走 HSM 右键；
   - **attribute / operation**：Name、Type、attribute Move up/down、Delete attribute；
-  - **statechart**：Event type（evt）、Top initial target 下拉（目标可为该 state machine 内任意 state，含嵌套 state；缺失时自动补建顶层 initial）、
-    Add state (top-level) 输入与按钮；
+  - **statechart**：只保留 Event type（evt）一栏（Top initial target 与 Add top-level state 都在 HSM 窗口右键菜单）；
   - **class / package**：Name 重命名；其余只读提示。
 - 编辑风格：Inspector 不再提供 Apply / Rename / Delete action 按钮——单行输入框按 `Enter` 提交，
   Prologue / Entry / Exit / Action / Guard 等代码文本域按 `Ctrl+Enter`（mac `Cmd+Enter`）提交；
@@ -182,7 +184,7 @@ StatusBar（底部）
 - Save / Save As：真实 `std::fs::write`；Save As 后路径/标题/语言记忆同步更新；
 - Undo / Redo：真实文本快照（`OpenDoc.undo_stack / redo_stack`）；
 - StatusBar：操作结果、解析/检查错误（首条 error）、当前语言绑定等；
-- 语言记忆（`shell/memory.rs`）：按模型路径记忆所选语言，默认 `Rust`；
+- 语言记忆（`shell/memory.rs`）：按模型路径记忆所选语言，默认 `Rust`；当前代码生成语言只保留 C / Rust（已移除 TypeScript）；
   打开/新建文档时恢复并同步 Toolbar Select；Save As 新路径沿用当前语言。
 
 ## 键盘操作

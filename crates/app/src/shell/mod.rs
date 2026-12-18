@@ -754,6 +754,15 @@ impl Workspace {
                     let key = key.clone();
                     this.delete_hsm_by_key(&key, window, cx);
                 }
+                WindowSpaceEvent::AddTopState(key) => {
+                    let key = key.clone();
+                    this.open_add_top_state_dialog(key, window, cx);
+                }
+                WindowSpaceEvent::SetTopInitial { key, target } => {
+                    let key = key.clone();
+                    let target = target.clone();
+                    this.apply_top_initial(&key, &target, window, cx);
+                }
             },
         ));
         subs.push(cx.subscribe_in(
@@ -1487,20 +1496,6 @@ impl Workspace {
                 after = SelectionAfter::Keep;
                 res = ops::move_attribute(&text, info.line, dir);
             }
-            InspectorOp::AddTopState { name } => {
-                let name = name.trim().to_string();
-                if name.is_empty() {
-                    self.inspector_fail("state name cannot be empty", window, cx);
-                    return;
-                }
-                status = format!("added state {}", name);
-                after = SelectionAfter::Find {
-                    tag: "state".to_string(),
-                    name: name.clone(),
-                    cls: Some(info.cls.clone()),
-                };
-                res = ops::add_state(&text, cls, None, &name);
-            }
             InspectorOp::SetEvt { evt } => {
                 status = "updated event type".to_string();
                 after = SelectionAfter::Keep;
@@ -1974,6 +1969,151 @@ impl Workspace {
                     true
                 })
         });
+    }
+
+    fn open_add_top_state_dialog(
+        &mut self,
+        sc_key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cls) = self.doc.as_ref().and_then(|doc| {
+            let info = hsm_selection_info(&doc.doc, &sc_key)?;
+            if info.tag != "statechart" {
+                return None;
+            }
+            Some(info.cls)
+        }) else {
+            return;
+        };
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("StateName"));
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let input_for_ok = name_input.clone();
+            let cls_for_ok = cls.clone();
+            dialog
+                .title("New top-level state")
+                .w(px(420.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("In state machine {}", cls_for_ok)),
+                        )
+                        .child(div().text_sm().child("Name"))
+                        .child(Input::new(&name_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("new-top-state-cancel")
+                                .with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("new-top-state-create")
+                                .with_size(Size::Small)
+                                .label("Create")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let name = input_for_ok.read(cx).value().trim().to_string();
+                    weak.update(cx, |this, cx| {
+                        this.add_top_state_entry(&cls_for_ok, &name, window, cx)
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn add_top_state_entry(
+        &mut self,
+        cls: &str,
+        raw_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            self.status = "add failed".to_string();
+            self.error = Some("state name cannot be empty".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return false;
+        };
+        let res = ops::add_state(&text, Some(cls), None, name);
+        let status = format!("added state {}", name);
+        self.finish_outline_add(
+            res,
+            status,
+            SelectionAfter::Find {
+                tag: "state".to_string(),
+                name: name.to_string(),
+                cls: Some(cls.to_string()),
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn apply_top_initial(
+        &mut self,
+        key: &str,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self
+            .doc
+            .as_ref()
+            .and_then(|doc| hsm_selection_info(&doc.doc, key))
+        else {
+            return;
+        };
+        if !matches!(info.tag.as_str(), "statechart" | "initial") {
+            return;
+        }
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return;
+        };
+        let cls = if info.cls.is_empty() {
+            None
+        } else {
+            Some(info.cls.as_str())
+        };
+        let initial_line = if info.tag == "initial" {
+            Some(info.line)
+        } else {
+            self.doc.as_ref().and_then(|doc| {
+                let sc = find_node_by_key(&doc.doc, key)?;
+                xml::kids(&doc.doc, sc, "initial")
+                    .into_iter()
+                    .next()
+                    .map(|i| doc.doc.nodes[i].line)
+            })
+        };
+        let res = match initial_line {
+            Some(line) => ops::connect(&text, line, target, None),
+            None => ops::add_top_initial(&text, cls, target),
+        };
+        let status = format!("top initial -> {}", target);
+        self.finish_inspector_op(
+            res,
+            SelectionAfter::Exact(Some(key.to_string())),
+            status,
+            true,
+            window,
+            cx,
+        );
     }
 
     fn delete_hsm_by_key(

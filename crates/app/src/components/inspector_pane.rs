@@ -66,7 +66,6 @@ pub enum InspectorOp {
     DeleteAttribute,
     MoveAttribute { dir: i32 },
     SetEvt { evt: Option<String> },
-    AddTopState { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1021,41 +1020,12 @@ impl InspectorPane {
         col
     }
 
-    fn render_statechart(&self, info: &SelectionInfo, cx: &mut Context<Self>) -> Div {
-        let mut col = v_flex().w_full().gap_1();
-        col = col.child(lbl("Event type (evt)"));
-        col = col.child(Input::new(&self.evt_input).w_full().with_size(Size::Small));
-        col = col.child(lbl("Top initial target"));
-        if info.initial_targets.is_empty() {
-            col = col.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Add a state first."),
-            );
-        } else {
-            col = col.child(
-                Select::new(&self.target_select)
-                    .w_full()
-                    .with_size(Size::Small)
-                    .placeholder(if info.has_initial {
-                        "(select top initial target)"
-                    } else {
-                        "(select target to add top initial)"
-                    }),
-            );
-        }
-        col = col.child(lbl("Add state (top-level)"));
-        col = col.child(Input::new(&self.new_state_input).w_full().with_size(Size::Small));
-        col.child(
-            Button::new("insp-add-top-state")
-                .label("Add state")
-                .with_size(Size::Small)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    let name = this.new_state_input.read(cx).value().trim().to_string();
-                    cx.emit(InspectorEvent::Op(InspectorOp::AddTopState { name }));
-                })),
-        )
+    fn render_statechart(&self) -> Div {
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(lbl("Event type (evt)"))
+            .child(Input::new(&self.evt_input).w_full().with_size(Size::Small))
     }
 
     fn render_named(&self, info: &SelectionInfo, cx: &mut Context<Self>) -> Div {
@@ -1128,7 +1098,7 @@ impl Render for InspectorPane {
             "history" => self.render_history(&info, cx).into_any_element(),
             "entry" | "exit" => self.render_entry_exit(&info).into_any_element(),
             "attribute" | "operation" => self.render_attr_op(&info, cx).into_any_element(),
-            "statechart" => self.render_statechart(&info, cx).into_any_element(),
+            "statechart" => self.render_statechart().into_any_element(),
             "class" | "package" => self.render_named(&info, cx).into_any_element(),
             _ => div()
                 .text_sm()

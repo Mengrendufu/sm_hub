@@ -35,11 +35,7 @@ impl EventEmitter<ToolbarEvent> for Toolbar {}
 
 impl Toolbar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let languages = vec![
-            "C".to_string(),
-            "Rust".to_string(),
-            "TypeScript".to_string(),
-        ];
+        let languages = vec!["C".to_string(), "Rust".to_string()];
         let lang_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(languages),
