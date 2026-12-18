@@ -6,6 +6,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, WindowExt as _, v_flex};
 use gpui_kit::*;
 use qmodel_core::check;
+use qmodel_core::codegen;
 use qmodel_core::layout;
 use qmodel_core::ops;
 use qmodel_core::xml::{self, Doc, Problem, Severity};
@@ -466,6 +467,11 @@ fn hsm_selection_info(doc: &Doc, key: &str) -> Option<SelectionInfo> {
         }
         "attribute" | "operation" => {
             info.editable_name = true;
+            info.op_code = if tag == "operation" {
+                xml::block_text(doc, node, "code").unwrap_or_default()
+            } else {
+                String::new()
+            };
             info.title = format!("{} {}", tag, name);
         }
         "class" | "package" => {
@@ -658,6 +664,124 @@ fn build_file_tree(paths: &[String]) -> Vec<TreeNode> {
         }
     }
     nodes
+}
+
+fn codegen_language(label: &str) -> Option<codegen::Language> {
+    match label {
+        "C" => Some(codegen::Language::C),
+        "Rust" => Some(codegen::Language::Rust),
+        _ => None,
+    }
+}
+
+fn generate_model_files(
+    text: &str,
+    lang: codegen::Language,
+    base: &Path,
+) -> Result<usize, String> {
+    let files = codegen::generate_files(text, lang)?;
+    for f in &files {
+        let p = Path::new(&f.path);
+        if p.is_absolute() || f.path.starts_with('/') || f.path.contains('\\') {
+            return Err(format!("invalid output path: {}", f.path));
+        }
+    }
+    let mut count = 0usize;
+    for f in &files {
+        let p = base.join(&f.path);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir failed for {}: {}", f.path, e))?;
+        }
+        if p.exists() {
+            clear_readonly(&p).map_err(|e| format!("write failed: {}: {}", f.path, e))?;
+        }
+        std::fs::write(&p, &f.content)
+            .map_err(|e| format!("write failed: {}: {}", f.path, e))?;
+        set_readonly(&p).map_err(|e| format!("write failed: {}: {}", f.path, e))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[cfg(windows)]
+fn wsl_unc_parts(path: &Path) -> Option<(String, String)> {
+    let s = path.to_string_lossy().replace('/', "\\");
+    let lower = s.to_lowercase();
+    let rest = if let Some(i) = lower.find("wsl.localhost\\") {
+        &s[i + "wsl.localhost\\".len()..]
+    } else if let Some(i) = lower.find("wsl$\\") {
+        &s[i + "wsl$\\".len()..]
+    } else {
+        return None;
+    };
+    let mut it = rest.splitn(2, '\\');
+    let distro = it.next().unwrap_or("");
+    let tail = it.next().unwrap_or("");
+    if distro.is_empty() {
+        return None;
+    }
+    let linux = format!("/{}", tail.replace('\\', "/"));
+    Some((distro.to_string(), linux))
+}
+
+#[cfg(windows)]
+fn wsl_cmd(distro: &str, args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("wsl.exe");
+    cmd.arg("-d").arg(distro).arg("--");
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.creation_flags(0x0800_0000);
+    cmd.status()
+}
+
+#[cfg(windows)]
+fn wsl_chmod(path: &Path, spec: &str) -> Option<Result<(), String>> {
+    let (distro, linux) = wsl_unc_parts(path)?;
+    match wsl_cmd(&distro, &["chmod", spec, &linux]) {
+        Ok(st) if st.success() => Some(Ok(())),
+        Ok(st) => Some(Err(format!("wsl chmod {} failed ({})", spec, st))),
+        Err(e) => Some(Err(format!("wsl chmod failed: {}", e))),
+    }
+}
+
+fn clear_readonly(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if let Some(res) = wsl_chmod(path, "u+w") {
+            return res;
+        }
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok(()),
+    };
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        std::fs::set_permissions(path, perms)
+            .map_err(|e| format!("clear readonly failed: {}", e))?;
+    }
+    Ok(())
+}
+
+fn set_readonly(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if let Some(res) = wsl_chmod(path, "a-w") {
+            return res;
+        }
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("metadata failed: {}", e))?;
+    let mut perms = meta.permissions();
+    if !perms.readonly() {
+        perms.set_readonly(true);
+        std::fs::set_permissions(path, perms)
+            .map_err(|e| format!("set readonly failed: {}", e))?;
+    }
+    Ok(())
 }
 
 impl Workspace {
@@ -1030,16 +1154,7 @@ impl Workspace {
                         }
                     }
                 }
-                ShellEffect::Generate => {
-                    let language = self
-                        .doc
-                        .as_ref()
-                        .map(|doc| doc.language.clone())
-                        .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string());
-                    self.status = format!("generated (mock): 1 file for {}", language);
-                    self.error = self.doc.as_ref().and_then(|d| d.first_error());
-                    self.refresh_ui(window, cx);
-                }
+                ShellEffect::Generate => self.generate_current_document(window, cx),
             }
         }
     }
@@ -1079,6 +1194,18 @@ impl Workspace {
             ToolbarEvent::Redo => self.redo(window, cx),
             ToolbarEvent::Generate => {
                 if self.shell.has_document() {
+                    let pending = self.inspector.update(cx, |pane, cx| pane.pending_ops(cx));
+                    if !pending.is_empty() {
+                        for op in pending {
+                            self.apply_inspector_op_ex(op, false, window, cx);
+                            if self.inspector.read(cx).mode() == "error" {
+                                return;
+                            }
+                        }
+                        let info = self.current_selection_info();
+                        self.inspector
+                            .update(cx, |pane, cx| pane.set_target(info, window, cx));
+                    }
                     self.dispatch_shell(ShellEvt::GENERATE_SIG, window, cx);
                 }
             }
@@ -1122,6 +1249,42 @@ impl Workspace {
         self.error = Some(msg.to_string());
         self.inspector
             .update(cx, |pane, cx| pane.apply_failed(msg, cx));
+        self.refresh_ui(window, cx);
+    }
+
+    fn generate_current_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let language = doc.language.clone();
+        let Some(lang) = codegen_language(&language) else {
+            self.status = "generate failed".to_string();
+            self.error = Some(format!("unsupported language: {}", language));
+            self.refresh_ui(window, cx);
+            return;
+        };
+        let text = doc.text.clone();
+        let base = doc
+            .path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        match generate_model_files(&text, lang, &base) {
+            Ok(count) => {
+                let name = doc.name.clone();
+                self.status = format!(
+                    "generated {} file(s) (read-only) for {} -> {}",
+                    count,
+                    language,
+                    name
+                );
+                self.error = self.doc.as_ref().and_then(|d| d.first_error());
+            }
+            Err(e) => {
+                self.status = "generate failed".to_string();
+                self.error = Some(format!("generate failed: {}", e));
+            }
+        }
         self.refresh_ui(window, cx);
     }
 
@@ -1409,6 +1572,12 @@ impl Workspace {
                 after = SelectionAfter::Keep;
                 let lines: Vec<String> = content.split('\n').map(String::from).collect();
                 res = ops::sync_block_at(&text, info.line, "action", &lines);
+            }
+            InspectorOp::SyncOpCode { content } => {
+                status = "updated operation code".to_string();
+                after = SelectionAfter::Keep;
+                let lines: Vec<String> = content.split('\n').map(String::from).collect();
+                res = ops::sync_block_at(&text, info.line, "code", &lines);
             }
             InspectorOp::SetGuard { guard } => {
                 status = "updated guard".to_string();
@@ -2779,13 +2948,11 @@ impl Render for Workspace {
             .child(
                 resizable_panel()
                     .size(px(210.0))
-                    .size_range(px(160.0)..px(340.0))
                     .child(self.explorer.clone()),
             )
             .child(
                 resizable_panel()
                     .size(px(310.0))
-                    .size_range(px(220.0)..px(480.0))
                     .child(self.inspector.clone()),
             )
             .child(resizable_panel().child(self.window_space.clone()));
@@ -2807,12 +2974,64 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_key_for_element, hsm_selection_info, model_outline, new_model_template, sm_infos,
+        codegen_language, find_key_for_element, generate_model_files, hsm_selection_info,
+        model_outline, new_model_template, sm_infos,
     };
+    use qmodel_core::codegen::Language;
     use crate::components::explorer_pane::NodeKind;
     use qmodel_core::{check, layout, ops, xml};
     use qmodel_core::xml::Severity;
     use std::collections::HashSet;
+
+    #[test]
+    fn gui_generate_writes_files_readonly_and_validates_paths() {
+        let dir = std::env::temp_dir().join(format!("sm_hub_gen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc">
+
+<package name="P">
+
+<class name="C" super="QHsm">
+
+<attribute name="hsm_" type="SM_Hsm" visibility="private"/>
+
+<statechart>
+    <initial target="a"/>
+
+<state name="a"/>
+</statechart>
+</class>
+</package>
+
+<file path="out/c.c"><text><![CDATA[
+$define_sm${P::C}
+]]></text></file>
+</model>
+"#;
+        assert_eq!(codegen_language("C"), Some(Language::C));
+        assert_eq!(codegen_language("Rust"), Some(Language::Rust));
+        assert_eq!(codegen_language("TypeScript"), None);
+        let n = generate_model_files(model, Language::C, &dir).unwrap();
+        assert_eq!(n, 1);
+        let p = dir.join("out/c.c");
+        let content = std::fs::read_to_string(&p).unwrap();
+        assert!(content.contains("C_TOP_initial_"), "{}", content);
+        assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
+        // Second run clears read-only, rewrites, and restores read-only.
+        assert_eq!(generate_model_files(model, Language::C, &dir).unwrap(), 1);
+        assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
+        assert_eq!(generate_model_files(model, Language::Rust, &dir).unwrap(), 1);
+        let rust = std::fs::read_to_string(&p).unwrap();
+        assert!(rust.contains("impl HsmTrait for C"), "{}", rust);
+        assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
+        let bad = model.replace("out/c.c", "/tmp/evil.c");
+        let err = generate_model_files(&bad, Language::C, &dir).unwrap_err();
+        assert!(err.contains("invalid output path"), "{}", err);
+        let _ = super::clear_readonly(&p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn statechart_info_lists_all_states_for_top_initial() {
@@ -2840,6 +3059,40 @@ mod tests {
         let applied = ops::apply(&text, &edits).expect("apply").text;
         assert!(applied.contains("<initial target=\"dirty\"/>"));
         assert!(check::check(&applied).iter().all(|p| p.sev != Severity::Error));
+    }
+
+    #[test]
+    fn operation_info_exposes_code_for_inspector() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc">
+
+<package name="P">
+
+<class name="C">
+
+<operation name="foo" type="int" visibility="public">
+    <code><![CDATA[
+return 42;
+    ]]></code>
+</operation>
+
+</class>
+</package>
+
+</model>
+"#;
+        let doc = xml::parse(text).expect("parse");
+        let lay = layout::layout(&doc, &HashSet::new(), false, false);
+        let row = lay
+            .rows
+            .iter()
+            .find(|r| r.kind == qmodel_core::layout::RowKind::Operation)
+            .expect("operation row");
+        let info = hsm_selection_info(&doc, &row.key).expect("operation info");
+        assert_eq!(info.tag, "operation");
+        assert_eq!(info.name, "foo");
+        assert_eq!(info.type_name, "int");
+        assert!(info.op_code.contains("return 42;"), "{:?}", info.op_code);
     }
 
     #[test]

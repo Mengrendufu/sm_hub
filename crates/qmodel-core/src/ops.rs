@@ -1077,7 +1077,7 @@ pub fn sync_state_block(
 pub fn sync_block_at(text: &str, line: usize, tag: &str, content_lines: &[String]) -> OpResult<Vec<Edit>> {
     let doc = parse_doc(text)?;
     let n = node_at(&doc, line).ok_or_else(|| OpError::new(format!("no element starts on line {}", line)))?;
-    if !matches!(tag, "action" | "guard") {
+    if !matches!(tag, "action" | "guard" | "code") {
         return Err(OpError::new(format!("unsupported block: {}", tag)));
     }
     if content_lines.iter().any(|l| l.contains("]]>")) {

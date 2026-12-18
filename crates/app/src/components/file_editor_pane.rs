@@ -1,15 +1,25 @@
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, v_flex};
 use gpui_kit::*;
 
+fn language_for_path(path: &str) -> Option<&'static str> {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let ext = file.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("c") | Some("h") => Some("c"),
+        Some("rs") => Some("rust"),
+        _ => None,
+    }
+}
+
 pub struct FileEditorPane {
     path: Option<String>,
-    editor: Entity<TextareaState>,
+    editor: Entity<EditorState>,
 }
 
 impl FileEditorPane {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| TextareaState::new(window, cx).rows(8));
+        let editor = cx.new(|cx| EditorState::new(window, cx).soft_wrap(false));
         Self {
             path: None,
             editor,
@@ -24,8 +34,14 @@ impl FileEditorPane {
         cx: &mut Context<Self>,
     ) {
         self.path = Some(path.to_string());
-        self.editor
-            .update(cx, |state, cx| state.set_value(content, window, cx));
+        let lang = language_for_path(path);
+        self.editor.update(cx, |state, cx| {
+            state.set_value(content, window, cx);
+            match lang {
+                Some(lang) => state.set_highlighter(lang, cx),
+                None => state.set_highlighter("text", cx),
+            }
+        });
         cx.notify();
     }
 }
@@ -49,11 +65,25 @@ impl Render for FileEditorPane {
                     .min_h(px(0.0))
                     .w_full()
                     .child(
-                        Textarea::new(&self.editor)
+                        Editor::new(&self.editor)
                             .w_full()
                             .h_full()
                             .with_size(Size::Small),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::language_for_path;
+
+    #[test]
+    fn language_follows_file_extension() {
+        assert_eq!(language_for_path("src/main.c"), Some("c"));
+        assert_eq!(language_for_path("include/main.h"), Some("c"));
+        assert_eq!(language_for_path("src/lib.rs"), Some("rust"));
+        assert_eq!(language_for_path("Makefile"), None);
+        assert_eq!(language_for_path("notes.txt"), None);
     }
 }

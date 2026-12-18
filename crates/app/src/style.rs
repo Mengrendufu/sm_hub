@@ -2,6 +2,7 @@
 //! palette with #595959 ground and stronger-contrast light gray foreground.
 
 use gpui_kit::component::Theme;
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::*;
 
 pub fn install(cx: &mut App) {
@@ -13,6 +14,7 @@ pub fn install(cx: &mut App) {
         theme.focus_ring = false;
         theme.font_size = px(17.0);
         theme.mono_font_size = px(14.0);
+        theme.highlight_theme = HighlightTheme::default_dark();
 
         let h = |hex: u32| -> Hsla { rgb(hex).into() };
         let c = &mut theme.colors;

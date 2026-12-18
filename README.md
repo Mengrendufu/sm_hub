@@ -5,7 +5,7 @@ HSM 状态图与普通 UML 结构设计（package / subsystem / component / inte
 note / 依赖），降低人和 agent 用 UML 哲学沟通的成本。
 
 当前阶段：组件化操作壳 + **HSM 真实解析/布局/渲染** 已接入
-（`crates/qmodel-core` 从 rs_statechart 迁入；UML 与代码生成仍为 mock / 未接入）。
+（`crates/qmodel-core` 从 rs_statechart 迁入；C / Rust 代码生成已真实接入，UML 仍为后续路线）。
 
 ## 视觉风格
 
@@ -96,7 +96,8 @@ StatusBar（底部）
 ```
 
 三栏用 gpui-component `h_resizable`，从左到右依次为 Outline | Inspector | WindowSpace，
-前两栏可拖拽调整宽度，WindowSpace 占据剩余空间。
+前两栏可自由拖拽调整宽度（已去掉 160..340 / 220..480 的 size_range 限制，仅保留组件默认最小宽度），
+WindowSpace 占据剩余空间。
 
 ### 左栏 Model Outline
 
@@ -141,7 +142,10 @@ StatusBar（底部）
       点击即设为目标；当前目标带勾选）；
     - 其余只保留删除：state `Delete State`、history `Delete History`、tran `Delete Transition`、
       choice/else `Delete Segment`、entry/exit `Delete Entry/Exit`、非顶层 initial `Delete Initial`；
-- **File 窗口**：`FileEditorPane`（Textarea 显示对应 `<file>` 模板文本），按路径各自一个窗口，由左栏文件节点按需打开；
+- **File 窗口**：`FileEditorPane`（`Editor` 显示对应 `<file>` 模板文本），按路径各自一个窗口，由左栏文件节点按需打开；
+  按文件后缀启用简单语法高亮：`.c` / `.h` → tree-sitter-c，`.rs` → tree-sitter-rust（gpui-kit 开启
+  `tree-sitter-c` / `tree-sitter-rust` feature），高亮主题使用 `HighlightTheme::default_dark()`；其他后缀纯文本；
+  关闭软换行（`soft_wrap(false)`），长行横向滚动；
   点击行 → 选中并联动 Inspector/大纲；点击折叠三角 → 折叠/展开并重排 layout；
 - 窗口交互：标题栏拖动、**四边和四角**都可拖拽改大小（左/右/上/下边 + 四个角，右下角保留 `◢` 手柄）、
   点击置顶、`×` 关闭；关闭后可从左栏大纲节点重新打开；
@@ -163,7 +167,8 @@ StatusBar（底部）
   - **initial**：Target 下拉、Action（清空即删除）；删除只走 HSM 右键（非顶层 initial）；
   - **history**：Type（shallow/deep 按钮）、Default target 下拉、Action（清空即删除）；删除只走 HSM 右键；
   - **entry / exit**：Action code 文本域（清空即删除）；删除只走 HSM 右键；
-  - **attribute / operation**：Name、Type、attribute Move up/down、Delete attribute；
+  - **attribute / operation**：Name、Type；operation 额外提供 `Code` 文本域编辑原 `<operation><code>` 内容
+    （Ctrl+Enter 提交，清空提交即删除 code 块）；attribute 保留 Move up/down、Delete attribute；
   - **statechart**：只保留 Event type（evt）一栏（Top initial target 与 Add top-level state 都在 HSM 窗口右键菜单）；
   - **class / package**：Name 重命名；其余只读提示。
 - 编辑风格：Inspector 不再提供 Apply / Rename / Delete action 按钮——单行输入框按 `Enter` 提交，
@@ -186,6 +191,9 @@ StatusBar（底部）
 - StatusBar：操作结果、解析/检查错误（首条 error）、当前语言绑定等；
 - 语言记忆（`shell/memory.rs`）：按模型路径记忆所选语言，默认 `Rust`；当前代码生成语言只保留 C / Rust（已移除 TypeScript）；
   打开/新建文档时恢复并同步 Toolbar Select；Save As 新路径沿用当前语言。
+- Generate（Toolbar / `Ctrl+G`）：先提交 Inspector 未提交草稿，再按当前语言调用 `qmodel_core::codegen::generate_files`，
+  以模型文件所在目录为基准解析 `<file path>`（拒绝绝对路径与反斜杠），自动建父目录，清只读→写文件→设回只读
+  （Windows 下 WSL UNC 路径通过 `wsl.exe chmod` 设置/清除只读）；成功状态栏显示生成文件数，失败显示 `generate failed` 并保留 error。
 
 ## 键盘操作
 
@@ -204,7 +212,7 @@ StatusBar（底部）
 
 ## 后续路线
 
-1. 补齐 Inspector 的其余 ops（tran / initial / history / guard / entry / exit / child state 等）与拖拽 retarget。
+1. 补齐 Inspector 的其余 ops 与拖拽 retarget。
 2. 接入文件监听（外部编辑自动重载）与只读生成文件确认流程。
-3. 恢复真实 C / Rust 代码生成（Generate），替换 mock 输出。
+3. InspectorFlow 完整接线（`apply_ok` / `draft_edited`）。
 4. 按 qmodel-2 扩展 UML 语义（package / subsystem / component / interface / note / 依赖）与真实 UML 渲染。

@@ -28,9 +28,9 @@ pub enum ShellEffect {
 }
 
 pub struct ShellFlowCtx {
-    has_document: bool,
     dirty: bool,
     effects: Vec<ShellEffect>,
+    has_document: bool,
 }
 
 pub struct ShellFlow {

@@ -34,9 +34,6 @@ me.dirty = false;
 </state>
 
 <state name="document_open">
-    <entry><![CDATA[
-sdf
-    ]]></entry>
     <initial target="clean"/>
     <tran trig="OPEN_MODEL">
     <action><![CDATA[

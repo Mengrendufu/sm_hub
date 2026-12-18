@@ -793,6 +793,61 @@ fn add_top_initial_when_missing() {
 }
 
 #[test]
+fn sync_operation_code_block_roundtrip() {
+    use qmodel_core::xml;
+    let raw = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc">
+
+<package name="P">
+
+<class name="C">
+
+<operation name="foo" type="void" visibility="public"/>
+
+</class>
+</package>
+
+</model>
+"#;
+    let text = xml::write(&xml::parse(raw).unwrap());
+    let line = text
+        .lines()
+        .position(|l| l.contains(r#"<operation name="foo""#))
+        .unwrap()
+        + 1;
+    let edits = ops::sync_block_at(&text, line, "code", &["return;".to_string()]).unwrap();
+    let out = ops::apply(&text, &edits).unwrap().text;
+    assert_eq!(xml::write(&xml::parse(&out).unwrap()), out);
+    assert!(out.contains("return;"), "{}", out);
+    assert!(out.contains("<code><![CDATA["), "{}", out);
+    assert!(qmodel_core::check::check(&out)
+        .iter()
+        .all(|p| p.sev != xml::Severity::Error));
+    let line = out
+        .lines()
+        .position(|l| l.contains(r#"<operation name="foo""#))
+        .unwrap()
+        + 1;
+    let edits = ops::sync_block_at(&out, line, "code", &["x();".to_string()]).unwrap();
+    let out2 = ops::apply(&out, &edits).unwrap().text;
+    assert!(out2.contains("x();") && !out2.contains("return;"), "{}", out2);
+    let line = out2
+        .lines()
+        .position(|l| l.contains(r#"<operation name="foo""#))
+        .unwrap()
+        + 1;
+    let edits = ops::sync_block_at(&out2, line, "code", &[]).unwrap();
+    let out3 = ops::apply(&out2, &edits).unwrap().text;
+    assert_eq!(xml::write(&xml::parse(&out3).unwrap()), out3);
+    assert!(!out3.contains("<code>"), "{}", out3);
+    assert!(
+        out3.contains(r#"<operation name="foo" type="void" visibility="public"/>"#),
+        "{}",
+        out3
+    );
+}
+
+#[test]
 fn nested_top_initial_target_codegen() {
     use qmodel_core::codegen::{generate_files, Language};
     let raw = r#"<?xml version="1.0" encoding="UTF-8"?>

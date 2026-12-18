@@ -52,7 +52,7 @@ me.mode = "error";
 </state>
 
 <state name="error" super="editing">
-    <tran trig="EDIT" target="editing">
+    <tran trig="EDIT" target="dirty">
     <action><![CDATA[
 me.mode = "dirty";
 me.draft_edited = true;

@@ -42,6 +42,7 @@ pub struct SelectionInfo {
     pub branch_role: String,
     // attribute / operation / statechart
     pub type_name: String,
+    pub op_code: String,
     pub evt_type: String,
 }
 
@@ -57,6 +58,7 @@ pub enum InspectorOp {
     MoveState { dir: i32 },
     SetTrig { trig: String },
     SyncAction { content: String },
+    SyncOpCode { content: String },
     SetGuard { guard: String },
     Connect { target: Option<String>, via_history: bool },
     AddBranch { guard: Option<String> },
@@ -86,6 +88,7 @@ pub struct InspectorPane {
     entry_input: Entity<TextareaState>,
     exit_input: Entity<TextareaState>,
     action_input: Entity<TextareaState>,
+    op_code_input: Entity<TextareaState>,
     guard_input: Entity<TextareaState>,
     new_guard_input: Entity<TextareaState>,
     super_select: Entity<SelectState<SearchableVec<String>>>,
@@ -143,6 +146,7 @@ enum CommitField {
     Entry,
     Exit,
     Action,
+    OpCode,
     Guard,
 }
 
@@ -226,6 +230,13 @@ fn commit_field(
             let content = this.action_input.read(cx).value().to_string();
             InspectorOp::SyncAction { content }
         }
+        CommitField::OpCode => {
+            if tag != "operation" {
+                return;
+            }
+            let content = this.op_code_input.read(cx).value().to_string();
+            InspectorOp::SyncOpCode { content }
+        }
         CommitField::Guard => {
             if tag != "choice" {
                 return;
@@ -276,17 +287,19 @@ impl InspectorPane {
         let new_trig_input = cx.new(|cx| InputState::new(window, cx).placeholder("new trigger"));
         let new_state_input = cx.new(|cx| InputState::new(window, cx).placeholder("newState"));
         let prologue_input =
-            cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder("// prologue"));
+            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(3).placeholder("// prologue"));
         let entry_input =
-            cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder("// entry action"));
+            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(3).placeholder("// entry action"));
         let exit_input =
-            cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder("// exit action"));
+            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(3).placeholder("// exit action"));
         let action_input =
-            cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder("// action"));
+            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(3).placeholder("// action"));
+        let op_code_input =
+            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(4).placeholder("// operation body"));
         let guard_input =
-            cx.new(|cx| TextareaState::new(window, cx).rows(2).placeholder("// guard"));
+            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(2).placeholder("// guard"));
         let new_guard_input =
-            cx.new(|cx| TextareaState::new(window, cx).rows(2).placeholder("// new guard"));
+            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(2).placeholder("// new guard"));
         let super_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
         });
@@ -326,6 +339,7 @@ impl InspectorPane {
         subs.push(track_ta(&entry_input, cx));
         subs.push(track_ta(&exit_input, cx));
         subs.push(track_ta(&action_input, cx));
+        subs.push(track_ta(&op_code_input, cx));
         subs.push(track_ta(&guard_input, cx));
 
         // Enter (inputs) / Ctrl+Enter (code blocks) commits edits.
@@ -337,6 +351,7 @@ impl InspectorPane {
         subs.push(subscribe_commit(&entry_input, window, CommitField::Entry, true, cx));
         subs.push(subscribe_commit(&exit_input, window, CommitField::Exit, true, cx));
         subs.push(subscribe_commit(&action_input, window, CommitField::Action, true, cx));
+        subs.push(subscribe_commit(&op_code_input, window, CommitField::OpCode, true, cx));
         subs.push(subscribe_commit(&guard_input, window, CommitField::Guard, true, cx));
 
         subs.push(cx.subscribe(
@@ -408,6 +423,7 @@ impl InspectorPane {
             entry_input,
             exit_input,
             action_input,
+            op_code_input,
             guard_input,
             new_guard_input,
             super_select,
@@ -448,6 +464,7 @@ impl InspectorPane {
         set_textarea_value(&self.entry_input, info.entry.as_str(), window, cx);
         set_textarea_value(&self.exit_input, info.exit.as_str(), window, cx);
         set_textarea_value(&self.action_input, info.action.as_str(), window, cx);
+        set_textarea_value(&self.op_code_input, info.op_code.as_str(), window, cx);
         set_textarea_value(&self.guard_input, info.guard.as_str(), window, cx);
 
         let super_items = if info.tag == "state" {
@@ -598,10 +615,20 @@ impl InspectorPane {
                     ops.push(InspectorOp::SyncAction { content: action });
                 }
             }
-            "attribute" | "operation" => {
+            "attribute" => {
                 let value = self.type_input.read(cx).value().trim().to_string();
                 if value != info.type_name {
                     ops.push(InspectorOp::SetType { value });
+                }
+            }
+            "operation" => {
+                let value = self.type_input.read(cx).value().trim().to_string();
+                if value != info.type_name {
+                    ops.push(InspectorOp::SetType { value });
+                }
+                let code = self.op_code_input.read(cx).value().to_string();
+                if code != info.op_code {
+                    ops.push(InspectorOp::SyncOpCode { content: code });
                 }
             }
             "statechart" => {
@@ -1016,7 +1043,16 @@ impl InspectorPane {
         col = col.child(Input::new(&self.name_input).w_full().with_size(Size::Small));
         col = col.child(lbl("Type"));
         col = col.child(Input::new(&self.type_input).w_full().with_size(Size::Small));
-        let _ = (info, cx);
+        if info.tag == "operation" {
+            col = col.child(lbl("Code"));
+            col = col.child(
+                Textarea::new(&self.op_code_input)
+                    .w_full()
+                    .h(px(160.0))
+                    .with_size(Size::Small),
+            );
+        }
+        let _ = cx;
         col
     }
 
