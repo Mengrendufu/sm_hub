@@ -336,7 +336,11 @@ fn render_model_node(
 }
 
 const FILE_ROW_H: f32 = 22.0;
-const FILE_INDENT: f32 = 10.0;
+const FILE_INDENT: f32 = 9.0;
+const FILE_CONNECTOR_X: f32 = 5.0;
+const FILE_FOLD_W: f32 = 10.0;
+const FILE_LEAF_EXTEND: f32 = 8.0;
+const FILE_LABEL_GAP: f32 = 2.0;
 
 fn file_guide_cell(guide: bool, line: Hsla) -> Div {
     div()
@@ -348,7 +352,7 @@ fn file_guide_cell(guide: bool, line: Hsla) -> Div {
             this.child(
                 div()
                     .absolute()
-                    .left(px(6.0))
+                    .left(px(FILE_CONNECTOR_X))
                     .top(px(0.0))
                     .w(px(1.0))
                     .h(px(FILE_ROW_H))
@@ -357,16 +361,22 @@ fn file_guide_cell(guide: bool, line: Hsla) -> Div {
         })
 }
 
-fn file_connector_cell(is_last: bool, line: Hsla) -> Div {
+fn file_connector_cell(is_last: bool, leaf_extend: f32, line: Hsla) -> Div {
+    let w = FILE_INDENT + leaf_extend;
+    let branch_w = if leaf_extend > 0.0 {
+        w - FILE_CONNECTOR_X - 2.0
+    } else {
+        w - FILE_CONNECTOR_X
+    };
     div()
         .relative()
         .flex_none()
-        .w(px(FILE_INDENT))
+        .w(px(w))
         .h(px(FILE_ROW_H))
         .child(
             div()
                 .absolute()
-                .left(px(6.0))
+                .left(px(FILE_CONNECTOR_X))
                 .top(px(0.0))
                 .w(px(1.0))
                 .h(px(if is_last { 11.0 } else { FILE_ROW_H }))
@@ -375,9 +385,9 @@ fn file_connector_cell(is_last: bool, line: Hsla) -> Div {
         .child(
             div()
                 .absolute()
-                .left(px(6.0))
+                .left(px(FILE_CONNECTOR_X))
                 .top(px(10.0))
-                .w(px(FILE_INDENT - 6.0))
+                .w(px(branch_w))
                 .h(px(1.0))
                 .bg(line),
         )
@@ -402,7 +412,7 @@ fn render_file_node(
         div()
             .id(ElementId::Name(format!("explorer-fold-{}", node.id).into()))
             .flex_none()
-            .w(px(12.0))
+            .w(px(FILE_FOLD_W))
             .cursor_pointer()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
@@ -415,7 +425,8 @@ fn render_file_node(
             }))
             .into_any_element()
     } else {
-        div().flex_none().w(px(12.0)).into_any_element()
+        let w = if depth > 0 { 2.0 } else { FILE_FOLD_W };
+        div().flex_none().w(px(w)).into_any_element()
     };
 
     let select_id = node.id.clone();
@@ -424,7 +435,6 @@ fn render_file_node(
         .id(ElementId::Name(format!("explorer-row-{}", node.id).into()))
         .w_full()
         .items_center()
-        .gap_1()
         .pl(px(2.0))
         .h(px(FILE_ROW_H))
         .pr_1()
@@ -436,13 +446,15 @@ fn render_file_node(
         for &guide in guides {
             row = row.child(file_guide_cell(guide, line));
         }
-        row = row.child(file_connector_cell(is_last, line));
+        let leaf_extend = if has_children { 0.0 } else { FILE_LEAF_EXTEND };
+        row = row.child(file_connector_cell(is_last, leaf_extend, line));
     }
     let row = row.child(fold_slot).child(
         div()
             .id(ElementId::Name(format!("explorer-node-{}", node.id).into()))
             .flex_1()
             .min_w(px(0.0))
+            .pl(px(FILE_LABEL_GAP))
             .cursor_pointer()
             .text_sm()
             .truncate()

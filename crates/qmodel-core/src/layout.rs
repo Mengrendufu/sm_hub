@@ -9,6 +9,8 @@ pub const ROW: f32 = 24.0;
 pub const INDENT: f32 = 26.0;
 pub const MARGIN: f32 = 16.0;
 pub const LANE_GAP: f32 = 14.0;
+/// Max raw characters shown for a guard condition in the HSM view.
+pub const GUARD_DISPLAY_MAX: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
@@ -240,34 +242,19 @@ fn visible_state(doc: &Doc, folded: &HashSet<String>, keys: &HashMap<usize, Stri
     v
 }
 
-fn brief_of(code: &str) -> Option<String> {
-    let first = code.split('\n').find(|l| !l.trim().is_empty())?;
-    let t = first.trim_start();
-    if let Some(rest) = t.strip_prefix("//") {
-        if rest.starts_with('/') || rest.starts_with('!') {
-            return None;
-        }
-        let r = rest.strip_prefix(' ').unwrap_or(rest);
-        return Some(r.trim().to_string());
+/// Raw display for guard conditions: first non-empty line only, bounded by
+/// GUARD_DISPLAY_MAX (never try to render the whole multiline block).
+fn guard_display(text: &str) -> String {
+    let first = text
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first.chars().count() <= GUARD_DISPLAY_MAX {
+        return first.to_string();
     }
-    if let Some(rest) = t.strip_prefix("/*") {
-        if rest.starts_with('*') || rest.starts_with('!') {
-            return None;
-        }
-        let r = rest.trim_end();
-        if let Some(inner) = r.strip_suffix("*/") {
-            return Some(inner.trim().to_string());
-        }
-    }
-    None
-}
-
-fn first_line(s: &str) -> String {
-    let ls: Vec<&str> = s.split('\n').filter(|x| !x.trim().is_empty()).collect();
-    let mut out = ls.first().copied().unwrap_or("").to_string();
-    if ls.len() > 1 {
-        out.push_str(" ...");
-    }
+    let mut out: String = first.chars().take(GUARD_DISPLAY_MAX).collect();
+    out.push_str("...");
     out
 }
 
@@ -280,6 +267,7 @@ fn make_parts(
     hide_code: bool,
 ) -> Vec<Part> {
     let dots = if folded { " ..." } else { "" };
+    let _ = (show_actions, hide_code);
     let part = |text: String, style: PartStyle| Part { text, style };
     let action_text = |idx: usize, kind: RowKind| -> Option<String> {
         if matches!(kind, RowKind::Entry | RowKind::Exit) {
@@ -288,19 +276,17 @@ fn make_parts(
             block_text(doc, idx, "action")
         }
     };
+    // HSM view only shows whether an element has content: empty -> nothing,
+    // non-empty -> a single "/" marker (never the code/comment details).
     let act_for = |idx: usize, kind: RowKind| -> (String, PartStyle) {
-        let a = action_text(idx, kind);
-        let ab = if a.is_some() && !hide_code { brief_of(a.as_deref().unwrap_or("")) } else { None };
-        let (act, style) = if hide_code {
-            (String::new(), PartStyle::Code)
-        } else if let Some(b) = ab {
-            (format!(" / {}", b), PartStyle::BriefCode)
-        } else if a.is_some() && show_actions {
-            (format!(" / {}", first_line(a.as_deref().unwrap_or(""))), PartStyle::Code)
+        let has_content = action_text(idx, kind)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if has_content {
+            (" /".to_string(), PartStyle::BriefCode)
         } else {
             (String::new(), PartStyle::Code)
-        };
-        (act, style)
+        }
     };
     match kind {
         RowKind::Model => vec![
@@ -349,7 +335,11 @@ fn make_parts(
         }
         RowKind::Initial | RowKind::History => {
             let (act, st) = act_for(idx, kind);
-            let act = if let Some(rest) = act.strip_prefix(" / ") { format!("/ {}", rest) } else { act };
+            let act = if act == " /" {
+                "/".to_string()
+            } else {
+                act
+            };
             vec![part(String::new(), PartStyle::Code), part(act, st)]
         }
         RowKind::Tran => {
@@ -360,10 +350,11 @@ fn make_parts(
         }
         RowKind::Branch => {
             let (g, style) = if doc.nodes[idx].tag == "choice" {
-                let gc = block_text(doc, idx, "guard").unwrap_or_default();
-                match brief_of(&gc) {
-                    Some(gb) => (format!("[{}]", gb), PartStyle::TrigBrief),
-                    None => (format!("[{}]", first_line(&gc)), PartStyle::Trig),
+                let gc = guard_display(&block_text(doc, idx, "guard").unwrap_or_default());
+                if gc.is_empty() {
+                    (String::new(), PartStyle::Trig)
+                } else {
+                    (format!("[{}]", gc), PartStyle::TrigBrief)
                 }
             } else {
                 ("[else]".to_string(), PartStyle::Trig)
