@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 qmodel-core = { path = "../qmodel-core" }
+umodel-core = { path = "../umodel-core" }

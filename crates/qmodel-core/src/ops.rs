@@ -1,7 +1,7 @@
 //! Editing operations as minimal line edits on the model text.
 //! Port of js/ops.js from QuantumLeaps/ai-statechart (MIT).
 
-use crate::xml::{self, attr, kids, Doc, Node};
+use crate::xml::{self, Doc, Node, attr, kids};
 use std::collections::HashSet;
 use std::fmt;
 
@@ -44,7 +44,10 @@ fn parse_doc(text: &str) -> OpResult<Doc> {
 }
 
 fn nlines(text: &str) -> Vec<String> {
-    xml::normalize_newlines(text).split('\n').map(|s| s.to_string()).collect()
+    xml::normalize_newlines(text)
+        .split('\n')
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn is_name(s: &str) -> bool {
@@ -64,10 +67,19 @@ fn set_attr(attrs: &[(String, String)], k: &str, v: Option<&str>) -> Vec<(String
     out
 }
 
-fn retag_node(doc: &Doc, idx: usize, attrs: &[(String, String)], self_closed: Option<bool>) -> Edit {
+fn retag_node(
+    doc: &Doc,
+    idx: usize,
+    attrs: &[(String, String)],
+    self_closed: Option<bool>,
+) -> Edit {
     let n = &doc.nodes[idx];
     let head = xml::canonical_head(&n.tag, attrs, self_closed.unwrap_or(n.self_closed));
-    Edit { line: n.line, del: n.tag_end_line - n.line + 1, ins: vec![head] }
+    Edit {
+        line: n.line,
+        del: n.tag_end_line - n.line + 1,
+        ins: vec![head],
+    }
 }
 
 fn indent_of(tag: &str) -> &'static str {
@@ -108,13 +120,24 @@ fn locate(text: &str, cls: Option<&str>) -> OpResult<Located> {
     let mut classes: Vec<usize> = Vec::new();
     walk(&doc, doc.root, &mut classes);
     let c = match cls {
-        Some(name) => classes.iter().copied().find(|&x| attr(&doc, x, "name") == Some(name)),
+        Some(name) => classes
+            .iter()
+            .copied()
+            .find(|&x| attr(&doc, x, "name") == Some(name)),
         None => classes.first().copied(),
     }
     .ok_or_else(|| OpError::new(format!("no class {}", cls.unwrap_or(""))))?;
     let machines = kids(&doc, c, "statechart");
-    let states: Vec<usize> = machines.iter().flat_map(|&m| kids(&doc, m, "state")).collect();
-    Ok(Located { doc, cls: c, machines, states })
+    let states: Vec<usize> = machines
+        .iter()
+        .flat_map(|&m| kids(&doc, m, "state"))
+        .collect();
+    Ok(Located {
+        doc,
+        cls: c,
+        machines,
+        states,
+    })
 }
 
 fn is_branch(doc: &Doc, n: usize) -> bool {
@@ -122,13 +145,21 @@ fn is_branch(doc: &Doc, n: usize) -> bool {
 }
 
 fn branches_of(doc: &Doc, n: usize) -> Vec<usize> {
-    doc.nodes[n].children.iter().copied().filter(|&c| is_branch(doc, c)).collect()
+    doc.nodes[n]
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| is_branch(doc, c))
+        .collect()
 }
 
 fn target_carriers(doc: &Doc, machines: &[usize]) -> Vec<usize> {
     fn walk(doc: &Doc, n: usize, out: &mut Vec<usize>) {
         for &c in &doc.nodes[n].children {
-            if matches!(doc.nodes[c].tag.as_str(), "initial" | "history" | "tran" | "choice" | "else") {
+            if matches!(
+                doc.nodes[c].tag.as_str(),
+                "initial" | "history" | "tran" | "choice" | "else"
+            ) {
                 out.push(c);
             }
             walk(doc, c, out);
@@ -144,7 +175,10 @@ fn target_carriers(doc: &Doc, machines: &[usize]) -> Vec<usize> {
 fn first_line(n: &Node, lines: &[String]) -> usize {
     if n.line > 1
         && lines.get(n.line - 2).map(|s| s.is_empty()).unwrap_or(false)
-        && matches!(n.tag.as_str(), "state" | "attribute" | "operation")
+        && matches!(
+            n.tag.as_str(),
+            "state" | "attribute" | "operation" | "package" | "class" | "statechart"
+        )
     {
         n.line - 1
     } else {
@@ -177,7 +211,10 @@ fn machine_of(doc: &Doc, machines: &[usize], s: usize) -> OpResult<usize> {
 
 fn sup_of(doc: &Doc, states: &[usize], x: usize) -> Option<usize> {
     let sup_name = attr(doc, x, "super")?;
-    states.iter().copied().find(|&y| attr(doc, y, "name") == Some(sup_name))
+    states
+        .iter()
+        .copied()
+        .find(|&y| attr(doc, y, "name") == Some(sup_name))
 }
 
 fn in_subtree(doc: &Doc, states: &[usize], x: usize, root: usize) -> bool {
@@ -197,10 +234,19 @@ fn in_subtree(doc: &Doc, states: &[usize], x: usize, root: usize) -> bool {
 }
 
 fn subtree_of(doc: &Doc, states: &[usize], root: usize) -> Vec<usize> {
-    states.iter().copied().filter(|&x| in_subtree(doc, states, x, root)).collect()
+    states
+        .iter()
+        .copied()
+        .filter(|&x| in_subtree(doc, states, x, root))
+        .collect()
 }
 
-fn subtree_block(doc: &Doc, sub: &[usize], lines: &[String], name: &str) -> OpResult<(usize, usize)> {
+fn subtree_block(
+    doc: &Doc,
+    sub: &[usize],
+    lines: &[String],
+    name: &str,
+) -> OpResult<(usize, usize)> {
     let ok = sub.iter().enumerate().all(|(i, &x)| {
         i == 0 || first_line(&doc.nodes[x], lines) == doc.nodes[sub[i - 1]].end_line + 1
     });
@@ -226,7 +272,10 @@ fn find_tran(l: &Located, state_name: &str, trig: &str, nth: usize) -> OpResult<
 
 fn write_choice_with_guard(guard: &str) -> Vec<String> {
     let mut out = vec![xml::canonical_head("choice", &[], false)];
-    out.push(format!("{}<![CDATA[", xml::canonical_head("guard", &[], false)));
+    out.push(format!(
+        "{}<![CDATA[",
+        xml::canonical_head("guard", &[], false)
+    ));
     for l in guard.split('\n') {
         out.push(l.to_string());
     }
@@ -242,11 +291,14 @@ fn delete_children(doc: &Doc, parent: usize, gone: &[usize]) -> Vec<Edit> {
         e.del = pn.end_line - pn.line + 1;
         return vec![e];
     }
-    gone
-        .iter()
+    gone.iter()
         .map(|&c| {
             let n = &doc.nodes[c];
-            Edit { line: n.line, del: n.end_line - n.line + 1, ins: vec![] }
+            Edit {
+                line: n.line,
+                del: n.end_line - n.line + 1,
+                ins: vec![],
+            }
         })
         .collect()
 }
@@ -267,12 +319,20 @@ pub fn set_codegen_language(text: &str, lang: &str) -> OpResult<Vec<Edit>> {
     Ok(vec![retag_node(&doc, root, &attrs, None)])
 }
 
-pub fn rename_state(text: &str, cls: Option<&str>, old_name: &str, new_name: &str) -> OpResult<Vec<Edit>> {
+pub fn rename_state(
+    text: &str,
+    cls: Option<&str>,
+    old_name: &str,
+    new_name: &str,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     if !is_name(new_name) {
         return Err(OpError::new(format!("not a name: {}", new_name)));
     }
-    if l.states.iter().any(|&s| attr(&l.doc, s, "name") == Some(new_name)) {
+    if l.states
+        .iter()
+        .any(|&s| attr(&l.doc, s, "name") == Some(new_name))
+    {
         return Err(OpError::new(format!("exists: {}", new_name)));
     }
     let s = l.state(old_name)?;
@@ -284,25 +344,45 @@ pub fn rename_state(text: &str, cls: Option<&str>, old_name: &str, new_name: &st
     )];
     for &c in &l.states {
         if attr(&l.doc, c, "super") == Some(old_name) {
-            edits.push(retag_node(&l.doc, c, &set_attr(&l.doc.nodes[c].attrs, "super", Some(new_name)), None));
+            edits.push(retag_node(
+                &l.doc,
+                c,
+                &set_attr(&l.doc.nodes[c].attrs, "super", Some(new_name)),
+                None,
+            ));
         }
     }
     for c in target_carriers(&l.doc, &l.machines) {
         if attr(&l.doc, c, "target") == Some(old_name) {
-            edits.push(retag_node(&l.doc, c, &set_attr(&l.doc.nodes[c].attrs, "target", Some(new_name)), None));
+            edits.push(retag_node(
+                &l.doc,
+                c,
+                &set_attr(&l.doc.nodes[c].attrs, "target", Some(new_name)),
+                None,
+            ));
         }
     }
     Ok(edits)
 }
 
-pub fn set_target(text: &str, cls: Option<&str>, state_name: &str, trig: &str, target: &str) -> OpResult<Vec<Edit>> {
+pub fn set_target(
+    text: &str,
+    cls: Option<&str>,
+    state_name: &str,
+    trig: &str,
+    target: &str,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     l.state(target)?;
     let t = find_tran(&l, state_name, trig, 0)?;
     if !branches_of(&l.doc, t).is_empty() {
         return Err(OpError::new("tran has choices"));
     }
-    let attrs = set_attr(&set_attr(&l.doc.nodes[t].attrs, "target", Some(target)), "via", None);
+    let attrs = set_attr(
+        &set_attr(&l.doc.nodes[t].attrs, "target", Some(target)),
+        "via",
+        None,
+    );
     Ok(vec![retag_node(&l.doc, t, &attrs, None)])
 }
 
@@ -338,15 +418,31 @@ pub fn add_tran(
         .copied()
         .filter(|&c| xml::rank("state", &l.doc.nodes[c].tag) <= r)
         .collect();
-    let after = if let Some(&last) = before.last() { l.doc.nodes[last].end_line } else { l.doc.nodes[s].tag_end_line };
-    Ok(vec![Edit { line: after + 1, del: 0, ins: line }])
+    let after = if let Some(&last) = before.last() {
+        l.doc.nodes[last].end_line
+    } else {
+        l.doc.nodes[s].tag_end_line
+    };
+    Ok(vec![Edit {
+        line: after + 1,
+        del: 0,
+        ins: line,
+    }])
 }
 
-pub fn add_initial(text: &str, cls: Option<&str>, state_name: &str, target: &str) -> OpResult<Vec<Edit>> {
+pub fn add_initial(
+    text: &str,
+    cls: Option<&str>,
+    state_name: &str,
+    target: &str,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     let s = l.state(state_name)?;
     if !kids(&l.doc, s, "initial").is_empty() {
-        return Err(OpError::new(format!("{} already has an initial transition", state_name)));
+        return Err(OpError::new(format!(
+            "{} already has an initial transition",
+            state_name
+        )));
     }
     let ts = l.state(target)?;
     let machine = machine_of(&l.doc, &l.machines, s)?;
@@ -372,8 +468,16 @@ pub fn add_initial(text: &str, cls: Option<&str>, state_name: &str, target: &str
         .copied()
         .filter(|&c| xml::rank("state", &l.doc.nodes[c].tag) <= r)
         .collect();
-    let after = if let Some(&last) = before.last() { l.doc.nodes[last].end_line } else { l.doc.nodes[s].tag_end_line };
-    Ok(vec![Edit { line: after + 1, del: 0, ins: line }])
+    let after = if let Some(&last) = before.last() {
+        l.doc.nodes[last].end_line
+    } else {
+        l.doc.nodes[s].tag_end_line
+    };
+    Ok(vec![Edit {
+        line: after + 1,
+        del: 0,
+        ins: line,
+    }])
 }
 
 pub fn add_top_initial(text: &str, cls: Option<&str>, target: &str) -> OpResult<Vec<Edit>> {
@@ -398,7 +502,13 @@ pub fn add_top_initial(text: &str, cls: Option<&str>, target: &str) -> OpResult<
     Ok(insert_child_block(&l.doc, machine, "initial", line))
 }
 
-pub fn delete_tran(text: &str, cls: Option<&str>, state_name: &str, trig: &str, nth: usize) -> OpResult<Vec<Edit>> {
+pub fn delete_tran(
+    text: &str,
+    cls: Option<&str>,
+    state_name: &str,
+    trig: &str,
+    nth: usize,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     let s = l.state(state_name)?;
     let t = find_tran(&l, state_name, trig, nth)?;
@@ -408,10 +518,19 @@ pub fn delete_tran(text: &str, cls: Option<&str>, state_name: &str, trig: &str, 
         return Ok(vec![e]);
     }
     let n = &l.doc.nodes[t];
-    Ok(vec![Edit { line: n.line, del: n.end_line - n.line + 1, ins: vec![] }])
+    Ok(vec![Edit {
+        line: n.line,
+        del: n.end_line - n.line + 1,
+        ins: vec![],
+    }])
 }
 
-pub fn delete_block(text: &str, cls: Option<&str>, state_name: &str, kind: &str) -> OpResult<Vec<Edit>> {
+pub fn delete_block(
+    text: &str,
+    cls: Option<&str>,
+    state_name: &str,
+    kind: &str,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     let s = l.state(state_name)?;
     let b = kids(&l.doc, s, kind)
@@ -421,20 +540,33 @@ pub fn delete_block(text: &str, cls: Option<&str>, state_name: &str, kind: &str)
     Ok(delete_children(&l.doc, s, &[b]))
 }
 
-pub fn move_tran(text: &str, cls: Option<&str>, state_name: &str, nth: usize, dir: i32) -> OpResult<Vec<Edit>> {
+pub fn move_tran(
+    text: &str,
+    cls: Option<&str>,
+    state_name: &str,
+    nth: usize,
+    dir: i32,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     let lines = nlines(text);
     let s = l.state(state_name)?;
     let ts = kids(&l.doc, s, "tran");
     if nth >= ts.len() {
-        return Err(OpError::new(format!("no transition {} in {}", nth, state_name)));
+        return Err(OpError::new(format!(
+            "no transition {} in {}",
+            nth, state_name
+        )));
     }
     let j = nth as i32 + dir;
     if j < 0 || j as usize >= ts.len() {
         return Err(OpError::new("no transition to swap with"));
     }
     let j = j as usize;
-    let (a, b) = if dir < 0 { (ts[j], ts[nth]) } else { (ts[nth], ts[j]) };
+    let (a, b) = if dir < 0 {
+        (ts[j], ts[nth])
+    } else {
+        (ts[nth], ts[j])
+    };
     let an = &l.doc.nodes[a];
     let bn = &l.doc.nodes[b];
     let a_lines: Vec<String> = lines[an.line - 1..an.end_line].to_vec();
@@ -443,10 +575,19 @@ pub fn move_tran(text: &str, cls: Option<&str>, state_name: &str, nth: usize, di
     let mut ins = b_lines;
     ins.extend(gap);
     ins.extend(a_lines);
-    Ok(vec![Edit { line: an.line, del: bn.end_line - an.line + 1, ins }])
+    Ok(vec![Edit {
+        line: an.line,
+        del: bn.end_line - an.line + 1,
+        ins,
+    }])
 }
 
-pub fn move_state(text: &str, cls: Option<&str>, state_name: &str, dir: i32) -> OpResult<Vec<Edit>> {
+pub fn move_state(
+    text: &str,
+    cls: Option<&str>,
+    state_name: &str,
+    dir: i32,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     let lines = nlines(text);
     let s = l.state(state_name)?;
@@ -457,7 +598,10 @@ pub fn move_state(text: &str, cls: Option<&str>, state_name: &str, dir: i32) -> 
         .copied()
         .filter(|&x| attr(&l.doc, x, "super") == attr(&l.doc, s, "super"))
         .collect();
-    let i = sib.iter().position(|&x| x == s).ok_or_else(|| OpError::new("state not found"))?;
+    let i = sib
+        .iter()
+        .position(|&x| x == s)
+        .ok_or_else(|| OpError::new("state not found"))?;
     let j = i as i32 + dir;
     if j < 0 || j as usize >= sib.len() {
         return Err(OpError::new(format!(
@@ -466,11 +610,25 @@ pub fn move_state(text: &str, cls: Option<&str>, state_name: &str, dir: i32) -> 
             if dir < 0 { "previous" } else { "next" }
         )));
     }
-    let (a, b) = if dir < 0 { (sib[j as usize], s) } else { (s, sib[j as usize]) };
+    let (a, b) = if dir < 0 {
+        (sib[j as usize], s)
+    } else {
+        (s, sib[j as usize])
+    };
     let sub_a = subtree_of(&l.doc, &states, a);
     let sub_b = subtree_of(&l.doc, &states, b);
-    let (a_start, a_end) = subtree_block(&l.doc, &sub_a, &lines, attr(&l.doc, a, "name").unwrap_or(""))?;
-    let (b_start, b_end) = subtree_block(&l.doc, &sub_b, &lines, attr(&l.doc, b, "name").unwrap_or(""))?;
+    let (a_start, a_end) = subtree_block(
+        &l.doc,
+        &sub_a,
+        &lines,
+        attr(&l.doc, a, "name").unwrap_or(""),
+    )?;
+    let (b_start, b_end) = subtree_block(
+        &l.doc,
+        &sub_b,
+        &lines,
+        attr(&l.doc, b, "name").unwrap_or(""),
+    )?;
     if b_start != a_end + 1 {
         return Err(OpError::new("the states are not in tree order in the file"));
     }
@@ -489,7 +647,11 @@ pub fn move_state(text: &str, cls: Option<&str>, state_name: &str, dir: i32) -> 
     }
     let mut ins = lb;
     ins.extend(la);
-    Ok(vec![Edit { line: a_start, del: b_end - a_start + 1, ins }])
+    Ok(vec![Edit {
+        line: a_start,
+        del: b_end - a_start + 1,
+        ins,
+    }])
 }
 
 pub fn delete_state(text: &str, cls: Option<&str>, state_name: &str) -> OpResult<Vec<Edit>> {
@@ -499,7 +661,10 @@ pub fn delete_state(text: &str, cls: Option<&str>, state_name: &str) -> OpResult
     let machine = machine_of(&l.doc, &l.machines, s)?;
     let states = kids(&l.doc, machine, "state");
     let sub = subtree_of(&l.doc, &states, s);
-    let names: HashSet<String> = sub.iter().filter_map(|&x| attr(&l.doc, x, "name").map(|s| s.to_string())).collect();
+    let names: HashSet<String> = sub
+        .iter()
+        .filter_map(|&x| attr(&l.doc, x, "name").map(|s| s.to_string()))
+        .collect();
     let (blk_start, blk_end) = subtree_block(&l.doc, &sub, &lines, state_name)?;
     let inside = |idx: usize| {
         let ln = &l.doc.nodes[idx];
@@ -521,11 +686,15 @@ pub fn delete_state(text: &str, cls: Option<&str>, state_name: &str) -> OpResult
         if inside(c) {
             continue;
         }
-        let Some(t) = attr(&l.doc, c, "target") else { continue };
+        let Some(t) = attr(&l.doc, c, "target") else {
+            continue;
+        };
         if !names.contains(t) {
             continue;
         }
-        let Some(p) = l.doc.nodes[c].parent else { continue };
+        let Some(p) = l.doc.nodes[c].parent else {
+            continue;
+        };
         if l.doc.nodes[c].tag == "initial" && l.doc.nodes[p].tag == "statechart" {
             return Err(OpError::new(format!(
                 "the initial transition of the state machine goes to {}; retarget it first",
@@ -542,7 +711,11 @@ pub fn delete_state(text: &str, cls: Option<&str>, state_name: &str) -> OpResult
             }
         }
     }
-    let mut edits = vec![Edit { line: blk_start, del: blk_end - blk_start + 1, ins: vec![] }];
+    let mut edits = vec![Edit {
+        line: blk_start,
+        del: blk_end - blk_start + 1,
+        ins: vec![],
+    }];
     for (p, cs) in &gone {
         edits.extend(delete_children(&l.doc, *p, cs));
     }
@@ -556,7 +729,11 @@ pub fn delete_state(text: &str, cls: Option<&str>, state_name: &str) -> OpResult
         }
         if let Some(t) = attr(&l.doc, c, "target") {
             if names.contains(t) {
-                let attrs = set_attr(&set_attr(&l.doc.nodes[c].attrs, "target", None), "via", None);
+                let attrs = set_attr(
+                    &set_attr(&l.doc.nodes[c].attrs, "target", None),
+                    "via",
+                    None,
+                );
                 edits.push(retag_node(&l.doc, c, &attrs, None));
             } else if unvia.contains(t) && attr(&l.doc, c, "via") == Some("history") {
                 let attrs = set_attr(&l.doc.nodes[c].attrs, "via", None);
@@ -585,7 +762,9 @@ pub fn set_block(
     }
     let bn = &l.doc.nodes[b];
     if bn.cdata_line == 0 || bn.cdata_line == bn.cdata_end_line {
-        return Err(OpError::new("block not in canonical layout; format it first"));
+        return Err(OpError::new(
+            "block not in canonical layout; format it first",
+        ));
     }
     Ok(vec![Edit {
         line: bn.cdata_line + 1,
@@ -594,7 +773,12 @@ pub fn set_block(
     }])
 }
 
-pub fn reparent(text: &str, cls: Option<&str>, state_name: &str, new_super: Option<&str>) -> OpResult<Vec<Edit>> {
+pub fn reparent(
+    text: &str,
+    cls: Option<&str>,
+    state_name: &str,
+    new_super: Option<&str>,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     let lines = nlines(text);
     let s = l.state(state_name)?;
@@ -617,19 +801,34 @@ pub fn reparent(text: &str, cls: Option<&str>, state_name: &str, new_super: Opti
         }
     }
     let moved = subtree_of(&l.doc, &states, s);
-    let rest: Vec<usize> = states.iter().copied().filter(|x| !moved.contains(x)).collect();
+    let rest: Vec<usize> = states
+        .iter()
+        .copied()
+        .filter(|x| !moved.contains(x))
+        .collect();
     let scope: Vec<usize> = match new_super_idx {
         None => rest.clone(),
-        Some(p) => rest.iter().copied().filter(|&x| in_subtree(&l.doc, &states, x, p)).collect(),
+        Some(p) => rest
+            .iter()
+            .copied()
+            .filter(|&x| in_subtree(&l.doc, &states, x, p))
+            .collect(),
     };
     let dest_end = if let Some(&last) = scope.last() {
         l.doc.nodes[last].end_line
     } else {
         let ini = kids(&l.doc, machine, "initial");
-        let inode = ini.first().ok_or_else(|| OpError::new("state machine has no initial transition"))?;
+        let inode = ini
+            .first()
+            .ok_or_else(|| OpError::new("state machine has no initial transition"))?;
         l.doc.nodes[*inode].end_line
     };
-    let head = retag_node(&l.doc, s, &set_attr(&l.doc.nodes[s].attrs, "super", new_super), None);
+    let head = retag_node(
+        &l.doc,
+        s,
+        &set_attr(&l.doc.nodes[s].attrs, "super", new_super),
+        None,
+    );
     let block_start = first_line(&l.doc.nodes[s], &lines);
     let block_end = l.doc.nodes[*moved.last().unwrap()].end_line;
     let contiguous = moved.iter().enumerate().all(|(i, &x)| {
@@ -648,8 +847,16 @@ pub fn reparent(text: &str, cls: Option<&str>, state_name: &str, new_super: Opti
     let pos = l.doc.nodes[s].line - block_start;
     block[pos] = head.ins[0].clone();
     Ok(vec![
-        Edit { line: block_start, del: block_end - block_start + 1, ins: vec![] },
-        Edit { line: dest_end + 1, del: 0, ins: block },
+        Edit {
+            line: block_start,
+            del: block_end - block_start + 1,
+            ins: vec![],
+        },
+        Edit {
+            line: dest_end + 1,
+            del: 0,
+            ins: block,
+        },
     ])
 }
 
@@ -663,7 +870,10 @@ pub fn outdent(text: &str, cls: Option<&str>, state_name: &str) -> OpResult<Vec<
         .copied()
         .find(|&x| attr(&l.doc, x, "name") == attr(&l.doc, s, "super"));
     let Some(p) = p else {
-        return Err(OpError::new(format!("{} is already a top-level state", state_name)));
+        return Err(OpError::new(format!(
+            "{} is already a top-level state",
+            state_name
+        )));
     };
     let machine = machine_of(&l.doc, &l.machines, s)?;
     let states = kids(&l.doc, machine, "state");
@@ -673,8 +883,16 @@ pub fn outdent(text: &str, cls: Option<&str>, state_name: &str) -> OpResult<Vec<
         .copied()
         .filter(|&x| !moved.contains(&x) && in_subtree(&l.doc, &states, x, p))
         .collect();
-    let dest_end = l.doc.nodes[*rest.last().ok_or_else(|| OpError::new("no outdent destination"))?].end_line;
-    let head = retag_node(&l.doc, s, &set_attr(&l.doc.nodes[s].attrs, "super", attr(&l.doc, p, "super")), None);
+    let dest_end = l.doc.nodes[*rest
+        .last()
+        .ok_or_else(|| OpError::new("no outdent destination"))?]
+    .end_line;
+    let head = retag_node(
+        &l.doc,
+        s,
+        &set_attr(&l.doc.nodes[s].attrs, "super", attr(&l.doc, p, "super")),
+        None,
+    );
     let block_start = first_line(&l.doc.nodes[s], &lines);
     let block_end = l.doc.nodes[*moved.last().unwrap()].end_line;
     if block_start == dest_end + 1 || dest_end < block_start {
@@ -684,8 +902,16 @@ pub fn outdent(text: &str, cls: Option<&str>, state_name: &str) -> OpResult<Vec<
     let pos = l.doc.nodes[s].line - block_start;
     block[pos] = head.ins[0].clone();
     Ok(vec![
-        Edit { line: block_start, del: block_end - block_start + 1, ins: vec![] },
-        Edit { line: dest_end + 1, del: 0, ins: block },
+        Edit {
+            line: block_start,
+            del: block_end - block_start + 1,
+            ins: vec![],
+        },
+        Edit {
+            line: dest_end + 1,
+            del: 0,
+            ins: block,
+        },
     ])
 }
 
@@ -706,7 +932,11 @@ pub fn apply(text: &str, edits: &[Edit]) -> OpResult<Applied> {
         let start = e.line.saturating_sub(1).min(lines.len());
         let end = (start + e.del).min(lines.len());
         let inv_line = (e.line as isize + off).max(0) as usize;
-        inverse.push(Edit { line: inv_line, del: e.ins.len(), ins: lines[start..end].to_vec() });
+        inverse.push(Edit {
+            line: inv_line,
+            del: e.ins.len(),
+            ins: lines[start..end].to_vec(),
+        });
         off += e.ins.len() as isize - e.del as isize;
     }
     for e in asc.iter().rev() {
@@ -714,14 +944,26 @@ pub fn apply(text: &str, edits: &[Edit]) -> OpResult<Applied> {
         let end = (start + e.del).min(lines.len());
         lines.splice(start..end, e.ins.iter().cloned());
     }
-    Ok(Applied { text: lines.join("\n"), inverse })
+    Ok(Applied {
+        text: lines.join("\n"),
+        inverse,
+    })
 }
 
-pub fn set_attribute(text: &str, line: usize, name: &str, value: Option<&str>) -> OpResult<Vec<Edit>> {
+pub fn set_attribute(
+    text: &str,
+    line: usize,
+    name: &str,
+    value: Option<&str>,
+) -> OpResult<Vec<Edit>> {
     set_attributes(text, line, &[(name, value)])
 }
 
-pub fn set_attributes(text: &str, line: usize, changes: &[(&str, Option<&str>)]) -> OpResult<Vec<Edit>> {
+pub fn set_attributes(
+    text: &str,
+    line: usize,
+    changes: &[(&str, Option<&str>)],
+) -> OpResult<Vec<Edit>> {
     let doc = parse_doc(text)?;
     fn walk(doc: &Doc, n: usize, line: usize, found: &mut Option<usize>) {
         if doc.nodes[n].line == line {
@@ -750,7 +992,8 @@ pub fn set_attributes(text: &str, line: usize, changes: &[(&str, Option<&str>)])
 
 pub fn add_branch(text: &str, line: usize, guard: Option<&str>) -> OpResult<Vec<Edit>> {
     let doc = parse_doc(text)?;
-    let n = node_at(&doc, line).ok_or_else(|| OpError::new("select a transition or a choice segment"))?;
+    let n = node_at(&doc, line)
+        .ok_or_else(|| OpError::new("select a transition or a choice segment"))?;
     let tag = doc.nodes[n].tag.as_str();
     if !matches!(tag, "tran" | "choice" | "else") {
         return Err(OpError::new("select a transition or a choice segment"));
@@ -782,7 +1025,11 @@ pub fn add_branch(text: &str, line: usize, guard: Option<&str>) -> OpResult<Vec<
     }
     if guard.is_some() {
         if let Some(els) = els {
-            return Ok(vec![Edit { line: doc.nodes[els].line, del: 0, ins: seg_lines }]);
+            return Ok(vec![Edit {
+                line: doc.nodes[els].line,
+                del: 0,
+                ins: seg_lines,
+            }]);
         }
     }
     let last = doc.nodes[n]
@@ -790,7 +1037,11 @@ pub fn add_branch(text: &str, line: usize, guard: Option<&str>) -> OpResult<Vec<
         .last()
         .copied()
         .ok_or_else(|| OpError::new("element has no children"))?;
-    Ok(vec![Edit { line: doc.nodes[last].end_line + 1, del: 0, ins: seg_lines }])
+    Ok(vec![Edit {
+        line: doc.nodes[last].end_line + 1,
+        del: 0,
+        ins: seg_lines,
+    }])
 }
 
 pub fn delete_branch(text: &str, line: usize) -> OpResult<Vec<Edit>> {
@@ -799,14 +1050,20 @@ pub fn delete_branch(text: &str, line: usize) -> OpResult<Vec<Edit>> {
     if !is_branch(&doc, n) {
         return Err(OpError::new("select a choice segment"));
     }
-    let p = doc.nodes[n].parent.ok_or_else(|| OpError::new("select a choice segment"))?;
+    let p = doc.nodes[n]
+        .parent
+        .ok_or_else(|| OpError::new("select a choice segment"))?;
     if doc.nodes[p].children.len() == 1 {
         let mut e = retag_node(&doc, p, &doc.nodes[p].attrs, Some(true));
         e.del = doc.nodes[p].end_line - doc.nodes[p].line + 1;
         return Ok(vec![e]);
     }
     let nn = &doc.nodes[n];
-    Ok(vec![Edit { line: nn.line, del: nn.end_line - nn.line + 1, ins: vec![] }])
+    Ok(vec![Edit {
+        line: nn.line,
+        del: nn.end_line - nn.line + 1,
+        ins: vec![],
+    }])
 }
 
 pub fn move_branch(text: &str, line: usize, dir: i32) -> OpResult<Vec<Edit>> {
@@ -816,14 +1073,23 @@ pub fn move_branch(text: &str, line: usize, dir: i32) -> OpResult<Vec<Edit>> {
     if !is_branch(&doc, n) {
         return Err(OpError::new("select a choice segment"));
     }
-    let p = doc.nodes[n].parent.ok_or_else(|| OpError::new("select a choice segment"))?;
+    let p = doc.nodes[n]
+        .parent
+        .ok_or_else(|| OpError::new("select a choice segment"))?;
     let sib = branches_of(&doc, p);
-    let i = sib.iter().position(|&x| x == n).ok_or_else(|| OpError::new("select a choice segment"))?;
+    let i = sib
+        .iter()
+        .position(|&x| x == n)
+        .ok_or_else(|| OpError::new("select a choice segment"))?;
     let j = i as i32 + dir;
     if j < 0 || j as usize >= sib.len() {
         return Err(OpError::new("no segment to swap with"));
     }
-    let (a, b) = if dir < 0 { (sib[j as usize], n) } else { (n, sib[j as usize]) };
+    let (a, b) = if dir < 0 {
+        (sib[j as usize], n)
+    } else {
+        (n, sib[j as usize])
+    };
     let ta = doc.nodes[a].tag.as_str();
     let tb = doc.nodes[b].tag.as_str();
     if (ta == "choice" && tb == "else") || ta == "else" {
@@ -837,12 +1103,17 @@ pub fn move_branch(text: &str, line: usize, dir: i32) -> OpResult<Vec<Edit>> {
     let mut ins = b_lines;
     ins.extend(gap);
     ins.extend(a_lines);
-    Ok(vec![Edit { line: an.line, del: bn.end_line - an.line + 1, ins }])
+    Ok(vec![Edit {
+        line: an.line,
+        del: bn.end_line - an.line + 1,
+        ins,
+    }])
 }
 
 pub fn set_guard(text: &str, line: usize, guard: &str) -> OpResult<Vec<Edit>> {
     let doc = parse_doc(text)?;
-    let n = node_at(&doc, line).ok_or_else(|| OpError::new("select a choice segment with a guard"))?;
+    let n =
+        node_at(&doc, line).ok_or_else(|| OpError::new("select a choice segment with a guard"))?;
     if doc.nodes[n].tag != "choice" {
         return Err(OpError::new("select a choice segment with a guard"));
     }
@@ -855,7 +1126,9 @@ pub fn set_guard(text: &str, line: usize, guard: &str) -> OpResult<Vec<Edit>> {
         .ok_or_else(|| OpError::new("guard not in canonical layout; format it first"))?;
     let gn = &doc.nodes[g];
     if gn.cdata_line == 0 || gn.cdata_line == gn.cdata_end_line {
-        return Err(OpError::new("guard not in canonical layout; format it first"));
+        return Err(OpError::new(
+            "guard not in canonical layout; format it first",
+        ));
     }
     let content: Vec<String> = guard.split('\n').map(String::from).collect();
     if content.iter().any(|l| l.contains("]]>")) {
@@ -870,7 +1143,12 @@ pub fn set_guard(text: &str, line: usize, guard: &str) -> OpResult<Vec<Edit>> {
 
 // ---------------------------------------------------------------- history --
 
-pub fn set_history(text: &str, cls: Option<&str>, state_name: &str, history_type: Option<&str>) -> OpResult<Vec<Edit>> {
+pub fn set_history(
+    text: &str,
+    cls: Option<&str>,
+    state_name: &str,
+    history_type: Option<&str>,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     let s = l.state(state_name)?;
     let h = kids(&l.doc, s, "history").into_iter().next();
@@ -885,17 +1163,29 @@ pub fn set_history(text: &str, cls: Option<&str>, state_name: &str, history_type
             return Ok(vec![retag_node(&l.doc, h, &attrs, None)]);
         }
         let hn = &l.doc.nodes[h];
-        let mut edits = vec![Edit { line: hn.line, del: hn.end_line - hn.line + 1, ins: vec![] }];
+        let mut edits = vec![Edit {
+            line: hn.line,
+            del: hn.end_line - hn.line + 1,
+            ins: vec![],
+        }];
         for c in target_carriers(&l.doc, &l.machines) {
-            if attr(&l.doc, c, "target") == Some(state_name) && attr(&l.doc, c, "via") == Some("history") {
+            if attr(&l.doc, c, "target") == Some(state_name)
+                && attr(&l.doc, c, "via") == Some("history")
+            {
                 let attrs = set_attr(&l.doc.nodes[c].attrs, "via", None);
                 edits.push(retag_node(&l.doc, c, &attrs, None));
             }
         }
         return Ok(edits);
     }
-    let Some(t) = history_type else { return Ok(vec![]) };
-    if !l.states.iter().any(|&x| attr(&l.doc, x, "super") == Some(state_name)) {
+    let Some(t) = history_type else {
+        return Ok(vec![]);
+    };
+    if !l
+        .states
+        .iter()
+        .any(|&x| attr(&l.doc, x, "super") == Some(state_name))
+    {
         return Err(OpError::new(format!(
             "{} has no substates: only a composite state has a history",
             state_name
@@ -909,7 +1199,8 @@ pub fn set_history(text: &str, cls: Option<&str>, state_name: &str, history_type
             state_name
         )));
     };
-    let attrs: Vec<(String, String)> = vec![("type".into(), t.into()), ("target".into(), def.into())];
+    let attrs: Vec<(String, String)> =
+        vec![("type".into(), t.into()), ("target".into(), def.into())];
     let line = vec![xml::canonical_head("history", &attrs, true)];
     let r = xml::rank("state", "history");
     let before: Vec<usize> = l.doc.nodes[s]
@@ -918,23 +1209,36 @@ pub fn set_history(text: &str, cls: Option<&str>, state_name: &str, history_type
         .copied()
         .filter(|&c| xml::rank("state", &l.doc.nodes[c].tag) <= r)
         .collect();
-    let after = if let Some(&last) = before.last() { l.doc.nodes[last].end_line } else { l.doc.nodes[s].tag_end_line };
-    Ok(vec![Edit { line: after + 1, del: 0, ins: line }])
+    let after = if let Some(&last) = before.last() {
+        l.doc.nodes[last].end_line
+    } else {
+        l.doc.nodes[s].tag_end_line
+    };
+    Ok(vec![Edit {
+        line: after + 1,
+        del: 0,
+        ins: line,
+    }])
 }
 
 pub fn connect(text: &str, line: usize, target: &str, via: Option<&str>) -> OpResult<Vec<Edit>> {
     let doc = parse_doc(text)?;
-    let n = node_at(&doc, line).ok_or_else(|| OpError::new("select a transition or a choice segment"))?;
+    let n = node_at(&doc, line)
+        .ok_or_else(|| OpError::new("select a transition or a choice segment"))?;
     let tag = doc.nodes[n].tag.as_str();
     if !matches!(tag, "tran" | "choice" | "else" | "initial" | "history") {
         return Err(OpError::new("select a transition or a choice segment"));
     }
     if !branches_of(&doc, n).is_empty() {
-        return Err(OpError::new("this transition has choice segments; connect a segment instead"));
+        return Err(OpError::new(
+            "this transition has choice segments; connect a segment instead",
+        ));
     }
     if via.is_some() {
         if !matches!(tag, "tran" | "choice" | "else") {
-            return Err(OpError::new("only a transition or a choice segment can enter a history"));
+            return Err(OpError::new(
+                "only a transition or a choice segment can enter a history",
+            ));
         }
         let mut c = Some(n);
         while let Some(cur) = c {
@@ -959,7 +1263,11 @@ pub fn connect(text: &str, line: usize, target: &str, via: Option<&str>) -> OpRe
             )));
         }
     }
-    let attrs = set_attr(&set_attr(&doc.nodes[n].attrs, "target", Some(target)), "via", via);
+    let attrs = set_attr(
+        &set_attr(&doc.nodes[n].attrs, "target", Some(target)),
+        "via",
+        via,
+    );
     Ok(vec![retag_node(&doc, n, &attrs, None)])
 }
 
@@ -971,9 +1279,15 @@ pub fn lines_touched(edits: &[Edit]) -> usize {
 // Reference ops.js edits action code of tran/choice/else only via the XML text area;
 // these two helpers expose the same canonical CDATA edit for any element's child block.
 
-pub fn set_block_at(text: &str, line: usize, tag: &str, content_lines: &[String]) -> OpResult<Vec<Edit>> {
+pub fn set_block_at(
+    text: &str,
+    line: usize,
+    tag: &str,
+    content_lines: &[String],
+) -> OpResult<Vec<Edit>> {
     let doc = parse_doc(text)?;
-    let n = node_at(&doc, line).ok_or_else(|| OpError::new(format!("no element starts on line {}", line)))?;
+    let n = node_at(&doc, line)
+        .ok_or_else(|| OpError::new(format!("no element starts on line {}", line)))?;
     let b = kids(&doc, n, tag)
         .into_iter()
         .next()
@@ -983,7 +1297,9 @@ pub fn set_block_at(text: &str, line: usize, tag: &str, content_lines: &[String]
     }
     let bn = &doc.nodes[b];
     if bn.cdata_line == 0 || bn.cdata_line == bn.cdata_end_line {
-        return Err(OpError::new("block not in canonical layout; format it first"));
+        return Err(OpError::new(
+            "block not in canonical layout; format it first",
+        ));
     }
     Ok(vec![Edit {
         line: bn.cdata_line + 1,
@@ -994,14 +1310,14 @@ pub fn set_block_at(text: &str, line: usize, tag: &str, content_lines: &[String]
 
 pub fn delete_block_at(text: &str, line: usize, tag: &str) -> OpResult<Vec<Edit>> {
     let doc = parse_doc(text)?;
-    let n = node_at(&doc, line).ok_or_else(|| OpError::new(format!("no element starts on line {}", line)))?;
+    let n = node_at(&doc, line)
+        .ok_or_else(|| OpError::new(format!("no element starts on line {}", line)))?;
     let b = kids(&doc, n, tag)
         .into_iter()
         .next()
         .ok_or_else(|| OpError::new(format!("no {} in <{}>", tag, doc.nodes[n].tag)))?;
     Ok(delete_children(&doc, n, &[b]))
 }
-
 
 /// Set entry/exit block content, adding the block (in canonical position) when the
 /// state has none. A self-closing <state .../> becomes <state ...> ... </state>.
@@ -1023,7 +1339,9 @@ pub fn set_or_add_block(
     if let Some(b) = kids(&l.doc, s, kind).into_iter().next() {
         let bn = &l.doc.nodes[b];
         if bn.cdata_line == 0 || bn.cdata_line == bn.cdata_end_line {
-            return Err(OpError::new("block not in canonical layout; format it first"));
+            return Err(OpError::new(
+                "block not in canonical layout; format it first",
+            ));
         }
         return Ok(vec![Edit {
             line: bn.cdata_line + 1,
@@ -1032,7 +1350,10 @@ pub fn set_or_add_block(
         }]);
     }
     let mut block: Vec<String> = Vec::new();
-    block.push(format!("{}<![CDATA[", xml::canonical_head(kind, &[], false)));
+    block.push(format!(
+        "{}<![CDATA[",
+        xml::canonical_head(kind, &[], false)
+    ));
     block.extend(content_lines.iter().cloned());
     block.push(format!("{}]]></{}>", indent_of(kind), kind));
     if l.doc.nodes[s].self_closed {
@@ -1048,10 +1369,17 @@ pub fn set_or_add_block(
         .copied()
         .filter(|&c| xml::rank("state", &l.doc.nodes[c].tag) <= r)
         .collect();
-    let after = if let Some(&last) = before.last() { l.doc.nodes[last].end_line } else { l.doc.nodes[s].tag_end_line };
-    Ok(vec![Edit { line: after + 1, del: 0, ins: block }])
+    let after = if let Some(&last) = before.last() {
+        l.doc.nodes[last].end_line
+    } else {
+        l.doc.nodes[s].tag_end_line
+    };
+    Ok(vec![Edit {
+        line: after + 1,
+        del: 0,
+        ins: block,
+    }])
 }
-
 
 /// Auto-sync a state's entry/exit block with edited content:
 /// non-empty (contains a non-whitespace line) -> replace/add the block;
@@ -1082,15 +1410,18 @@ pub fn sync_state_block(
     }
 }
 
-
-
-
 /// Auto-sync an action/guard block of the element starting on \`line\`:
 /// non-empty -> replace or add the block (canonical position, self-closing parent expands);
 /// empty/whitespace-only -> delete the block if present (no-op otherwise).
-pub fn sync_block_at(text: &str, line: usize, tag: &str, content_lines: &[String]) -> OpResult<Vec<Edit>> {
+pub fn sync_block_at(
+    text: &str,
+    line: usize,
+    tag: &str,
+    content_lines: &[String],
+) -> OpResult<Vec<Edit>> {
     let doc = parse_doc(text)?;
-    let n = node_at(&doc, line).ok_or_else(|| OpError::new(format!("no element starts on line {}", line)))?;
+    let n = node_at(&doc, line)
+        .ok_or_else(|| OpError::new(format!("no element starts on line {}", line)))?;
     if !matches!(tag, "action" | "guard" | "code") {
         return Err(OpError::new(format!("unsupported block: {}", tag)));
     }
@@ -1103,7 +1434,9 @@ pub fn sync_block_at(text: &str, line: usize, tag: &str, content_lines: &[String
         (Some(b), true) => {
             let bn = &doc.nodes[b];
             if bn.cdata_line == 0 || bn.cdata_line == bn.cdata_end_line {
-                return Err(OpError::new("block not in canonical layout; format it first"));
+                return Err(OpError::new(
+                    "block not in canonical layout; format it first",
+                ));
             }
             Ok(vec![Edit {
                 line: bn.cdata_line + 1,
@@ -1122,7 +1455,8 @@ pub fn sync_block_at(text: &str, line: usize, tag: &str, content_lines: &[String
             if doc.nodes[n].self_closed {
                 let mut e = retag_node(&doc, n, &doc.nodes[n].attrs, Some(false));
                 e.ins.extend(block);
-                e.ins.push(format!("{}</{}>", indent_of(&parent_tag), parent_tag));
+                e.ins
+                    .push(format!("{}</{}>", indent_of(&parent_tag), parent_tag));
                 return Ok(vec![e]);
             }
             let r = xml::rank(&parent_tag, tag);
@@ -1132,20 +1466,35 @@ pub fn sync_block_at(text: &str, line: usize, tag: &str, content_lines: &[String
                 .copied()
                 .filter(|&c| xml::rank(&parent_tag, &doc.nodes[c].tag) <= r)
                 .collect();
-            let after = if let Some(&last) = before.last() { doc.nodes[last].end_line } else { doc.nodes[n].tag_end_line };
-            Ok(vec![Edit { line: after + 1, del: 0, ins: block }])
+            let after = if let Some(&last) = before.last() {
+                doc.nodes[last].end_line
+            } else {
+                doc.nodes[n].tag_end_line
+            };
+            Ok(vec![Edit {
+                line: after + 1,
+                del: 0,
+                ins: block,
+            }])
         }
     }
 }
 
-
 // ------------------------------------------------ add / rename structure (v1) --
 
-fn insert_child_block(doc: &Doc, parent: usize, child_tag: &str, child_lines: Vec<String>) -> Vec<Edit> {
+fn insert_child_block(
+    doc: &Doc,
+    parent: usize,
+    child_tag: &str,
+    child_lines: Vec<String>,
+) -> Vec<Edit> {
     let pn = &doc.nodes[parent];
     if pn.self_closed {
         let mut e = retag_node(doc, parent, &pn.attrs, Some(false));
         e.ins.extend(child_lines);
+        if pn.tag == "model" {
+            e.ins.push(String::new());
+        }
         e.ins.push(format!("{}</{}>", indent_of(&pn.tag), pn.tag));
         return vec![e];
     }
@@ -1156,16 +1505,32 @@ fn insert_child_block(doc: &Doc, parent: usize, child_tag: &str, child_lines: Ve
         .copied()
         .filter(|&c| xml::rank(&pn.tag, &doc.nodes[c].tag) <= r)
         .collect();
-    let after = if let Some(&last) = before.last() { doc.nodes[last].end_line } else { pn.tag_end_line };
-    vec![Edit { line: after + 1, del: 0, ins: child_lines }]
+    let after = if let Some(&last) = before.last() {
+        doc.nodes[last].end_line
+    } else {
+        pn.tag_end_line
+    };
+    vec![Edit {
+        line: after + 1,
+        del: 0,
+        ins: child_lines,
+    }]
 }
 
-pub fn add_state(text: &str, cls: Option<&str>, super_name: Option<&str>, name: &str) -> OpResult<Vec<Edit>> {
+pub fn add_state(
+    text: &str,
+    cls: Option<&str>,
+    super_name: Option<&str>,
+    name: &str,
+) -> OpResult<Vec<Edit>> {
     let l = locate(text, cls)?;
     if !is_name(name) {
         return Err(OpError::new(format!("not a name: {}", name)));
     }
-    if l.states.iter().any(|&s| attr(&l.doc, s, "name") == Some(name)) {
+    if l.states
+        .iter()
+        .any(|&s| attr(&l.doc, s, "name") == Some(name))
+    {
         return Err(OpError::new(format!("exists: {}", name)));
     }
     let sup_idx = match super_name {
@@ -1179,12 +1544,19 @@ pub fn add_state(text: &str, cls: Option<&str>, super_name: Option<&str>, name: 
             .copied()
             .find(|&m| kids(&l.doc, m, "state").contains(&sup))
             .ok_or_else(|| OpError::new("state is not in a state machine"))?,
-        None => *l.machines.first().ok_or_else(|| OpError::new("no statechart"))?,
+        None => *l
+            .machines
+            .first()
+            .ok_or_else(|| OpError::new("no statechart"))?,
     };
     let states = kids(&l.doc, machine, "state");
     let anchor = match sup_idx {
         Some(sup) => {
-            let subtree: Vec<usize> = states.iter().copied().filter(|&x| in_subtree(&l.doc, &states, x, sup)).collect();
+            let subtree: Vec<usize> = states
+                .iter()
+                .copied()
+                .filter(|&x| in_subtree(&l.doc, &states, x, sup))
+                .collect();
             l.doc.nodes[*subtree.last().unwrap()].end_line
         }
         None => {
@@ -1202,7 +1574,11 @@ pub fn add_state(text: &str, cls: Option<&str>, super_name: Option<&str>, name: 
         attrs.push(("super".into(), sup.into()));
     }
     let head = xml::canonical_head("state", &attrs, true);
-    Ok(vec![Edit { line: anchor + 1, del: 0, ins: vec![String::new(), head] }])
+    Ok(vec![Edit {
+        line: anchor + 1,
+        del: 0,
+        ins: vec![String::new(), head],
+    }])
 }
 
 fn all_classes(doc: &Doc) -> Vec<usize> {
@@ -1240,48 +1616,113 @@ fn find_package(doc: &Doc, wanted: Option<&str>) -> OpResult<usize> {
     out.ok_or_else(|| OpError::new(format!("no package {}", wanted.unwrap_or(""))))
 }
 
-pub fn add_package(text: &str, parent_package: Option<&str>, name: &str) -> OpResult<Vec<Edit>> {
-    let doc = parse_doc(text)?;
+fn add_package_child(doc: &Doc, parent: usize, name: &str) -> OpResult<Vec<Edit>> {
     let name = name.trim();
     if !is_name(name) {
         return Err(OpError::new(format!("not a name: {}", name)));
     }
-    let parent = match parent_package {
-        Some(p) => find_package(&doc, Some(p))?,
-        None => doc.root,
-    };
-    if kids(&doc, parent, "package")
+    if kids(doc, parent, "package")
         .iter()
-        .any(|&p| attr(&doc, p, "name") == Some(name))
+        .any(|&p| attr(doc, p, "name") == Some(name))
     {
         return Err(OpError::new(format!("exists: {}", name)));
     }
     let attrs: Vec<(String, String)> = vec![("name".into(), name.into())];
     let head = xml::canonical_head("package", &attrs, true);
-    Ok(insert_child_block(&doc, parent, "package", vec![String::new(), head]))
+    Ok(insert_child_block(
+        doc,
+        parent,
+        "package",
+        vec![String::new(), head],
+    ))
 }
 
-pub fn add_class(text: &str, package: Option<&str>, class_name: &str) -> OpResult<Vec<Edit>> {
+pub fn add_package(text: &str, parent_package: Option<&str>, name: &str) -> OpResult<Vec<Edit>> {
     let doc = parse_doc(text)?;
+    let parent = match parent_package {
+        Some(p) => find_package(&doc, Some(p))?,
+        None => doc.root,
+    };
+    add_package_child(&doc, parent, name)
+}
+
+/// Add a package under the package starting on `parent_line`, or under the
+/// model root when `parent_line` is `None`.
+pub fn add_package_at(text: &str, parent_line: Option<usize>, name: &str) -> OpResult<Vec<Edit>> {
+    let doc = parse_doc(text)?;
+    let parent = match parent_line {
+        Some(line) => {
+            let n = node_at(&doc, line).ok_or_else(|| OpError::new("select a package"))?;
+            if doc.nodes[n].tag != "package" {
+                return Err(OpError::new("select a package"));
+            }
+            n
+        }
+        None => doc.root,
+    };
+    add_package_child(&doc, parent, name)
+}
+
+fn add_class_child(doc: &Doc, package: usize, class_name: &str) -> OpResult<Vec<Edit>> {
+    if doc.nodes[package].tag != "package" {
+        return Err(OpError::new("select a package"));
+    }
     if !is_name(class_name) {
         return Err(OpError::new(format!("not a name: {}", class_name)));
     }
-    if all_classes(&doc).iter().any(|&c| attr(&doc, c, "name") == Some(class_name)) {
+    if all_classes(doc)
+        .iter()
+        .any(|&c| attr(doc, c, "name") == Some(class_name))
+    {
         return Err(OpError::new(format!("exists: {}", class_name)));
     }
-    let pkg = find_package(&doc, package)?;
+    let attrs: Vec<(String, String)> = vec![("name".into(), class_name.into())];
+    let lines = vec![String::new(), xml::canonical_head("class", &attrs, true)];
+    Ok(insert_child_block(doc, package, "class", lines))
+}
+
+fn add_statechart_child(doc: &Doc, cls: usize) -> OpResult<Vec<Edit>> {
+    if doc.nodes[cls].tag != "class" {
+        return Err(OpError::new("select a class"));
+    }
+    if !kids(doc, cls, "statechart").is_empty() {
+        return Err(OpError::new("class already has a statechart"));
+    }
     let lines = vec![
-        String::new(),
-        format!("<class name=\"{}\">", class_name),
         String::new(),
         "<statechart>".into(),
         "    <initial target=\"idle\"/>".into(),
         String::new(),
         "<state name=\"idle\"/>".into(),
         "</statechart>".into(),
-        "</class>".into(),
     ];
-    Ok(insert_child_block(&doc, pkg, "class", lines))
+    Ok(insert_child_block(doc, cls, "statechart", lines))
+}
+
+/// Add a starter statechart (initial + idle state) to a class.
+pub fn add_statechart(text: &str, class: Option<&str>) -> OpResult<Vec<Edit>> {
+    let l = locate(text, class)?;
+    add_statechart_child(&l.doc, l.cls)
+}
+
+/// Add a starter statechart to the class starting on `class_line`.
+pub fn add_statechart_at(text: &str, class_line: usize) -> OpResult<Vec<Edit>> {
+    let doc = parse_doc(text)?;
+    let cls = node_at(&doc, class_line).ok_or_else(|| OpError::new("select a class"))?;
+    add_statechart_child(&doc, cls)
+}
+
+pub fn add_class(text: &str, package: Option<&str>, class_name: &str) -> OpResult<Vec<Edit>> {
+    let doc = parse_doc(text)?;
+    let pkg = find_package(&doc, package)?;
+    add_class_child(&doc, pkg, class_name)
+}
+
+/// Add a class under the package starting on `package_line`.
+pub fn add_class_at(text: &str, package_line: usize, class_name: &str) -> OpResult<Vec<Edit>> {
+    let doc = parse_doc(text)?;
+    let pkg = node_at(&doc, package_line).ok_or_else(|| OpError::new("select a package"))?;
+    add_class_child(&doc, pkg, class_name)
 }
 
 pub fn rename_package(text: &str, old_name: &str, new_name: &str) -> OpResult<Vec<Edit>> {
@@ -1315,7 +1756,9 @@ pub fn rename_class(text: &str, old_name: &str, new_name: &str) -> OpResult<Vec<
         .find(|&c| attr(&doc, c, "name") == Some(old_name))
         .ok_or_else(|| OpError::new(format!("no class {}", old_name)))?;
     if new_name != old_name
-        && all_classes(&doc).iter().any(|&c| attr(&doc, c, "name") == Some(new_name))
+        && all_classes(&doc)
+            .iter()
+            .any(|&c| attr(&doc, c, "name") == Some(new_name))
     {
         return Err(OpError::new(format!("exists: {}", new_name)));
     }
@@ -1334,7 +1777,9 @@ fn validate_file_path(path: &str) -> OpResult<()> {
     if p.starts_with('/') || p.starts_with(char::from(92u8)) || p.contains(char::from(92u8)) {
         return Err(OpError::new("file path must be relative and use /"));
     }
-    if p.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+    if p.chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
         return Err(OpError::new("file path has invalid characters"));
     }
     let body = p.trim_end_matches('/');
@@ -1356,9 +1801,11 @@ pub fn add_file(text: &str, path: &str, content_lines: &[String]) -> OpResult<Ve
     if content_lines.iter().any(|l| l.contains("]]>")) {
         return Err(OpError::new("\"]]>\" in code"));
     }
-    let exists = doc.nodes.iter().enumerate().any(|(i, n)| {
-        n.tag == "file" && attr(&doc, i, "path") == Some(path)
-    });
+    let exists = doc
+        .nodes
+        .iter()
+        .enumerate()
+        .any(|(i, n)| n.tag == "file" && attr(&doc, i, "path") == Some(path));
     if exists {
         return Err(OpError::new(format!("exists: {}", path)));
     }
@@ -1393,9 +1840,11 @@ pub fn rename_file(text: &str, line: usize, new_path: &str) -> OpResult<Vec<Edit
     if attr(&doc, n, "path") == Some(new_path) {
         return Ok(vec![]);
     }
-    let dup = doc.nodes.iter().enumerate().any(|(i, x)| {
-        i != n && x.tag == "file" && attr(&doc, i, "path") == Some(new_path)
-    });
+    let dup = doc
+        .nodes
+        .iter()
+        .enumerate()
+        .any(|(i, x)| i != n && x.tag == "file" && attr(&doc, i, "path") == Some(new_path));
     if dup {
         return Err(OpError::new(format!("exists: {}", new_path)));
     }
@@ -1411,12 +1860,21 @@ pub fn delete_file(text: &str, line: usize) -> OpResult<Vec<Edit>> {
     }
     let lines = nlines(text);
     let node = &doc.nodes[n];
-    let start = if node.line > 1 && lines.get(node.line - 2).map(|s| s.is_empty()).unwrap_or(false) {
+    let start = if node.line > 1
+        && lines
+            .get(node.line - 2)
+            .map(|s| s.is_empty())
+            .unwrap_or(false)
+    {
         node.line - 1
     } else {
         node.line
     };
-    Ok(vec![Edit { line: start, del: node.end_line - start + 1, ins: vec![] }])
+    Ok(vec![Edit {
+        line: start,
+        del: node.end_line - start + 1,
+        ins: vec![],
+    }])
 }
 
 pub fn move_attribute(text: &str, line: usize, dir: i32) -> OpResult<Vec<Edit>> {
@@ -1426,20 +1884,29 @@ pub fn move_attribute(text: &str, line: usize, dir: i32) -> OpResult<Vec<Edit>> 
     if doc.nodes[n].tag != "attribute" {
         return Err(OpError::new("select an attribute"));
     }
-    let parent = doc.nodes[n].parent.ok_or_else(|| OpError::new("select an attribute"))?;
+    let parent = doc.nodes[n]
+        .parent
+        .ok_or_else(|| OpError::new("select an attribute"))?;
     let attrs: Vec<usize> = doc.nodes[parent]
         .children
         .iter()
         .copied()
         .filter(|&c| doc.nodes[c].tag == "attribute")
         .collect();
-    let idx = attrs.iter().position(|&x| x == n).ok_or_else(|| OpError::new("select an attribute"))?;
+    let idx = attrs
+        .iter()
+        .position(|&x| x == n)
+        .ok_or_else(|| OpError::new("select an attribute"))?;
     let j = idx as i32 + dir;
     if j < 0 || j as usize >= attrs.len() {
         return Err(OpError::new("no attribute to swap with"));
     }
     let j = j as usize;
-    let (a, b) = if dir < 0 { (attrs[j], attrs[idx]) } else { (attrs[idx], attrs[j]) };
+    let (a, b) = if dir < 0 {
+        (attrs[j], attrs[idx])
+    } else {
+        (attrs[idx], attrs[j])
+    };
     let an = &doc.nodes[a];
     let bn = &doc.nodes[b];
     let a_lines: Vec<String> = lines[an.line - 1..an.end_line].to_vec();
@@ -1448,7 +1915,53 @@ pub fn move_attribute(text: &str, line: usize, dir: i32) -> OpResult<Vec<Edit>> 
     let mut ins = b_lines;
     ins.extend(gap);
     ins.extend(a_lines);
-    Ok(vec![Edit { line: an.line, del: bn.end_line - an.line + 1, ins }])
+    Ok(vec![Edit {
+        line: an.line,
+        del: bn.end_line - an.line + 1,
+        ins,
+    }])
+}
+
+fn delete_model_node_edit(doc: &Doc, lines: &[String], node: usize) -> OpResult<Vec<Edit>> {
+    let n = &doc.nodes[node];
+    let parent = n
+        .parent
+        .ok_or_else(|| OpError::new("cannot delete model root"))?;
+    let has_sibling = doc.nodes[parent].children.iter().any(|&c| c != node);
+    if !has_sibling
+        && matches!(
+            doc.nodes[parent].tag.as_str(),
+            "model" | "package" | "class"
+        )
+    {
+        let p = &doc.nodes[parent];
+        let mut e = retag_node(doc, parent, &p.attrs, Some(true));
+        e.del = p.end_line - p.line + 1;
+        return Ok(vec![e]);
+    }
+    let start = first_line(n, lines);
+    Ok(vec![Edit {
+        line: start,
+        del: n.end_line - start + 1,
+        ins: vec![],
+    }])
+}
+
+/// Delete a package, class, statechart, attribute or operation by its start line.
+/// Empty parents collapse to self-closing elements; an empty model stays valid.
+pub fn delete_model_node(text: &str, line: usize) -> OpResult<Vec<Edit>> {
+    let doc = parse_doc(text)?;
+    let node = node_at(&doc, line).ok_or_else(|| OpError::new("select a model element"))?;
+    if !matches!(
+        doc.nodes[node].tag.as_str(),
+        "package" | "class" | "statechart" | "attribute" | "operation"
+    ) {
+        return Err(OpError::new(
+            "select a package, class, statechart, attribute, or operation",
+        ));
+    }
+    let lines = nlines(text);
+    delete_model_node_edit(&doc, &lines, node)
 }
 
 pub fn delete_attribute(text: &str, line: usize) -> OpResult<Vec<Edit>> {
@@ -1458,22 +1971,39 @@ pub fn delete_attribute(text: &str, line: usize) -> OpResult<Vec<Edit>> {
         return Err(OpError::new("select an attribute"));
     }
     let lines = nlines(text);
-    let start = first_line(&doc.nodes[n], &lines);
-    let end = doc.nodes[n].end_line;
-    Ok(vec![Edit { line: start, del: end - start + 1, ins: vec![] }])
+    delete_model_node_edit(&doc, &lines, n)
 }
 
-pub fn add_attribute(text: &str, cls: Option<&str>, name: &str, type_name: &str) -> OpResult<Vec<Edit>> {
-    let l = locate(text, cls)?;
+pub fn delete_operation(text: &str, line: usize) -> OpResult<Vec<Edit>> {
+    let doc = parse_doc(text)?;
+    let n = node_at(&doc, line).ok_or_else(|| OpError::new("select an operation"))?;
+    if doc.nodes[n].tag != "operation" {
+        return Err(OpError::new("select an operation"));
+    }
+    let lines = nlines(text);
+    delete_model_node_edit(&doc, &lines, n)
+}
+
+fn add_member_child(
+    doc: &Doc,
+    cls: usize,
+    tag: &str,
+    name: &str,
+    type_name: &str,
+    visibility: &str,
+) -> OpResult<Vec<Edit>> {
+    if doc.nodes[cls].tag != "class" {
+        return Err(OpError::new("select a class"));
+    }
     if !is_name(name) {
         return Err(OpError::new(format!("not a name: {}", name)));
     }
     if type_name.trim().is_empty() {
-        return Err(OpError::new("attribute type is empty"));
+        return Err(OpError::new(format!("{} type is empty", tag)));
     }
-    let dup = l.doc.nodes[l.cls].children.iter().any(|&c| {
-        matches!(l.doc.nodes[c].tag.as_str(), "attribute" | "operation")
-            && attr(&l.doc, c, "name") == Some(name)
+    let dup = doc.nodes[cls].children.iter().any(|&c| {
+        matches!(doc.nodes[c].tag.as_str(), "attribute" | "operation")
+            && attr(doc, c, "name") == Some(name)
     });
     if dup {
         return Err(OpError::new(format!("exists: {}", name)));
@@ -1481,8 +2011,52 @@ pub fn add_attribute(text: &str, cls: Option<&str>, name: &str, type_name: &str)
     let attrs: Vec<(String, String)> = vec![
         ("name".into(), name.into()),
         ("type".into(), type_name.trim().into()),
-        ("visibility".into(), "private".into()),
+        ("visibility".into(), visibility.into()),
     ];
-    let head = xml::canonical_head("attribute", &attrs, true);
-    Ok(insert_child_block(&l.doc, l.cls, "attribute", vec![String::new(), head]))
+    let head = xml::canonical_head(tag, &attrs, true);
+    Ok(insert_child_block(doc, cls, tag, vec![String::new(), head]))
+}
+
+pub fn add_attribute(
+    text: &str,
+    cls: Option<&str>,
+    name: &str,
+    type_name: &str,
+) -> OpResult<Vec<Edit>> {
+    let l = locate(text, cls)?;
+    add_member_child(&l.doc, l.cls, "attribute", name, type_name, "private")
+}
+
+/// Add an attribute under the class starting on `class_line`.
+pub fn add_attribute_at(
+    text: &str,
+    class_line: usize,
+    name: &str,
+    type_name: &str,
+) -> OpResult<Vec<Edit>> {
+    let doc = parse_doc(text)?;
+    let cls = node_at(&doc, class_line).ok_or_else(|| OpError::new("select a class"))?;
+    add_member_child(&doc, cls, "attribute", name, type_name, "private")
+}
+
+pub fn add_operation(
+    text: &str,
+    cls: Option<&str>,
+    name: &str,
+    type_name: &str,
+) -> OpResult<Vec<Edit>> {
+    let l = locate(text, cls)?;
+    add_member_child(&l.doc, l.cls, "operation", name, type_name, "public")
+}
+
+/// Add an operation under the class starting on `class_line`.
+pub fn add_operation_at(
+    text: &str,
+    class_line: usize,
+    name: &str,
+    type_name: &str,
+) -> OpResult<Vec<Edit>> {
+    let doc = parse_doc(text)?;
+    let cls = node_at(&doc, class_line).ok_or_else(|| OpError::new("select a class"))?;
+    add_member_child(&doc, cls, "operation", name, type_name, "public")
 }

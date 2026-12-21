@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+
+    <package name="Application"/>
+</umodel>

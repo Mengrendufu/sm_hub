@@ -15,8 +15,12 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_LANGUAGE: &str = "Rust";
 
-use crate::components::explorer_pane::{ExplorerContent, ExplorerEvent, ExplorerPane, NodeKind, TreeNode};
-use crate::components::inspector_pane::{InspectorEvent, InspectorOp, InspectorPane, SelectionInfo};
+use crate::components::explorer_pane::{
+    ExplorerContent, ExplorerEvent, ExplorerPane, NodeKind, TreeNode,
+};
+use crate::components::inspector_pane::{
+    InspectorEvent, InspectorOp, InspectorPane, SelectionInfo,
+};
 use crate::components::status_bar::StatusBar;
 use crate::components::toolbar::{Toolbar, ToolbarEvent, ToolbarProps};
 use crate::components::uml_diagram_pane::UmlAction;
@@ -123,36 +127,29 @@ fn dialog_confirm(window: &mut Window, cx: &mut App) {
     window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
 }
 
-fn is_model_ident(s: &str) -> bool {
-    let mut cs = s.chars();
-    match cs.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+fn new_model_template() -> String {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model format=\"qmodel-1\" framework=\"qpc\" codegen=\"Rust\"/>\n"
+        .to_string()
 }
 
-fn new_model_template(class_name: &str) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<model format="qmodel-1" framework="qpc" codegen="Rust">
+fn new_umodel_template() -> String {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<umodel format=\"umodel-1\"/>\n".to_string()
+}
 
-<package name="SMs">
-
-<class name="{}">
-
-<statechart>
-    <initial target="idle"/>
-
-<state name="idle"/>
-</statechart>
-</class>
-</package>
-
-</model>
-"#,
-        class_name
-    )
+fn model_file_name(raw: &str, is_umodel: bool) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains('\\') {
+        return Err("file name must be non-empty and use '/' separators".to_string());
+    }
+    let ext = if is_umodel { ".umodel" } else { ".qmodel" };
+    let stem = raw
+        .strip_suffix(".qmodel")
+        .or_else(|| raw.strip_suffix(".umodel"))
+        .unwrap_or(raw);
+    if stem.is_empty() {
+        return Err("file name must be non-empty and use '/' separators".to_string());
+    }
+    Ok(format!("{}{}", stem, ext))
 }
 
 struct SmInfo {
@@ -289,7 +286,10 @@ fn state_descendants(doc: &Doc, cls: &str, root_name: &str) -> Vec<String> {
     }
     let mut out = Vec::new();
     for (name, _) in &sups {
-        let mut cur = sups.iter().find(|(n, _)| n == name).and_then(|(_, p)| p.clone());
+        let mut cur = sups
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, p)| p.clone());
         let mut depth = 0usize;
         while let Some(p) = cur {
             if p == root_name {
@@ -471,7 +471,11 @@ fn hsm_selection_info(doc: &Doc, key: &str) -> Option<SelectionInfo> {
                     .to_string();
                 info.title = format!(
                     "history {}",
-                    if info.history_type == "deep" { "H*" } else { "H" }
+                    if info.history_type == "deep" {
+                        "H*"
+                    } else {
+                        "H"
+                    }
                 );
             } else {
                 info.title = format!("initial -> {}", info.target);
@@ -495,9 +499,14 @@ fn hsm_selection_info(doc: &Doc, key: &str) -> Option<SelectionInfo> {
             };
             info.title = format!("{} {}", tag, name);
         }
-        "class" | "package" => {
+        "class" => {
             info.editable_name = true;
-            info.title = format!("{} {}", tag, name);
+            info.has_statechart = !xml::kids(doc, node, "statechart").is_empty();
+            info.title = format!("class {}", name);
+        }
+        "package" => {
+            info.editable_name = true;
+            info.title = format!("package {}", name);
         }
         "statechart" => {
             info.title = "SM (statechart)".to_string();
@@ -557,11 +566,7 @@ fn model_outline(doc: &Doc) -> Vec<TreeNode> {
             ),
         }
     }
-    fn walk_package(
-        doc: &Doc,
-        keys: &HashMap<usize, String>,
-        node: usize,
-    ) -> Vec<TreeNode> {
+    fn walk_package(doc: &Doc, keys: &HashMap<usize, String>, node: usize) -> Vec<TreeNode> {
         let key_of = |n: usize| {
             keys.get(&n)
                 .cloned()
@@ -703,11 +708,7 @@ fn language_from_doc(doc: &Doc) -> String {
         .to_string()
 }
 
-fn generate_model_files(
-    text: &str,
-    lang: codegen::Language,
-    base: &Path,
-) -> Result<usize, String> {
+fn generate_model_files(text: &str, lang: codegen::Language, base: &Path) -> Result<usize, String> {
     let files = codegen::generate_files(text, lang)?;
     for f in &files {
         let p = Path::new(&f.path);
@@ -725,8 +726,7 @@ fn generate_model_files(
         if p.exists() {
             clear_readonly(&p).map_err(|e| format!("write failed: {}: {}", f.path, e))?;
         }
-        std::fs::write(&p, &f.content)
-            .map_err(|e| format!("write failed: {}: {}", f.path, e))?;
+        std::fs::write(&p, &f.content).map_err(|e| format!("write failed: {}: {}", f.path, e))?;
         set_readonly(&p).map_err(|e| format!("write failed: {}: {}", f.path, e))?;
         count += 1;
     }
@@ -807,8 +807,7 @@ fn set_readonly(path: &Path) -> Result<(), String> {
     let mut perms = meta.permissions();
     if !perms.readonly() {
         perms.set_readonly(true);
-        std::fs::set_permissions(path, perms)
-            .map_err(|e| format!("set readonly failed: {}", e))?;
+        std::fs::set_permissions(path, perms).map_err(|e| format!("set readonly failed: {}", e))?;
     }
     Ok(())
 }
@@ -957,9 +956,8 @@ impl Workspace {
                     } else if let Some(u) = this.umodel.as_ref() {
                         let title = format!("UML — {}", u.name);
                         let key = id.clone();
-                        this.window_space.update(cx, |space, cx| {
-                            space.ensure_uml_window(&title, cx)
-                        });
+                        this.window_space
+                            .update(cx, |space, cx| space.ensure_uml_window(&title, cx));
                         this.select(key, window, cx);
                     } else {
                         let sm = this.doc.as_ref().and_then(|doc| {
@@ -967,24 +965,31 @@ impl Workspace {
                                 .and_then(|node| sm_info_for_node(&doc.doc, node))
                         });
                         if let Some((sm_id, title)) = sm {
-                            this.window_space.update(cx, |space, cx| {
-                                space.ensure_sm_window(&sm_id, &title, cx)
-                            });
+                            this.window_space
+                                .update(cx, |space, cx| space.ensure_sm_window(&sm_id, &title, cx));
                         }
                     }
                     this.select(id, window, cx);
                 }
-                ExplorerEvent::AddPackage { parent } => {
-                    let parent = parent.clone();
-                    this.open_new_package_dialog(parent, window, cx);
+                ExplorerEvent::AddPackage { parent_key } => {
+                    let parent_key = parent_key.clone();
+                    this.open_new_package_dialog(parent_key, window, cx);
                 }
-                ExplorerEvent::AddClass { package } => {
-                    let package = package.clone();
-                    this.open_new_class_dialog(package, window, cx);
+                ExplorerEvent::AddClass { package_key } => {
+                    let package_key = package_key.clone();
+                    this.open_new_class_dialog(package_key, window, cx);
                 }
-                ExplorerEvent::AddAttribute { class } => {
-                    let class = class.clone();
-                    this.open_new_attribute_dialog(class, window, cx);
+                ExplorerEvent::AddAttribute { class_key } => {
+                    let class_key = class_key.clone();
+                    this.open_new_attribute_dialog(class_key, window, cx);
+                }
+                ExplorerEvent::AddOperation { class_key } => {
+                    let class_key = class_key.clone();
+                    this.open_new_operation_dialog(class_key, window, cx);
+                }
+                ExplorerEvent::AddStatechart { class_key } => {
+                    let class_key = class_key.clone();
+                    this.add_statechart_entry(&class_key, window, cx);
                 }
                 ExplorerEvent::AddFile { parent } => {
                     let parent = parent.clone();
@@ -997,6 +1002,27 @@ impl Workspace {
                 ExplorerEvent::Delete { target } => {
                     let target = target.clone();
                     this.delete_generated_entry(&target, window, cx);
+                }
+                ExplorerEvent::DeleteModel { key } => {
+                    let key = key.clone();
+                    this.delete_model_entry(&key, window, cx);
+                }
+                ExplorerEvent::UmlAddElement { parent_key, kind } => {
+                    let parent = parent_key.clone();
+                    let kind = kind.clone();
+                    this.apply_uml_action(&parent, UmlAction::AddElement(kind), window, cx);
+                }
+                ExplorerEvent::UmlAddMember {
+                    interface_key,
+                    kind,
+                } => {
+                    let iface = interface_key.clone();
+                    let kind = kind.clone();
+                    this.apply_uml_action(&iface, UmlAction::AddMember(kind), window, cx);
+                }
+                ExplorerEvent::UmlDelete { key } => {
+                    let key = key.clone();
+                    this.apply_uml_action(&key, UmlAction::Delete, window, cx);
                 }
             },
         ));
@@ -1070,12 +1096,7 @@ impl Workspace {
         self.focus_handle.clone()
     }
 
-    fn on_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
@@ -1097,7 +1118,9 @@ impl Workspace {
                 Some(ToolbarEvent::Save)
             } else if !shift && key.eq_ignore_ascii_case("w") {
                 Some(ToolbarEvent::CloseDocument)
-            } else if shift && key.eq_ignore_ascii_case("z") || !shift && key.eq_ignore_ascii_case("y") {
+            } else if shift && key.eq_ignore_ascii_case("z")
+                || !shift && key.eq_ignore_ascii_case("y")
+            {
                 Some(ToolbarEvent::Redo)
             } else if !shift && key.eq_ignore_ascii_case("z") {
                 Some(ToolbarEvent::Undo)
@@ -1158,9 +1181,8 @@ impl Workspace {
                             .and_then(|node| sm_info_for_node(&doc.doc, node))
                     });
                     if let Some((sm_id, title)) = sm {
-                        self.window_space.update(cx, |space, cx| {
-                            space.ensure_sm_window(&sm_id, &title, cx)
-                        });
+                        self.window_space
+                            .update(cx, |space, cx| space.ensure_sm_window(&sm_id, &title, cx));
                         cx.notify();
                     }
                 }
@@ -1214,14 +1236,18 @@ impl Workspace {
         let sm_list = hsm_doc.as_ref().map(sm_infos).unwrap_or_default();
         let scopes: HashMap<String, (usize, usize)> = sm_list
             .iter()
-            .map(|info| {
-                (
-                    info.id.clone(),
-                    (info.class_node, info.statechart_node),
-                )
-            })
+            .map(|info| (info.id.clone(), (info.class_node, info.statechart_node)))
             .collect();
         self.window_space.update(cx, |space, cx| {
+            let stale: Vec<String> = space
+                .sm_views()
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| !scopes.contains_key(id))
+                .collect();
+            for id in stale {
+                space.remove_sm_view(&id, cx);
+            }
             for (id, pane) in space.sm_views() {
                 let scope = scopes.get(&id).copied();
                 pane.update(cx, |pane, cx| {
@@ -1340,7 +1366,13 @@ impl Workspace {
 
     fn on_toolbar(&mut self, event: ToolbarEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            ToolbarEvent::NewModel => self.dispatch_shell(ShellEvt::NEW_MODEL_SIG, window, cx),
+            ToolbarEvent::NewModel => {
+                if self.shell.has_document() {
+                    self.open_new_dialog(window, cx);
+                } else {
+                    self.dispatch_shell(ShellEvt::NEW_MODEL_SIG, window, cx);
+                }
+            }
             ToolbarEvent::OpenModel => self.dispatch_shell(ShellEvt::OPEN_MODEL_SIG, window, cx),
             ToolbarEvent::Save => {
                 // Ctrl+S / Save commits all pending Inspector field edits first, without
@@ -1405,8 +1437,13 @@ impl Workspace {
                     return;
                 }
                 let Some((text, name, already)) = self.doc.as_ref().map(|doc| {
-                    let has_attr = xml::attr(&doc.doc, doc.doc.root, "codegen") == Some(lang.as_str());
-                    (doc.text.clone(), doc.name.clone(), doc.language == lang && has_attr)
+                    let has_attr =
+                        xml::attr(&doc.doc, doc.doc.root, "codegen") == Some(lang.as_str());
+                    (
+                        doc.text.clone(),
+                        doc.name.clone(),
+                        doc.language == lang && has_attr,
+                    )
                 }) else {
                     self.status = format!("language: {} (no model open)", lang);
                     self.error = None;
@@ -1500,9 +1537,7 @@ impl Workspace {
                 let name = doc.name.clone();
                 self.status = format!(
                     "generated {} file(s) (read-only) for {} -> {}",
-                    count,
-                    language,
-                    name
+                    count, language, name
                 );
                 self.error = self.doc.as_ref().and_then(|d| d.first_error());
             }
@@ -1516,8 +1551,7 @@ impl Workspace {
 
     fn write_document_to_disk(&self) -> Result<(), String> {
         if let Some(u) = &self.umodel {
-            return std::fs::write(&u.path, &u.text)
-                .map_err(|e| format!("save failed: {}", e));
+            return std::fs::write(&u.path, &u.text).map_err(|e| format!("save failed: {}", e));
         }
         let Some(doc) = self.doc.as_ref() else {
             return Ok(());
@@ -1622,7 +1656,11 @@ impl Workspace {
                 if key.is_empty() {
                     return;
                 }
-                let dir = if matches!(action, UmlAction::MoveUp) { -1 } else { 1 };
+                let dir = if matches!(action, UmlAction::MoveUp) {
+                    -1
+                } else {
+                    1
+                };
                 let Some(kind) = self
                     .umodel
                     .as_ref()
@@ -1644,7 +1682,14 @@ impl Workspace {
                     return;
                 }
                 let res = umodel_core::ops::delete_node(&text, key);
-                self.finish_umodel_text(res, "deleted UML node".to_string(), None, true, window, cx);
+                self.finish_umodel_text(
+                    res,
+                    "deleted UML node".to_string(),
+                    None,
+                    true,
+                    window,
+                    cx,
+                );
             }
             UmlAction::AddElement(kind) => {
                 let parent = key.to_string();
@@ -1806,7 +1851,11 @@ impl Workspace {
         let Some(text) = self.umodel.as_ref().map(|u| u.text.clone()) else {
             return false;
         };
-        let parent_opt = if parent.is_empty() { None } else { Some(parent) };
+        let parent_opt = if parent.is_empty() {
+            None
+        } else {
+            Some(parent)
+        };
         let res = umodel_core::ops::add_element(&text, parent_opt, kind, name);
         let new_key = if parent.is_empty() {
             name.to_string()
@@ -2078,12 +2127,7 @@ impl Workspace {
         self.finish_umodel_text(res, status, new_key, clear_selection, window, cx);
     }
 
-    fn apply_inspector_op(
-        &mut self,
-        op: InspectorOp,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_inspector_op(&mut self, op: InspectorOp, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_inspector_op_ex(op, true, window, cx);
     }
 
@@ -2113,6 +2157,7 @@ impl Workspace {
         let res: Result<Vec<ops::Edit>, ops::OpError>;
         let after: SelectionAfter;
         let status: String;
+        let mut added_sm_class: Option<String> = None;
 
         match op {
             InspectorOp::RenameName { new_name } => {
@@ -2261,10 +2306,7 @@ impl Workspace {
                     return;
                 }
                 status = format!("set trigger {}", trig);
-                let parent = info
-                    .id
-                    .rsplit_once('/')
-                    .map(|(p, _)| p.to_string());
+                let parent = info.id.rsplit_once('/').map(|(p, _)| p.to_string());
                 let new_key = match parent {
                     Some(p) => format!("{}/tran:{}", p, trig),
                     None => format!("tran:{}", trig),
@@ -2360,10 +2402,16 @@ impl Workspace {
                 after = SelectionAfter::Keep;
                 res = ops::set_attribute(&text, info.line, "type", Some(&value));
             }
-            InspectorOp::DeleteAttribute => {
-                status = "deleted attribute".to_string();
+            InspectorOp::AddStatechart => {
+                status = format!("added statechart to {}", info.name);
+                after = SelectionAfter::Keep;
+                added_sm_class = Some(info.name.clone());
+                res = ops::add_statechart_at(&text, info.line);
+            }
+            InspectorOp::DeleteMember => {
+                status = format!("deleted {}", info.tag);
                 after = SelectionAfter::Clear;
-                res = ops::delete_attribute(&text, info.line);
+                res = ops::delete_model_node(&text, info.line);
             }
             InspectorOp::MoveAttribute { dir } => {
                 status = "moved attribute".to_string();
@@ -2388,6 +2436,10 @@ impl Workspace {
         }
 
         self.finish_inspector_op(res, after, status, reload_fields, window, cx);
+        if let Some(class_name) = added_sm_class {
+            self.ensure_sm_window_for_class(&class_name, cx);
+            self.refresh_ui(window, cx);
+        }
     }
 
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2447,45 +2499,13 @@ impl Workspace {
         self.commit_document_change(status, window, cx);
     }
 
-    fn create_document(
+    fn create_document_at(
         &mut self,
-        file_name: String,
-        class_name: String,
+        path: PathBuf,
+        is_umodel: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let class = class_name.trim().to_string();
-        if !is_model_ident(&class) {
-            self.status = "create failed".to_string();
-            self.error = Some("class name must be a valid identifier".to_string());
-            self.refresh_ui(window, cx);
-            return false;
-        }
-        let raw = file_name.trim();
-        if raw.is_empty() || raw.contains('\\') {
-            self.status = "create failed".to_string();
-            self.error = Some("file name must be non-empty and use '/' separators".to_string());
-            self.refresh_ui(window, cx);
-            return false;
-        }
-        let mut file = raw.to_string();
-        if !file.ends_with(".qmodel") {
-            file.push_str(".qmodel");
-        }
-        let path = if file.contains('/') || Path::new(&file).is_absolute() {
-            PathBuf::from(&file)
-        } else {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let models = cwd.join("models");
-            let dir = if models.is_dir() { models } else { cwd };
-            dir.join(&file)
-        };
-        if path.exists() {
-            self.status = "create failed".to_string();
-            self.error = Some(format!("file exists: {}", path.display()));
-            self.refresh_ui(window, cx);
-            return false;
-        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
@@ -2496,14 +2516,39 @@ impl Workspace {
                 }
             }
         }
-        let text = new_model_template(&class);
+        let text = if is_umodel {
+            new_umodel_template()
+        } else {
+            new_model_template()
+        };
         if let Err(e) = std::fs::write(&path, &text) {
             self.status = "create failed".to_string();
             self.error = Some(format!("cannot write {}: {}", path.display(), e));
             self.refresh_ui(window, cx);
             return false;
         }
-        self.open_document_path(path, "created", window, cx)
+        if self.doc.is_some() || self.umodel.is_some() {
+            match Self::spawn_model_process(&path) {
+                Ok(()) => {
+                    self.status = format!("created {} (opened in new process)", path.display());
+                    self.error = None;
+                    self.refresh_ui(window, cx);
+                    true
+                }
+                Err(e) => {
+                    self.status = "create failed".to_string();
+                    self.error = Some(format!(
+                        "created {}, but failed to open: {}",
+                        path.display(),
+                        e
+                    ));
+                    self.refresh_ui(window, cx);
+                    false
+                }
+            }
+        } else {
+            self.open_document_path(path, "created", window, cx)
+        }
     }
 
     fn open_document_path(
@@ -2645,12 +2690,25 @@ impl Workspace {
 
     #[cfg(windows)]
     fn dialog_start_dir(&self) -> PathBuf {
-        if let Some(doc) = &self.doc {
-            let path = doc.path.clone();
+        let absolute = |path: PathBuf| -> PathBuf {
+            if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&path))
+                    .unwrap_or(path)
+            }
+        };
+        let current_path = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.path.clone())
+            .or_else(|| self.umodel.as_ref().map(|u| u.path.clone()));
+        if let Some(path) = current_path {
             if path.is_file() {
                 if let Some(parent) = path.parent() {
                     if parent.is_dir() {
-                        return parent.to_path_buf();
+                        return absolute(parent.to_path_buf());
                     }
                 }
             }
@@ -2658,70 +2716,47 @@ impl Workspace {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let models = cwd.join("models");
         if models.is_dir() {
-            return models;
+            return absolute(models);
         }
         if cwd.is_dir() {
-            return cwd;
+            return absolute(cwd);
         }
         windows_default_dir()
     }
 
+    #[cfg(windows)]
     fn open_new_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("name.qmodel")
-                .default_value("new_model.qmodel")
-        });
-        let class_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("ClassName")
-                .default_value("NewModel")
-        });
-        let weak = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let weak = weak.clone();
-            let name_for_ok = name_input.clone();
-            let class_for_ok = class_input.clone();
-            dialog
-                .title("New model")
-                .w(px(440.0))
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("v0 shell creates a mock document."),
-                        )
-                        .child(div().text_sm().child("File name"))
-                        .child(Input::new(&name_input).w_full().with_size(Size::Small))
-                        .child(div().text_sm().child("Class name"))
-                        .child(Input::new(&class_input).w_full().with_size(Size::Small)),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("new-cancel").with_size(Size::Small)
-                                .label("Cancel")
-                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
-                        )
-                        .child(
-                            Button::new("new-create").with_size(Size::Small)
-                                .label("Create")
-                                .primary()
-                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
-                        ),
-                )
-                .on_ok(move |_, window, cx| {
-                    let file = name_for_ok.read(cx).value().trim().to_string();
-                    let class = class_for_ok.read(cx).value().trim().to_string();
-                    weak.update(cx, |this, cx| {
-                        this.create_document(file, class, window, cx)
-                    })
-                    .unwrap_or(false)
-                })
-        });
+        let start = self.dialog_start_dir();
+        let Some((path, filter_index)) = crate::winfile::new_model_file(&start) else {
+            return;
+        };
+        let is_umodel = match path.extension().and_then(|e| e.to_str()) {
+            Some("umodel") => true,
+            Some("qmodel") => false,
+            _ => filter_index == 2,
+        };
+        let raw_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("new_model");
+        let name = match model_file_name(raw_name, is_umodel) {
+            Ok(name) => name,
+            Err(e) => {
+                self.status = "create failed".to_string();
+                self.error = Some(e);
+                self.refresh_ui(window, cx);
+                return;
+            }
+        };
+        let path = path.with_file_name(name);
+        self.create_document_at(path, is_umodel, window, cx);
+    }
+
+    #[cfg(not(windows))]
+    fn open_new_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.status = "create failed".to_string();
+        self.error = Some("New model uses the Windows file dialog".to_string());
+        self.refresh_ui(window, cx);
     }
 
     fn spawn_model_process(path: &Path) -> Result<(), String> {
@@ -2759,7 +2794,12 @@ impl Workspace {
         }
     }
 
-    pub fn open_startup_model(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_startup_model(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_document_path(path, "opened", window, cx);
     }
 
@@ -2783,7 +2823,12 @@ impl Workspace {
             .doc
             .as_ref()
             .map(|doc| doc.path_display.clone())
-            .unwrap_or_else(|| self.umodel.as_ref().map(|u| u.path_display.clone()).unwrap_or_else(|| "models/model.qmodel".to_string()));
+            .unwrap_or_else(|| {
+                self.umodel
+                    .as_ref()
+                    .map(|u| u.path_display.clone())
+                    .unwrap_or_else(|| "models/model.qmodel".to_string())
+            });
         let path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("models/model.qmodel")
@@ -2810,12 +2855,14 @@ impl Workspace {
                 .footer(
                     DialogFooter::new()
                         .child(
-                            Button::new("open-cancel").with_size(Size::Small)
+                            Button::new("open-cancel")
+                                .with_size(Size::Small)
                                 .label("Cancel")
                                 .on_click(|_, window, cx| dialog_cancel(window, cx)),
                         )
                         .child(
-                            Button::new("open-ok").with_size(Size::Small)
+                            Button::new("open-ok")
+                                .with_size(Size::Small)
                                 .label("Open")
                                 .primary()
                                 .on_click(|_, window, cx| dialog_confirm(window, cx)),
@@ -2827,10 +2874,8 @@ impl Workspace {
                         return false;
                     }
                     let path = PathBuf::from(raw);
-                    weak.update(cx, |this, cx| {
-                        this.open_model_request(path, window, cx)
-                    })
-                    .unwrap_or(false)
+                    weak.update(cx, |this, cx| this.open_model_request(path, window, cx))
+                        .unwrap_or(false)
                 })
         });
     }
@@ -2845,10 +2890,7 @@ impl Workspace {
                 .map(|doc| doc.name.clone())
                 .unwrap_or_else(|| "model.qmodel".to_string());
             if let Some(path) = crate::winfile::save_file(&start, &initial, "Save .qmodel") {
-                let dir = path
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_default();
+                let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                 let file = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -2896,12 +2938,14 @@ impl Workspace {
                 .footer(
                     DialogFooter::new()
                         .child(
-                            Button::new("saveas-cancel").with_size(Size::Small)
+                            Button::new("saveas-cancel")
+                                .with_size(Size::Small)
                                 .label("Cancel")
                                 .on_click(|_, window, cx| dialog_cancel(window, cx)),
                         )
                         .child(
-                            Button::new("saveas-save").with_size(Size::Small)
+                            Button::new("saveas-save")
+                                .with_size(Size::Small)
                                 .label("Save")
                                 .primary()
                                 .on_click(|_, window, cx| dialog_confirm(window, cx)),
@@ -2913,10 +2957,7 @@ impl Workspace {
                         return false;
                     }
                     let path = PathBuf::from(raw);
-                    let dir = path
-                        .parent()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_default();
+                    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                     let file = path
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -3075,12 +3116,7 @@ impl Workspace {
         );
     }
 
-    fn delete_hsm_by_key(
-        &mut self,
-        key: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn delete_hsm_by_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(info) = self
             .doc
             .as_ref()
@@ -3138,28 +3174,29 @@ impl Workspace {
             ),
             _ => return,
         };
-        self.finish_inspector_op(
-            res,
-            SelectionAfter::Clear,
-            status,
-            true,
-            window,
-            cx,
-        );
+        self.finish_inspector_op(res, SelectionAfter::Clear, status, true, window, cx);
     }
 
     fn open_new_package_dialog(
         &mut self,
-        parent: String,
+        parent_key: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let parent_label = if parent_key.is_empty() {
+            "model root".to_string()
+        } else {
+            self.selection_info_for_key(&parent_key)
+                .filter(|info| info.tag == "package")
+                .map(|info| format!("package {}", info.name))
+                .unwrap_or_else(|| parent_key.clone())
+        };
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("PackageName"));
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let weak = weak.clone();
             let input_for_ok = name_input.clone();
-            let parent_for_ok = parent.clone();
+            let parent_for_ok = parent_key.clone();
             dialog
                 .title("New package")
                 .w(px(420.0))
@@ -3170,7 +3207,7 @@ impl Workspace {
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(format!("In package {}", parent_for_ok)),
+                                .child(format!("In {}", parent_label)),
                         )
                         .child(div().text_sm().child("Name"))
                         .child(Input::new(&name_input).w_full().with_size(Size::Small)),
@@ -3203,16 +3240,21 @@ impl Workspace {
 
     fn open_new_class_dialog(
         &mut self,
-        package: String,
+        package_key: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let package_label = self
+            .selection_info_for_key(&package_key)
+            .filter(|info| info.tag == "package")
+            .map(|info| info.name)
+            .unwrap_or_else(|| package_key.clone());
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("ClassName"));
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let weak = weak.clone();
             let input_for_ok = name_input.clone();
-            let package_for_ok = package.clone();
+            let package_for_ok = package_key.clone();
             dialog
                 .title("New class")
                 .w(px(420.0))
@@ -3223,7 +3265,7 @@ impl Workspace {
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(format!("In package {}", package_for_ok)),
+                                .child(format!("In package {}", package_label)),
                         )
                         .child(div().text_sm().child("Name"))
                         .child(Input::new(&name_input).w_full().with_size(Size::Small)),
@@ -3256,10 +3298,15 @@ impl Workspace {
 
     fn open_new_attribute_dialog(
         &mut self,
-        class: String,
+        class_key: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let class_label = self
+            .selection_info_for_key(&class_key)
+            .filter(|info| info.tag == "class")
+            .map(|info| info.name)
+            .unwrap_or_else(|| class_key.clone());
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("name"));
         let type_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -3271,7 +3318,7 @@ impl Workspace {
             let weak = weak.clone();
             let name_for_ok = name_input.clone();
             let type_for_ok = type_input.clone();
-            let class_for_ok = class.clone();
+            let class_for_ok = class_key.clone();
             dialog
                 .title("New attribute")
                 .w(px(420.0))
@@ -3282,7 +3329,7 @@ impl Workspace {
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(format!("In class {}", class_for_ok)),
+                                .child(format!("In class {}", class_label)),
                         )
                         .child(div().text_sm().child("Name"))
                         .child(Input::new(&name_input).w_full().with_size(Size::Small))
@@ -3316,9 +3363,77 @@ impl Workspace {
         });
     }
 
-    fn finish_outline_add(
+    fn open_new_operation_dialog(
+        &mut self,
+        class_key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let class_label = self
+            .selection_info_for_key(&class_key)
+            .filter(|info| info.tag == "class")
+            .map(|info| info.name)
+            .unwrap_or_else(|| class_key.clone());
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("OperationName"));
+        let type_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("return type (e.g. void)")
+                .default_value("void")
+        });
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let name_for_ok = name_input.clone();
+            let type_for_ok = type_input.clone();
+            let class_for_ok = class_key.clone();
+            dialog
+                .title("New operation")
+                .w(px(420.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("In class {}", class_label)),
+                        )
+                        .child(div().text_sm().child("Name"))
+                        .child(Input::new(&name_input).w_full().with_size(Size::Small))
+                        .child(div().text_sm().child("Return type"))
+                        .child(Input::new(&type_input).w_full().with_size(Size::Small)),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("new-op-cancel")
+                                .with_size(Size::Small)
+                                .label("Cancel")
+                                .on_click(|_, window, cx| dialog_cancel(window, cx)),
+                        )
+                        .child(
+                            Button::new("new-op-create")
+                                .with_size(Size::Small)
+                                .label("Create")
+                                .primary()
+                                .on_click(|_, window, cx| dialog_confirm(window, cx)),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let name = name_for_ok.read(cx).value().trim().to_string();
+                    let type_name = type_for_ok.read(cx).value().trim().to_string();
+                    weak.update(cx, |this, cx| {
+                        this.add_operation_entry(&class_for_ok, &name, &type_name, window, cx)
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn finish_outline_edit(
         &mut self,
         res: Result<Vec<ops::Edit>, ops::OpError>,
+        failure: &str,
         status: String,
         after: SelectionAfter,
         window: &mut Window,
@@ -3327,7 +3442,7 @@ impl Workspace {
         let edits = match res {
             Ok(edits) => edits,
             Err(err) => {
-                self.status = "add failed".to_string();
+                self.status = failure.to_string();
                 self.error = Some(err.msg);
                 self.refresh_ui(window, cx);
                 return false;
@@ -3339,7 +3454,7 @@ impl Workspace {
         let applied = match ops::apply(&old_text, &edits) {
             Ok(applied) => applied,
             Err(err) => {
-                self.status = "add failed".to_string();
+                self.status = failure.to_string();
                 self.error = Some(err.msg);
                 self.refresh_ui(window, cx);
                 return false;
@@ -3367,9 +3482,20 @@ impl Workspace {
         true
     }
 
+    fn finish_outline_add(
+        &mut self,
+        res: Result<Vec<ops::Edit>, ops::OpError>,
+        status: String,
+        after: SelectionAfter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.finish_outline_edit(res, "add failed", status, after, window, cx)
+    }
+
     fn add_package_entry(
         &mut self,
-        parent: &str,
+        parent_key: &str,
         raw_name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3381,10 +3507,27 @@ impl Workspace {
             self.refresh_ui(window, cx);
             return false;
         }
+        let parent_line = if parent_key.is_empty() {
+            None
+        } else {
+            let Some(info) = self.selection_info_for_key(parent_key) else {
+                self.status = "add failed".to_string();
+                self.error = Some("parent package not found".to_string());
+                self.refresh_ui(window, cx);
+                return false;
+            };
+            if info.tag != "package" {
+                self.status = "add failed".to_string();
+                self.error = Some("select a package".to_string());
+                self.refresh_ui(window, cx);
+                return false;
+            }
+            Some(info.line)
+        };
         let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
             return false;
         };
-        let res = ops::add_package(&text, Some(parent), name);
+        let res = ops::add_package_at(&text, parent_line, name);
         let status = format!("added package {}", name);
         self.finish_outline_add(
             res,
@@ -3401,7 +3544,7 @@ impl Workspace {
 
     fn add_class_entry(
         &mut self,
-        package: &str,
+        package_key: &str,
         raw_name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3413,10 +3556,19 @@ impl Workspace {
             self.refresh_ui(window, cx);
             return false;
         }
+        let Some(info) = self
+            .selection_info_for_key(package_key)
+            .filter(|info| info.tag == "package")
+        else {
+            self.status = "add failed".to_string();
+            self.error = Some("select a package".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        };
         let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
             return false;
         };
-        let res = ops::add_class(&text, Some(package), name);
+        let res = ops::add_class_at(&text, info.line, name);
         let status = format!("added class {}", name);
         self.finish_outline_add(
             res,
@@ -3433,7 +3585,7 @@ impl Workspace {
 
     fn add_attribute_entry(
         &mut self,
-        class: &str,
+        class_key: &str,
         raw_name: &str,
         raw_type: &str,
         window: &mut Window,
@@ -3453,10 +3605,19 @@ impl Workspace {
             self.refresh_ui(window, cx);
             return false;
         }
+        let Some(info) = self
+            .selection_info_for_key(class_key)
+            .filter(|info| info.tag == "class")
+        else {
+            self.status = "add failed".to_string();
+            self.error = Some("select a class".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        };
         let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
             return false;
         };
-        let res = ops::add_attribute(&text, Some(class), name, type_name);
+        let res = ops::add_attribute_at(&text, info.line, name, type_name);
         let status = format!("added attribute {}: {}", name, type_name);
         self.finish_outline_add(
             res,
@@ -3464,8 +3625,144 @@ impl Workspace {
             SelectionAfter::Find {
                 tag: "attribute".to_string(),
                 name: name.to_string(),
-                cls: Some(class.to_string()),
+                cls: Some(info.name),
             },
+            window,
+            cx,
+        )
+    }
+
+    fn add_operation_entry(
+        &mut self,
+        class_key: &str,
+        raw_name: &str,
+        raw_type: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = raw_name.trim();
+        let type_name = raw_type.trim();
+        if name.is_empty() {
+            self.status = "add failed".to_string();
+            self.error = Some("operation name cannot be empty".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        if type_name.is_empty() {
+            self.status = "add failed".to_string();
+            self.error = Some("operation type cannot be empty".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let Some(info) = self
+            .selection_info_for_key(class_key)
+            .filter(|info| info.tag == "class")
+        else {
+            self.status = "add failed".to_string();
+            self.error = Some("select a class".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        };
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return false;
+        };
+        let res = ops::add_operation_at(&text, info.line, name, type_name);
+        let status = format!("added operation {}: {}", name, type_name);
+        self.finish_outline_add(
+            res,
+            status,
+            SelectionAfter::Find {
+                tag: "operation".to_string(),
+                name: name.to_string(),
+                cls: Some(info.name),
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn add_statechart_entry(
+        &mut self,
+        class_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(info) = self
+            .selection_info_for_key(class_key)
+            .filter(|info| info.tag == "class")
+        else {
+            self.status = "add failed".to_string();
+            self.error = Some("select a class".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        };
+        if info.has_statechart {
+            self.status = "add failed".to_string();
+            self.error = Some("class already has a statechart".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return false;
+        };
+        let res = ops::add_statechart_at(&text, info.line);
+        let status = format!("added statechart to {}", info.name);
+        let ok = self.finish_outline_add(res, status, SelectionAfter::Keep, window, cx);
+        if ok {
+            self.ensure_sm_window_for_class(&info.name, cx);
+            self.refresh_ui(window, cx);
+        }
+        ok
+    }
+
+    fn ensure_sm_window_for_class(&mut self, class_name: &str, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let Some(cn) = class_node_by_name(&doc.doc, class_name) else {
+            return;
+        };
+        let Some(sc) = xml::kids(&doc.doc, cn, "statechart").into_iter().next() else {
+            return;
+        };
+        let id = layout::node_key(&doc.doc, sc);
+        let title = sm_title(&doc.doc, cn, sc);
+        self.window_space
+            .update(cx, |space, cx| space.ensure_sm_window(&id, &title, cx));
+    }
+
+    fn delete_model_entry(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(info) = self.selection_info_for_key(key) else {
+            self.status = "delete failed".to_string();
+            self.error = Some("model element not found".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        };
+        if !matches!(
+            info.tag.as_str(),
+            "package" | "class" | "statechart" | "attribute" | "operation"
+        ) {
+            self.status = "delete failed".to_string();
+            self.error =
+                Some("select a package, class, statechart, attribute, or operation".to_string());
+            self.refresh_ui(window, cx);
+            return false;
+        }
+        let Some(text) = self.doc.as_ref().map(|d| d.text.clone()) else {
+            return false;
+        };
+        let res = ops::delete_model_node(&text, info.line);
+        let status = format!("deleted {} {}", info.tag, info.name);
+        self.finish_outline_edit(
+            res,
+            "delete failed",
+            status,
+            SelectionAfter::Clear,
             window,
             cx,
         )
@@ -3516,12 +3813,14 @@ impl Workspace {
                 .footer(
                     DialogFooter::new()
                         .child(
-                            Button::new("gen-entry-cancel").with_size(Size::Small)
+                            Button::new("gen-entry-cancel")
+                                .with_size(Size::Small)
                                 .label("Cancel")
                                 .on_click(|_, window, cx| dialog_cancel(window, cx)),
                         )
                         .child(
-                            Button::new("gen-entry-create").with_size(Size::Small)
+                            Button::new("gen-entry-create")
+                                .with_size(Size::Small)
                                 .label("Create")
                                 .primary()
                                 .on_click(|_, window, cx| dialog_confirm(window, cx)),
@@ -3548,9 +3847,8 @@ impl Workspace {
         let name = raw.trim();
         if name.is_empty() || name.starts_with('/') || name.contains('\\') {
             self.status = "add failed".to_string();
-            self.error = Some(
-                "name must be non-empty, relative, and use '/' separators".to_string(),
-            );
+            self.error =
+                Some("name must be non-empty, relative, and use '/' separators".to_string());
             self.refresh_ui(window, cx);
             return false;
         }
@@ -3711,12 +4009,14 @@ impl Workspace {
                 .footer(
                     DialogFooter::new()
                         .child(
-                            Button::new("discard-cancel").with_size(Size::Small)
+                            Button::new("discard-cancel")
+                                .with_size(Size::Small)
                                 .label("Cancel")
                                 .on_click(|_, window, cx| dialog_cancel(window, cx)),
                         )
                         .child(
-                            Button::new("discard-ok").with_size(Size::Small)
+                            Button::new("discard-ok")
+                                .with_size(Size::Small)
                                 .label("Discard")
                                 .danger()
                                 .on_click(|_, window, cx| dialog_confirm(window, cx)),
@@ -3738,11 +4038,13 @@ impl Render for Workspace {
             .child(
                 resizable_panel()
                     .size(px(210.0))
+                    .fixed()
                     .child(self.explorer.clone()),
             )
             .child(
                 resizable_panel()
                     .size(px(310.0))
+                    .fixed()
                     .child(self.inspector.clone()),
             )
             .child(resizable_panel().child(self.window_space.clone()));
@@ -3765,13 +4067,13 @@ impl Render for Workspace {
 mod tests {
     use super::{
         codegen_language, find_key_for_element, generate_model_files, hsm_selection_info,
-        language_from_doc, model_outline, new_model_template, sm_infos, umodel_outline,
-        umodel_selection_info,
+        language_from_doc, model_file_name, model_outline, new_model_template, new_umodel_template,
+        sm_infos, umodel_outline, umodel_selection_info,
     };
-    use qmodel_core::codegen::Language;
     use crate::components::explorer_pane::NodeKind;
-    use qmodel_core::{check, layout, ops, xml};
+    use qmodel_core::codegen::Language;
     use qmodel_core::xml::Severity;
+    use qmodel_core::{check, layout, ops, xml};
     use std::collections::HashSet;
 
     #[test]
@@ -3813,7 +4115,10 @@ $define_sm${P::C}
         // Second run clears read-only, rewrites, and restores read-only.
         assert_eq!(generate_model_files(model, Language::C, &dir).unwrap(), 1);
         assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
-        assert_eq!(generate_model_files(model, Language::Rust, &dir).unwrap(), 1);
+        assert_eq!(
+            generate_model_files(model, Language::Rust, &dir).unwrap(),
+            1
+        );
         let rust = std::fs::read_to_string(&p).unwrap();
         assert!(rust.contains("impl HsmTrait for C"), "{}", rust);
         assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
@@ -3826,7 +4131,10 @@ $define_sm${P::C}
 
     #[test]
     fn architecture_umodel_parses_outlines_and_selects() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/architecture.umodel");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../models/architecture.umodel"
+        );
         let text = std::fs::read_to_string(path).expect("read umodel");
         assert!(
             umodel_core::check(&text)
@@ -3860,13 +4168,22 @@ $define_sm${P::C}
             .find(|n| n.label == "IDocument")
             .expect("IDocument interface");
         assert!(doc_iface.children.iter().any(|n| n.label == "path"));
-        assert!(doc_iface.children.iter().any(|n| n.label.starts_with("open")));
+        assert!(
+            doc_iface
+                .children
+                .iter()
+                .any(|n| n.label.starts_with("open"))
+        );
         assert!(store.children.iter().any(|n| n.label == "ICodec"));
         let info = umodel_selection_info(&doc, "SmHub::Core::Workspace").expect("workspace info");
         assert_eq!(info.tag, "umodel");
         assert_eq!(info.type_name, "component");
         assert_eq!(info.name, "Workspace");
-        assert!(info.action.contains("one model per process"), "{:?}", info.action);
+        assert!(
+            info.action.contains("one model per process"),
+            "{:?}",
+            info.action
+        );
         let iface = umodel_selection_info(&doc, "SmHub::Core::DocumentStore::IDocument")
             .expect("interface info");
         assert_eq!(iface.tag, "umodel");
@@ -3878,11 +4195,19 @@ $define_sm${P::C}
         let lay = umodel_core::layout::layout(&doc, &HashSet::new());
         assert_eq!(lay.rows.len(), 27);
         assert_eq!(lay.links.len(), 7);
-        assert!(lay.rows.iter().any(|r| r.kind == umodel_core::layout::RowKind::Realize));
+        assert!(
+            lay.rows
+                .iter()
+                .any(|r| r.kind == umodel_core::layout::RowKind::Realize)
+        );
         let rel_info2 = umodel_selection_info(&doc, "realize#0").expect("realize info");
         assert_eq!(rel_info2.tag, "umodel_rel");
         assert_eq!(rel_info2.type_name, "realize");
-        assert!(lay.rows.iter().any(|r| r.kind == umodel_core::layout::RowKind::Dependency));
+        assert!(
+            lay.rows
+                .iter()
+                .any(|r| r.kind == umodel_core::layout::RowKind::Dependency)
+        );
         assert!(lay.rows.iter().any(|r| {
             r.kind == umodel_core::layout::RowKind::Interface
                 && r.label == "ICodec"
@@ -3892,7 +4217,10 @@ $define_sm${P::C}
 
     #[test]
     fn statechart_info_lists_all_states_for_top_initial() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/shell_flow.qmodel");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../models/shell_flow.qmodel"
+        );
         let text = std::fs::read_to_string(path).expect("read model");
         let doc = xml::parse(&text).expect("parse");
         let lay = layout::layout(&doc, &HashSet::new(), false, false);
@@ -3915,7 +4243,11 @@ $define_sm${P::C}
         let edits = ops::connect(&text, initial_line, "dirty", None).expect("connect nested");
         let applied = ops::apply(&text, &edits).expect("apply").text;
         assert!(applied.contains("<initial target=\"dirty\"/>"));
-        assert!(check::check(&applied).iter().all(|p| p.sev != Severity::Error));
+        assert!(
+            check::check(&applied)
+                .iter()
+                .all(|p| p.sev != Severity::Error)
+        );
     }
 
     #[test]
@@ -3954,20 +4286,27 @@ return 42;
 
     #[test]
     fn repo_model_parses_and_outlines() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/shell_flow.qmodel");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../models/shell_flow.qmodel"
+        );
         let text = std::fs::read_to_string(path).expect("read model");
         let doc = xml::parse(&text).expect("parse");
         let problems = check::check(&text);
         assert!(problems.iter().all(|p| p.sev != Severity::Error));
         let outline = model_outline(&doc);
         assert!(!outline.is_empty());
-        assert!(outline
-            .iter()
-            .any(|n| n.kind == Some(NodeKind::Package) && n.meta.as_deref() == Some("package")));
-        assert!(outline[0]
-            .children
-            .iter()
-            .any(|c| c.kind == Some(NodeKind::Class)));
+        assert!(
+            outline
+                .iter()
+                .any(|n| n.kind == Some(NodeKind::Package) && n.meta.as_deref() == Some("package"))
+        );
+        assert!(
+            outline[0]
+                .children
+                .iter()
+                .any(|c| c.kind == Some(NodeKind::Class))
+        );
         let lay = layout::layout(&doc, &HashSet::new(), false, false);
         let state_row = lay
             .rows
@@ -3981,7 +4320,10 @@ return 42;
 
     #[test]
     fn inspector_info_populates_hsm_fields() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/shell_flow.qmodel");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../models/shell_flow.qmodel"
+        );
         let text = std::fs::read_to_string(path).expect("read model");
         let doc = xml::parse(&text).expect("parse");
         let lay = layout::layout(&doc, &HashSet::new(), false, false);
@@ -3989,8 +4331,7 @@ return 42;
             .rows
             .iter()
             .find(|r| {
-                doc.nodes[r.node].tag == "state"
-                    && xml::attr(&doc, r.node, "name") == Some("dirty")
+                doc.nodes[r.node].tag == "state" && xml::attr(&doc, r.node, "name") == Some("dirty")
             })
             .expect("dirty state row");
         let info = hsm_selection_info(&doc, &state_row.key).expect("state info");
@@ -4073,7 +4414,10 @@ return 42;
             .expect("SM leaf");
         assert_eq!(sm.label, "SM");
         assert_eq!(sm.meta.as_deref(), Some("Evt"));
-        assert!(sm.children.is_empty(), "SM must not expose its internal outline");
+        assert!(
+            sm.children.is_empty(),
+            "SM must not expose its internal outline"
+        );
         let layout = layout::layout_statechart(
             &parsed,
             infos[0].class_node,
@@ -4106,43 +4450,78 @@ return 42;
             assert!(!row.key.contains("class:Beta"));
             assert!(!row.key.contains("attribute"));
         }
-        assert!(layout
-            .rows
-            .iter()
-            .any(|r| r.kind == qmodel_core::layout::RowKind::State));
+        assert!(
+            layout
+                .rows
+                .iter()
+                .any(|r| r.kind == qmodel_core::layout::RowKind::State)
+        );
         assert!(!layout.links.is_empty());
     }
 
     #[test]
-    fn new_template_is_valid_and_rename_state_roundtrips() {
-        let text = new_model_template("Demo");
+    fn new_template_is_valid_empty_and_accepts_first_package() {
+        let text = new_model_template();
         let parsed = xml::parse(&text).expect("template parses");
         assert_eq!(xml::attr(&parsed, parsed.root, "codegen"), Some("Rust"));
         assert_eq!(language_from_doc(&parsed), "Rust");
+        assert_eq!(xml::write(&parsed), text);
+        assert_eq!(parsed.nodes.len(), 1);
         let problems = check::check(&text);
         assert!(
             problems.iter().all(|p| p.sev != Severity::Error),
             "template must be clean"
         );
-        let edits = ops::rename_state(&text, Some("Demo"), "idle", "ready").expect("rename");
+        let edits = ops::add_package(&text, None, "SMs").expect("add package");
         let applied = ops::apply(&text, &edits).expect("apply");
+        assert!(
+            check::check(&applied.text)
+                .iter()
+                .all(|p| p.sev != Severity::Error)
+        );
         let re = xml::parse(&applied.text).expect("reparse");
-        assert!(check::check(&applied.text).iter().all(|p| p.sev != Severity::Error));
-        let lay = layout::layout(&re, &HashSet::new(), false, false);
-        assert!(lay.rows.iter().any(|r| {
-            re.nodes[r.node].tag == "state" && xml::attr(&re, r.node, "name") == Some("ready")
-        }));
-        let key = find_key_for_element(&re, "state", "ready", Some("Demo")).expect("key");
+        assert_eq!(xml::write(&re), applied.text);
+        let key = find_key_for_element(&re, "package", "SMs", None).expect("key");
         let info = hsm_selection_info(&re, &key).expect("selection info");
-        assert_eq!(info.tag, "state");
-        assert_eq!(info.name, "ready");
-        assert!(info.editable_name);
-        assert!(parsed.nodes.len() > 1);
+        assert_eq!(info.tag, "package");
+        assert_eq!(info.name, "SMs");
+    }
+
+    #[test]
+    fn new_umodel_template_is_valid_and_file_name_follows_kind() {
+        let text = new_umodel_template();
+        let parsed = umodel_core::xml::parse(&text).expect("umodel template parses");
+        assert_eq!(umodel_core::xml::write(&parsed), text);
+        assert!(
+            umodel_core::check(&text)
+                .iter()
+                .all(|p| p.sev != umodel_core::xml::Severity::Error),
+            "umodel template must be clean"
+        );
+        assert!(umodel_outline(&parsed).is_empty());
+        assert_eq!(
+            model_file_name("new_model", false).unwrap(),
+            "new_model.qmodel"
+        );
+        assert_eq!(
+            model_file_name("new_model", true).unwrap(),
+            "new_model.umodel"
+        );
+        assert_eq!(
+            model_file_name("new_model.qmodel", true).unwrap(),
+            "new_model.umodel"
+        );
+        assert_eq!(
+            model_file_name("dir/new_model.umodel", false).unwrap(),
+            "dir/new_model.qmodel"
+        );
+        assert!(model_file_name("", false).is_err());
+        assert!(model_file_name("a\\b", true).is_err());
     }
 
     #[test]
     fn model_codegen_attr_persists_language() {
-        let base = new_model_template("Demo").replace(" codegen=\"Rust\"", "");
+        let base = new_model_template().replace(" codegen=\"Rust\"", "");
         let parsed_base = xml::parse(&base).unwrap();
         assert_eq!(xml::attr(&parsed_base, parsed_base.root, "codegen"), None);
         assert_eq!(language_from_doc(&parsed_base), "Rust");
@@ -4150,20 +4529,24 @@ return 42;
 
         let edits = ops::set_codegen_language(&base, "C").expect("set language");
         let applied = ops::apply(&base, &edits).expect("apply");
-        assert!(
-            applied.text.contains(r#"<model format="qmodel-1" framework="qpc" codegen="C">"#),
-            "{}",
-            applied.text
-        );
         let parsed = xml::parse(&applied.text).unwrap();
         assert_eq!(language_from_doc(&parsed), "C");
-        assert!(check::check(&applied.text).iter().all(|p| p.sev != Severity::Error));
+        assert_eq!(xml::write(&parsed), applied.text);
+        assert!(
+            check::check(&applied.text)
+                .iter()
+                .all(|p| p.sev != Severity::Error)
+        );
         assert_eq!(xml::write(&parsed), applied.text);
         assert!(ops::set_codegen_language(&base, "TypeScript").is_err());
-        let bad = applied.text.replace("codegen=\"C\"", "codegen=\"TypeScript\"");
-        assert!(check::check(&bad)
-            .iter()
-            .any(|p| p.sev == Severity::Error && p.msg.contains("codegen")));
+        let bad = applied
+            .text
+            .replace("codegen=\"C\"", "codegen=\"TypeScript\"");
+        assert!(
+            check::check(&bad)
+                .iter()
+                .any(|p| p.sev == Severity::Error && p.msg.contains("codegen"))
+        );
     }
 }
 

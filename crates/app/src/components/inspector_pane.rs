@@ -44,42 +44,105 @@ pub struct SelectionInfo {
     pub type_name: String,
     pub op_code: String,
     pub evt_type: String,
+    pub has_statechart: bool,
     // umodel
     pub umodel_role: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InspectorOp {
-    RenameName { new_name: String },
-    SetSuper { super_state: Option<String> },
-    SyncStateBlock { kind: String, content: String },
-    SetHistory { history_type: Option<String> },
-    SetInitialTarget { target: String },
-    AddTran { trig: String, target: Option<String> },
-    AddChildState { name: String },
-    MoveState { dir: i32 },
-    SetTrig { trig: String },
-    SyncAction { content: String },
-    SyncOpCode { content: String },
-    SetGuard { guard: String },
-    Connect { target: Option<String>, via_history: bool },
-    AddBranch { guard: Option<String> },
-    MoveBranch { dir: i32 },
-    MoveTran { dir: i32 },
-    SetType { value: String },
-    DeleteAttribute,
-    MoveAttribute { dir: i32 },
-    SetEvt { evt: Option<String> },
-    UmodelRename { new_name: String },
-    UmodelSetKind { kind: String },
-    UmodelSetNote { note: String },
-    UmodelSetInterfaceRole { role: String },
-    UmodelSetRelKind { kind: String },
-    UmodelSetRelLabel { label: String },
-    UmodelSetRelNote { note: String },
-    UmodelSetMemberType { type_name: String },
-    UmodelMove { dir: i32 },
-    UmodelMoveRel { dir: i32 },
+    RenameName {
+        new_name: String,
+    },
+    SetSuper {
+        super_state: Option<String>,
+    },
+    SyncStateBlock {
+        kind: String,
+        content: String,
+    },
+    SetHistory {
+        history_type: Option<String>,
+    },
+    SetInitialTarget {
+        target: String,
+    },
+    AddTran {
+        trig: String,
+        target: Option<String>,
+    },
+    AddChildState {
+        name: String,
+    },
+    MoveState {
+        dir: i32,
+    },
+    SetTrig {
+        trig: String,
+    },
+    SyncAction {
+        content: String,
+    },
+    SyncOpCode {
+        content: String,
+    },
+    SetGuard {
+        guard: String,
+    },
+    Connect {
+        target: Option<String>,
+        via_history: bool,
+    },
+    AddBranch {
+        guard: Option<String>,
+    },
+    MoveBranch {
+        dir: i32,
+    },
+    MoveTran {
+        dir: i32,
+    },
+    SetType {
+        value: String,
+    },
+    AddStatechart,
+    DeleteMember,
+    MoveAttribute {
+        dir: i32,
+    },
+    SetEvt {
+        evt: Option<String>,
+    },
+    UmodelRename {
+        new_name: String,
+    },
+    UmodelSetKind {
+        kind: String,
+    },
+    UmodelSetNote {
+        note: String,
+    },
+    UmodelSetInterfaceRole {
+        role: String,
+    },
+    UmodelSetRelKind {
+        kind: String,
+    },
+    UmodelSetRelLabel {
+        label: String,
+    },
+    UmodelSetRelNote {
+        note: String,
+    },
+    UmodelSetMemberType {
+        type_name: String,
+    },
+    UmodelMove {
+        dir: i32,
+    },
+    UmodelMoveRel {
+        dir: i32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,11 +225,7 @@ enum CommitField {
     Guard,
 }
 
-fn commit_field(
-    this: &mut InspectorPane,
-    field: CommitField,
-    cx: &mut Context<InspectorPane>,
-) {
+fn commit_field(this: &mut InspectorPane, field: CommitField, cx: &mut Context<InspectorPane>) {
     let Some(info) = this.target.as_ref() else {
         return;
     };
@@ -288,24 +347,20 @@ fn subscribe_commit<E>(
 where
     E: EventEmitter<InputEvent> + 'static,
 {
-    cx.subscribe_in(
-        entity,
-        window,
-        move |this, _, event: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { secondary, shift } = event {
-                if *shift {
-                    return;
-                }
-                if multiline && !*secondary {
-                    return;
-                }
-                if !multiline && *secondary {
-                    return;
-                }
-                commit_field(this, field, cx);
+    cx.subscribe_in(entity, window, move |this, _, event: &InputEvent, _, cx| {
+        if let InputEvent::PressEnter { secondary, shift } = event {
+            if *shift {
+                return;
             }
-        },
-    )
+            if multiline && !*secondary {
+                return;
+            }
+            if !multiline && *secondary {
+                return;
+            }
+            commit_field(this, field, cx);
+        }
+    })
 }
 
 impl InspectorPane {
@@ -316,34 +371,57 @@ impl InspectorPane {
         let evt_input = cx.new(|cx| InputState::new(window, cx).placeholder("default: <Class>Evt"));
         let new_trig_input = cx.new(|cx| InputState::new(window, cx).placeholder("new trigger"));
         let new_state_input = cx.new(|cx| InputState::new(window, cx).placeholder("newState"));
-        let prologue_input =
-            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(3).placeholder("// prologue"));
-        let entry_input =
-            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(3).placeholder("// entry action"));
-        let exit_input =
-            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(3).placeholder("// exit action"));
-        let action_input =
-            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(3).placeholder("// action"));
-        let op_code_input =
-            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(4).placeholder("// operation body"));
-        let guard_input =
-            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(2).placeholder("// guard"));
-        let new_guard_input =
-            cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).rows(2).placeholder("// new guard"));
-        let super_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
+        let prologue_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(false)
+                .rows(3)
+                .placeholder("// prologue")
         });
-        let target_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
+        let entry_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(false)
+                .rows(3)
+                .placeholder("// entry action")
         });
-        let new_target_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
+        let exit_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(false)
+                .rows(3)
+                .placeholder("// exit action")
         });
+        let action_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(false)
+                .rows(3)
+                .placeholder("// action")
+        });
+        let op_code_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(false)
+                .rows(4)
+                .placeholder("// operation body")
+        });
+        let guard_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(false)
+                .rows(2)
+                .placeholder("// guard")
+        });
+        let new_guard_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(false)
+                .rows(2)
+                .placeholder("// new guard")
+        });
+        let super_select = cx
+            .new(|cx| SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx));
+        let target_select = cx
+            .new(|cx| SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx));
+        let new_target_select = cx
+            .new(|cx| SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx));
 
         let mut subs = Vec::new();
-        let track = |input: &Entity<InputState>,
-                         cx: &mut Context<Self>|
-         -> Subscription {
+        let track = |input: &Entity<InputState>, cx: &mut Context<Self>| -> Subscription {
             cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.flow.edit();
@@ -355,9 +433,7 @@ impl InspectorPane {
         subs.push(track(&trig_input, cx));
         subs.push(track(&type_input, cx));
         subs.push(track(&evt_input, cx));
-        let track_ta = |input: &Entity<TextareaState>,
-                            cx: &mut Context<Self>|
-         -> Subscription {
+        let track_ta = |input: &Entity<TextareaState>, cx: &mut Context<Self>| -> Subscription {
             cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.flow.edit();
@@ -373,16 +449,76 @@ impl InspectorPane {
         subs.push(track_ta(&guard_input, cx));
 
         // Enter (inputs) / Ctrl+Enter (code blocks) commits edits.
-        subs.push(subscribe_commit(&name_input, window, CommitField::Name, false, cx));
-        subs.push(subscribe_commit(&trig_input, window, CommitField::Trig, false, cx));
-        subs.push(subscribe_commit(&type_input, window, CommitField::Type, false, cx));
-        subs.push(subscribe_commit(&evt_input, window, CommitField::Evt, false, cx));
-        subs.push(subscribe_commit(&prologue_input, window, CommitField::Prologue, true, cx));
-        subs.push(subscribe_commit(&entry_input, window, CommitField::Entry, true, cx));
-        subs.push(subscribe_commit(&exit_input, window, CommitField::Exit, true, cx));
-        subs.push(subscribe_commit(&action_input, window, CommitField::Action, true, cx));
-        subs.push(subscribe_commit(&op_code_input, window, CommitField::OpCode, true, cx));
-        subs.push(subscribe_commit(&guard_input, window, CommitField::Guard, true, cx));
+        subs.push(subscribe_commit(
+            &name_input,
+            window,
+            CommitField::Name,
+            false,
+            cx,
+        ));
+        subs.push(subscribe_commit(
+            &trig_input,
+            window,
+            CommitField::Trig,
+            false,
+            cx,
+        ));
+        subs.push(subscribe_commit(
+            &type_input,
+            window,
+            CommitField::Type,
+            false,
+            cx,
+        ));
+        subs.push(subscribe_commit(
+            &evt_input,
+            window,
+            CommitField::Evt,
+            false,
+            cx,
+        ));
+        subs.push(subscribe_commit(
+            &prologue_input,
+            window,
+            CommitField::Prologue,
+            true,
+            cx,
+        ));
+        subs.push(subscribe_commit(
+            &entry_input,
+            window,
+            CommitField::Entry,
+            true,
+            cx,
+        ));
+        subs.push(subscribe_commit(
+            &exit_input,
+            window,
+            CommitField::Exit,
+            true,
+            cx,
+        ));
+        subs.push(subscribe_commit(
+            &action_input,
+            window,
+            CommitField::Action,
+            true,
+            cx,
+        ));
+        subs.push(subscribe_commit(
+            &op_code_input,
+            window,
+            CommitField::OpCode,
+            true,
+            cx,
+        ));
+        subs.push(subscribe_commit(
+            &guard_input,
+            window,
+            CommitField::Guard,
+            true,
+            cx,
+        ));
 
         subs.push(cx.subscribe(
             &super_select,
@@ -390,7 +526,12 @@ impl InspectorPane {
                 let SelectEvent::Confirm(Some(v)) = event else {
                     return;
                 };
-                if this.target.as_ref().map(|t| t.tag == "state").unwrap_or(false) {
+                if this
+                    .target
+                    .as_ref()
+                    .map(|t| t.tag == "state")
+                    .unwrap_or(false)
+                {
                     let super_state = if v == "(top-level)" {
                         None
                     } else {
@@ -513,9 +654,7 @@ impl InspectorPane {
         });
 
         let (target_items, target_selected) = match info.tag.as_str() {
-            "statechart" | "state" => {
-                (info.initial_targets.clone(), info.initial_target.clone())
-            }
+            "statechart" | "state" => (info.initial_targets.clone(), info.initial_target.clone()),
             "tran" | "choice" | "else" => {
                 let mut items = vec!["(internal)".to_string()];
                 items.extend(info.state_target_options.iter().cloned());
@@ -768,6 +907,31 @@ impl InspectorPane {
                             })),
                     );
             }
+            "class" => {
+                if info.has_statechart {
+                    return None;
+                }
+                row = row.child(
+                    Button::new("insp-class-add-sm")
+                        .label("Add SM")
+                        .with_size(Size::Small)
+                        .primary()
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(InspectorEvent::Op(InspectorOp::AddStatechart));
+                        })),
+                );
+            }
+            "statechart" => {
+                row = row.child(
+                    Button::new("insp-sm-delete")
+                        .label("Delete SM")
+                        .danger()
+                        .with_size(Size::Small)
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(InspectorEvent::Op(InspectorOp::DeleteMember));
+                        })),
+                );
+            }
             "umodel" | "umodel_attr" | "umodel_op" => {
                 row = row
                     .child(
@@ -830,9 +994,20 @@ impl InspectorPane {
                             .danger()
                             .with_size(Size::Small)
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.emit(InspectorEvent::Op(InspectorOp::DeleteAttribute));
+                                cx.emit(InspectorEvent::Op(InspectorOp::DeleteMember));
                             })),
                     );
+            }
+            "operation" => {
+                row = row.child(
+                    Button::new("insp-op-delete")
+                        .label("Delete operation")
+                        .danger()
+                        .with_size(Size::Small)
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(InspectorEvent::Op(InspectorOp::DeleteMember));
+                        })),
+                );
             }
             _ => return None,
         }
@@ -851,10 +1026,20 @@ impl InspectorPane {
                 .placeholder("(top-level)"),
         );
         col = col.child(lbl("Prologue"));
-        col = col.child(Textarea::new(&self.prologue_input).w_full().h(px(64.0)).with_size(Size::Small));
+        col = col.child(
+            Textarea::new(&self.prologue_input)
+                .w_full()
+                .h(px(64.0))
+                .with_size(Size::Small),
+        );
         for (input, label) in [(&self.entry_input, "Entry"), (&self.exit_input, "Exit")] {
             col = col.child(lbl(label));
-            col = col.child(Textarea::new(input).w_full().h(px(72.0)).with_size(Size::Small));
+            col = col.child(
+                Textarea::new(input)
+                    .w_full()
+                    .h(px(72.0))
+                    .with_size(Size::Small),
+            );
         }
         col = col.child(lbl("History"));
         let mut hrow = h_flex().gap_1();
@@ -933,7 +1118,11 @@ impl InspectorPane {
         }
 
         col = col.child(lbl("Add transition"));
-        col = col.child(Input::new(&self.new_trig_input).w_full().with_size(Size::Small));
+        col = col.child(
+            Input::new(&self.new_trig_input)
+                .w_full()
+                .with_size(Size::Small),
+        );
         col = col.child(
             Select::new(&self.new_target_select)
                 .w_full()
@@ -951,7 +1140,11 @@ impl InspectorPane {
         );
 
         col = col.child(lbl("Add child state"));
-        col = col.child(Input::new(&self.new_state_input).w_full().with_size(Size::Small));
+        col = col.child(
+            Input::new(&self.new_state_input)
+                .w_full()
+                .with_size(Size::Small),
+        );
         col = col.child(
             Button::new("insp-add-child-state")
                 .label("Add child state")
@@ -980,7 +1173,12 @@ impl InspectorPane {
             "Add if"
         };
         col = col.child(lbl("New guard"));
-        col = col.child(Textarea::new(&self.new_guard_input).w_full().h(px(56.0)).with_size(Size::Small));
+        col = col.child(
+            Textarea::new(&self.new_guard_input)
+                .w_full()
+                .h(px(56.0))
+                .with_size(Size::Small),
+        );
         let mut row = h_flex().gap_2().child(
             Button::new("insp-add-choice")
                 .label(add_choice_label)
@@ -1025,7 +1223,12 @@ impl InspectorPane {
             );
         }
         col = col.child(lbl("Action"));
-        col = col.child(Textarea::new(&self.action_input).w_full().h(px(84.0)).with_size(Size::Small));
+        col = col.child(
+            Textarea::new(&self.action_input)
+                .w_full()
+                .h(px(84.0))
+                .with_size(Size::Small),
+        );
         col = col.child(self.render_branch_adder(info, cx));
         col
     }
@@ -1040,10 +1243,20 @@ impl InspectorPane {
         );
         if info.tag == "choice" {
             col = col.child(lbl("Guard"));
-            col = col.child(Textarea::new(&self.guard_input).w_full().h(px(64.0)).with_size(Size::Small));
+            col = col.child(
+                Textarea::new(&self.guard_input)
+                    .w_full()
+                    .h(px(64.0))
+                    .with_size(Size::Small),
+            );
         }
         col = col.child(lbl("Action"));
-        col = col.child(Textarea::new(&self.action_input).w_full().h(px(84.0)).with_size(Size::Small));
+        col = col.child(
+            Textarea::new(&self.action_input)
+                .w_full()
+                .h(px(84.0))
+                .with_size(Size::Small),
+        );
         if info.has_choices {
             col = col.child(
                 div()
@@ -1064,11 +1277,12 @@ impl InspectorPane {
     }
 
     fn render_action_only(&self) -> Div {
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(lbl("Action"))
-            .child(Textarea::new(&self.action_input).w_full().h(px(84.0)).with_size(Size::Small))
+        v_flex().w_full().gap_1().child(lbl("Action")).child(
+            Textarea::new(&self.action_input)
+                .w_full()
+                .h(px(84.0))
+                .with_size(Size::Small),
+        )
     }
 
     fn render_initial(&self) -> Div {
@@ -1128,11 +1342,12 @@ impl InspectorPane {
         } else {
             &self.exit_input
         };
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(lbl("Action code"))
-            .child(Textarea::new(input).w_full().h(px(96.0)).with_size(Size::Small))
+        v_flex().w_full().gap_1().child(lbl("Action code")).child(
+            Textarea::new(input)
+                .w_full()
+                .h(px(96.0))
+                .with_size(Size::Small),
+        )
     }
 
     fn render_attr_op(&self, info: &SelectionInfo, cx: &mut Context<Self>) -> Div {
@@ -1251,11 +1466,20 @@ impl InspectorPane {
         col
     }
 
-    fn render_umodel_member(&self, _info: &SelectionInfo, cx: &mut Context<Self>, is_op: bool) -> Div {
+    fn render_umodel_member(
+        &self,
+        _info: &SelectionInfo,
+        cx: &mut Context<Self>,
+        is_op: bool,
+    ) -> Div {
         let _ = cx;
         let mut col = v_flex().w_full().gap_1();
         col = col.child(lbl("Kind"));
-        col = col.child(div().text_sm().child(if is_op { "operation" } else { "attribute" }));
+        col = col.child(
+            div()
+                .text_sm()
+                .child(if is_op { "operation" } else { "attribute" }),
+        );
         col = col.child(lbl("Name"));
         col = col.child(Input::new(&self.name_input).w_full().with_size(Size::Small));
         col = col.child(lbl("Type"));
@@ -1289,12 +1513,14 @@ impl Render for InspectorPane {
                 .size_full()
                 .w_full()
                 .bg(cx.theme().background)
-                .child(col.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Select a node in the diagram."),
-                ))
+                .child(
+                    col.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Select a node in the diagram."),
+                    ),
+                )
                 .child(
                     div()
                         .w_full()
@@ -1326,7 +1552,9 @@ impl Render for InspectorPane {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Enter commits inputs · Ctrl+Enter commits code · empty code deletes block"),
+                    .child(
+                        "Enter commits inputs · Ctrl+Enter commits code · empty code deletes block",
+                    ),
             );
         }
 
@@ -1342,8 +1570,12 @@ impl Render for InspectorPane {
             "class" | "package" => self.render_named(&info, cx).into_any_element(),
             "umodel" => self.render_umodel(&info, cx).into_any_element(),
             "umodel_rel" => self.render_umodel_rel(&info, cx).into_any_element(),
-            "umodel_attr" => self.render_umodel_member(&info, cx, false).into_any_element(),
-            "umodel_op" => self.render_umodel_member(&info, cx, true).into_any_element(),
+            "umodel_attr" => self
+                .render_umodel_member(&info, cx, false)
+                .into_any_element(),
+            "umodel_op" => self
+                .render_umodel_member(&info, cx, true)
+                .into_any_element(),
             _ => div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)

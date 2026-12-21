@@ -7,12 +7,18 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExplorerEvent {
     Select { id: String, label: String },
-    AddPackage { parent: String },
-    AddClass { package: String },
-    AddAttribute { class: String },
+    AddPackage { parent_key: String },
+    AddClass { package_key: String },
+    AddAttribute { class_key: String },
+    AddOperation { class_key: String },
+    AddStatechart { class_key: String },
     AddFile { parent: String },
     AddFolder { parent: String },
     Delete { target: String },
+    DeleteModel { key: String },
+    UmlAddElement { parent_key: String, kind: String },
+    UmlAddMember { interface_key: String, kind: String },
+    UmlDelete { key: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,33 +134,30 @@ fn files_menu(
     parent: &str,
     target: Option<&str>,
 ) -> PopupMenu {
-    let mut menu = menu.item(
-        PopupMenuItem::new("New File").on_click(emit_from_item(
-            weak.clone(),
-            ExplorerEvent::AddFile {
-                parent: parent.to_string(),
-            },
-        )),
-    );
-    menu = menu.item(
-        PopupMenuItem::new("New Folder").on_click(emit_from_item(
-            weak.clone(),
-            ExplorerEvent::AddFolder {
-                parent: parent.to_string(),
-            },
-        )),
-    );
+    let mut menu = menu.item(PopupMenuItem::new("New File").on_click(emit_from_item(
+        weak.clone(),
+        ExplorerEvent::AddFile {
+            parent: parent.to_string(),
+        },
+    )));
+    menu = menu.item(PopupMenuItem::new("New Folder").on_click(emit_from_item(
+        weak.clone(),
+        ExplorerEvent::AddFolder {
+            parent: parent.to_string(),
+        },
+    )));
     if let Some(target) = target {
-        menu = menu.separator().item(
-            PopupMenuItem::new("Delete")
-                .danger()
-                .on_click(emit_from_item(
-                    weak.clone(),
-                    ExplorerEvent::Delete {
-                        target: target.to_string(),
-                    },
-                )),
-        );
+        menu =
+            menu.separator().item(
+                PopupMenuItem::new("Delete")
+                    .danger()
+                    .on_click(emit_from_item(
+                        weak.clone(),
+                        ExplorerEvent::Delete {
+                            target: target.to_string(),
+                        },
+                    )),
+            );
     }
     menu
 }
@@ -173,38 +176,168 @@ fn model_icon(kind: NodeKind) -> (&'static str, Hsla) {
     }
 }
 
+fn uml_root_menu(menu: PopupMenu, weak: &WeakEntity<ExplorerPane>) -> PopupMenu {
+    let mut menu = menu;
+    for (tag, label) in [
+        ("package", "New Package"),
+        ("subsystem", "New Subsystem"),
+        ("component", "New Component"),
+        ("interface", "New Interface"),
+    ] {
+        menu = menu.item(PopupMenuItem::new(label).on_click(emit_from_item(
+            weak.clone(),
+            ExplorerEvent::UmlAddElement {
+                parent_key: String::new(),
+                kind: tag.to_string(),
+            },
+        )));
+    }
+    menu
+}
+
+fn uml_model_menu(
+    menu: PopupMenu,
+    weak: &WeakEntity<ExplorerPane>,
+    kind: NodeKind,
+    key: &str,
+) -> PopupMenu {
+    let key = key.to_string();
+    let children: &[(&str, &str)] = match kind {
+        NodeKind::Package => &[
+            ("package", "New Package"),
+            ("subsystem", "New Subsystem"),
+            ("component", "New Component"),
+            ("interface", "New Interface"),
+        ],
+        NodeKind::Subsystem => &[
+            ("subsystem", "New Subsystem"),
+            ("component", "New Component"),
+            ("interface", "New Interface"),
+        ],
+        NodeKind::Component => &[
+            ("component", "New Component"),
+            ("interface", "New Interface"),
+        ],
+        NodeKind::Interface => &[
+            ("attribute", "New Attribute"),
+            ("operation", "New Operation"),
+        ],
+        _ => &[],
+    };
+    let mut menu = menu;
+    for (tag, label) in children {
+        let event = if matches!(*tag, "attribute" | "operation") {
+            ExplorerEvent::UmlAddMember {
+                interface_key: key.clone(),
+                kind: tag.to_string(),
+            }
+        } else {
+            ExplorerEvent::UmlAddElement {
+                parent_key: key.clone(),
+                kind: tag.to_string(),
+            }
+        };
+        menu = menu.item(PopupMenuItem::new(*label).on_click(emit_from_item(weak.clone(), event)));
+    }
+    if !children.is_empty() {
+        menu = menu.separator();
+    }
+    let delete_label = match kind {
+        NodeKind::Package => Some("Delete Package"),
+        NodeKind::Subsystem => Some("Delete Subsystem"),
+        NodeKind::Component => Some("Delete Component"),
+        NodeKind::Interface => Some("Delete Interface"),
+        NodeKind::Attribute => Some("Delete Attribute"),
+        NodeKind::Operation => Some("Delete Operation"),
+        _ => None,
+    };
+    if let Some(label) = delete_label {
+        menu = menu.item(PopupMenuItem::new(label).danger().on_click(emit_from_item(
+            weak.clone(),
+            ExplorerEvent::UmlDelete { key },
+        )));
+    }
+    menu
+}
+
+fn model_root_menu(menu: PopupMenu, weak: &WeakEntity<ExplorerPane>) -> PopupMenu {
+    menu.item(PopupMenuItem::new("New Package").on_click(emit_from_item(
+        weak.clone(),
+        ExplorerEvent::AddPackage {
+            parent_key: String::new(),
+        },
+    )))
+}
+
 fn model_menu(
     menu: PopupMenu,
     weak: &WeakEntity<ExplorerPane>,
     kind: NodeKind,
-    name: &str,
+    key: &str,
 ) -> PopupMenu {
+    let key = key.to_string();
     match kind {
         NodeKind::Package => menu
+            .item(PopupMenuItem::new("New Package").on_click(emit_from_item(
+                weak.clone(),
+                ExplorerEvent::AddPackage {
+                    parent_key: key.clone(),
+                },
+            )))
+            .item(PopupMenuItem::new("New Class").on_click(emit_from_item(
+                weak.clone(),
+                ExplorerEvent::AddClass {
+                    package_key: key.clone(),
+                },
+            )))
+            .separator()
             .item(
-                PopupMenuItem::new("New Package").on_click(emit_from_item(
+                PopupMenuItem::new("Delete Package")
+                    .danger()
+                    .on_click(emit_from_item(
+                        weak.clone(),
+                        ExplorerEvent::DeleteModel { key },
+                    )),
+            ),
+        NodeKind::Class => menu
+            .item(PopupMenuItem::new("New Attribute").on_click(emit_from_item(
+                weak.clone(),
+                ExplorerEvent::AddAttribute {
+                    class_key: key.clone(),
+                },
+            )))
+            .item(PopupMenuItem::new("New Operation").on_click(emit_from_item(
+                weak.clone(),
+                ExplorerEvent::AddOperation {
+                    class_key: key.clone(),
+                },
+            )))
+            .item(
+                PopupMenuItem::new("New Statechart").on_click(emit_from_item(
                     weak.clone(),
-                    ExplorerEvent::AddPackage {
-                        parent: name.to_string(),
+                    ExplorerEvent::AddStatechart {
+                        class_key: key.clone(),
                     },
                 )),
             )
+            .separator()
             .item(
-                PopupMenuItem::new("New Class").on_click(emit_from_item(
-                    weak.clone(),
-                    ExplorerEvent::AddClass {
-                        package: name.to_string(),
-                    },
-                )),
+                PopupMenuItem::new("Delete Class")
+                    .danger()
+                    .on_click(emit_from_item(
+                        weak.clone(),
+                        ExplorerEvent::DeleteModel { key },
+                    )),
             ),
-        NodeKind::Class => menu.item(
-            PopupMenuItem::new("New Attribute").on_click(emit_from_item(
-                weak.clone(),
-                ExplorerEvent::AddAttribute {
-                    class: name.to_string(),
-                },
-            )),
-        ),
+        NodeKind::Attribute => menu.item(PopupMenuItem::new("Delete Attribute").danger().on_click(
+            emit_from_item(weak.clone(), ExplorerEvent::DeleteModel { key }),
+        )),
+        NodeKind::Operation => menu.item(PopupMenuItem::new("Delete Operation").danger().on_click(
+            emit_from_item(weak.clone(), ExplorerEvent::DeleteModel { key }),
+        )),
+        NodeKind::Statechart => menu.item(PopupMenuItem::new("Delete SM").danger().on_click(
+            emit_from_item(weak.clone(), ExplorerEvent::DeleteModel { key }),
+        )),
         _ => menu,
     }
 }
@@ -214,7 +347,7 @@ fn render_model_node(
     depth: usize,
     selected: Option<&str>,
     collapsed: &HashSet<String>,
-    allow_menu: bool,
+    is_umodel: bool,
     cx: &mut Context<ExplorerPane>,
 ) -> AnyElement {
     let has_children = !node.children.is_empty();
@@ -305,18 +438,38 @@ fn render_model_node(
                 })),
         );
 
-    let row: AnyElement = if allow_menu {
-        match node.kind {
-            Some(kind @ (NodeKind::Package | NodeKind::Class)) => {
-                let weak = cx.entity().downgrade();
-                let name = node.label.clone();
-                row.context_menu(move |menu, _, _| model_menu(menu, &weak, kind, &name))
-                    .into_any_element()
-            }
-            _ => row.into_any_element(),
+    let row: AnyElement = match node.kind {
+        Some(
+            kind @ (NodeKind::Package
+            | NodeKind::Class
+            | NodeKind::Attribute
+            | NodeKind::Operation
+            | NodeKind::Statechart
+            | NodeKind::Subsystem
+            | NodeKind::Component
+            | NodeKind::Interface),
+        ) if is_umodel
+            || matches!(
+                kind,
+                NodeKind::Package
+                    | NodeKind::Class
+                    | NodeKind::Attribute
+                    | NodeKind::Operation
+                    | NodeKind::Statechart
+            ) =>
+        {
+            let weak = cx.entity().downgrade();
+            let key = node.id.clone();
+            row.context_menu(move |menu, _, _| {
+                if is_umodel {
+                    uml_model_menu(menu, &weak, kind, &key)
+                } else {
+                    model_menu(menu, &weak, kind, &key)
+                }
+            })
+            .into_any_element()
         }
-    } else {
-        row.into_any_element()
+        _ => row.into_any_element(),
     };
 
     let mut col = v_flex().w_full().child(row);
@@ -327,7 +480,7 @@ fn render_model_node(
                 depth + 1,
                 selected,
                 collapsed,
-                allow_menu,
+                is_umodel,
                 cx,
             ));
         }
@@ -518,7 +671,7 @@ fn render_section(
     nodes: &[TreeNode],
     selected: Option<&str>,
     collapsed: &HashSet<String>,
-    allow_model_menu: bool,
+    is_umodel: bool,
     cx: &mut Context<ExplorerPane>,
 ) -> AnyElement {
     let section_collapsed = collapsed.contains(key);
@@ -551,6 +704,17 @@ fn render_section(
         header
             .context_menu(move |menu, _, _| files_menu(menu, &weak, "", None))
             .into_any_element()
+    } else if key == "model" {
+        let weak = cx.entity().downgrade();
+        header
+            .context_menu(move |menu, _, _| {
+                if is_umodel {
+                    uml_root_menu(menu, &weak)
+                } else {
+                    model_root_menu(menu, &weak)
+                }
+            })
+            .into_any_element()
     } else {
         header.into_any_element()
     };
@@ -558,19 +722,31 @@ fn render_section(
     let mut col = v_flex().w_full().gap_1().child(header);
     if !section_collapsed {
         if nodes.is_empty() {
-            col = col.child(
-                div()
-                    .pl(px(16.0))
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("(empty)"),
-            );
+            let empty = div()
+                .pl(px(16.0))
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("(empty)");
+            col = col.child(if key == "model" {
+                let weak = cx.entity().downgrade();
+                empty
+                    .context_menu(move |menu, _, _| {
+                        if is_umodel {
+                            uml_root_menu(menu, &weak)
+                        } else {
+                            model_root_menu(menu, &weak)
+                        }
+                    })
+                    .into_any_element()
+            } else {
+                empty.into_any_element()
+            });
         } else {
             for node in nodes {
                 col = col.child(if key == "files" {
                     render_file_node(node, 0, &[], true, selected, collapsed, cx)
                 } else {
-                    render_model_node(node, 0, selected, collapsed, allow_model_menu, cx)
+                    render_model_node(node, 0, selected, collapsed, is_umodel, cx)
                 });
             }
         }
@@ -608,7 +784,7 @@ impl Render for ExplorerPane {
                     &content.model,
                     selected.as_deref(),
                     &collapsed,
-                    !content.is_umodel,
+                    content.is_umodel,
                     cx,
                 ))
                 .child(render_section(

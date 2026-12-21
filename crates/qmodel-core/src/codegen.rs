@@ -13,7 +13,7 @@
 //!
 //! Nested packages use "::" as separator, e.g. $declare_sm${Outer::Inner::Foo}.
 
-use crate::xml::{self, attr, block_text, kids, trig_list, Doc};
+use crate::xml::{self, Doc, attr, block_text, kids, trig_list};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,20 +53,32 @@ pub fn generate_files(text: &str, lang: Language) -> Result<Vec<GeneratedFile>, 
             continue; // folder marker
         }
         let tmpl = block_text(&doc, f, "text").unwrap_or_default();
-        let content = expand_directives(&doc, &tmpl, lang).map_err(|e| format!("{}: {}", path, e))?;
+        let content =
+            expand_directives(&doc, &tmpl, lang).map_err(|e| format!("{}: {}", path, e))?;
         out.push(GeneratedFile { path, content });
     }
     Ok(out)
 }
 
 fn find_class(doc: &Doc, reference: &str) -> Result<usize, String> {
-    let parts: Vec<&str> = reference.split("::").map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = reference
+        .split("::")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.is_empty() {
         return Err("empty object reference".into());
     }
     let cname = parts[parts.len() - 1];
     let want_pkg = &parts[..parts.len() - 1];
-    fn walk(doc: &Doc, node: usize, path: &mut Vec<String>, want: &[&str], cname: &str, found: &mut Option<usize>) {
+    fn walk(
+        doc: &Doc,
+        node: usize,
+        path: &mut Vec<String>,
+        want: &[&str],
+        cname: &str,
+        found: &mut Option<usize>,
+    ) {
         if found.is_some() {
             return;
         }
@@ -165,7 +177,7 @@ fn expand_directives(doc: &Doc, tmpl: &str, lang: Language) -> Result<String, St
 
 struct ClassCtx {
     name: String,
-    sc: usize,
+    sc: Option<usize>,
     states: Vec<usize>,
     by_name: HashMap<String, usize>,
     ordered: Vec<usize>,
@@ -177,11 +189,8 @@ fn build_ctx(doc: &Doc, cls: usize) -> Result<ClassCtx, String> {
     if name.is_empty() {
         return Err("class with empty name".into());
     }
-    let sc = kids(doc, cls, "statechart")
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("class {} has no statechart", name))?;
-    let states = kids(doc, sc, "state");
+    let sc = kids(doc, cls, "statechart").into_iter().next();
+    let states = sc.map(|m| kids(doc, m, "state")).unwrap_or_default();
     let mut by_name = HashMap::new();
     for &s in &states {
         if let Some(n) = attr(doc, s, "name") {
@@ -203,7 +212,12 @@ fn build_ctx(doc: &Doc, cls: usize) -> Result<ClassCtx, String> {
     }
     let mut ordered = Vec::new();
     let mut seen = HashSet::new();
-    fn visit(s: usize, children: &HashMap<usize, Vec<usize>>, seen: &mut HashSet<usize>, out: &mut Vec<usize>) {
+    fn visit(
+        s: usize,
+        children: &HashMap<usize, Vec<usize>>,
+        seen: &mut HashSet<usize>,
+        out: &mut Vec<usize>,
+    ) {
         if !seen.insert(s) {
             return;
         }
@@ -220,7 +234,14 @@ fn build_ctx(doc: &Doc, cls: usize) -> Result<ClassCtx, String> {
     for &s in &states {
         visit(s, &children, &mut seen, &mut ordered);
     }
-    Ok(ClassCtx { name, sc, states, by_name, ordered, children })
+    Ok(ClassCtx {
+        name,
+        sc,
+        states,
+        by_name,
+        ordered,
+        children,
+    })
 }
 
 fn c_sig_name(sig: &str) -> String {
@@ -236,7 +257,9 @@ fn state_name(doc: &Doc, s: usize) -> String {
 }
 
 fn state_has_block(doc: &Doc, s: usize, tag: &str) -> bool {
-    block_text(doc, s, tag).map(|t| !t.trim().is_empty()).unwrap_or(false)
+    block_text(doc, s, tag)
+        .map(|t| !t.trim().is_empty())
+        .unwrap_or(false)
 }
 
 fn c_struct_members(doc: &Doc, ctx: &ClassCtx, cls: usize) -> Vec<String> {
@@ -270,8 +293,12 @@ fn c_struct_members(doc: &Doc, ctx: &ClassCtx, cls: usize) -> Vec<String> {
     members
 }
 
-fn c_evt_type(doc: &Doc, sc: usize, class_name: &str) -> String {
-    match attr(doc, sc, "evt").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+fn c_evt_type(doc: &Doc, sc: Option<usize>, class_name: &str) -> String {
+    match sc
+        .and_then(|sc| attr(doc, sc, "evt"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(v) => v.to_string(),
         None => format!("{}Evt", class_name),
     }
@@ -292,7 +319,10 @@ fn gen_c_decl_ao(doc: &Doc, cls: usize) -> Result<String, String> {
 fn gen_c_decl_sm(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let name = &ctx.name;
-    let evt = c_evt_type(doc, ctx.sc, name);
+    let sc = ctx
+        .sc
+        .ok_or_else(|| format!("class {} has no statechart", name))?;
+    let evt = c_evt_type(doc, Some(sc), name);
     let has_init = |s: usize| !kids(doc, s, "initial").is_empty();
     let has_entry = |s: usize| state_has_block(doc, s, "entry");
     let has_hist = |s: usize| !kids(doc, s, "history").is_empty();
@@ -304,17 +334,29 @@ fn gen_c_decl_sm(doc: &Doc, cls: usize) -> Result<String, String> {
         out.push_str(&format!("static SM_HsmState SM_HSM_ROM {}_{};\n", name, sn));
     }
     out.push('\n');
-    out.push_str(&format!("static SM_StatePtr {}_TOP_initial_(SM_Hsm * const hsm) SM_HSM_RETT;\n", name));
+    out.push_str(&format!(
+        "static SM_StatePtr {}_TOP_initial_(SM_Hsm * const hsm) SM_HSM_RETT;\n",
+        name
+    ));
     for &s in &ctx.ordered {
         let sn = state_name(doc, s);
         if has_init(s) {
-            out.push_str(&format!("static SM_StatePtr {}_{}_init_(SM_Hsm * const hsm) SM_HSM_RETT;\n", name, sn));
+            out.push_str(&format!(
+                "static SM_StatePtr {}_{}_init_(SM_Hsm * const hsm) SM_HSM_RETT;\n",
+                name, sn
+            ));
         }
         if has_entry(s) {
-            out.push_str(&format!("static void {}_{}_entry_(SM_Hsm * const hsm) SM_HSM_RETT;\n", name, sn));
+            out.push_str(&format!(
+                "static void {}_{}_entry_(SM_Hsm * const hsm) SM_HSM_RETT;\n",
+                name, sn
+            ));
         }
         if has_exit(s) {
-            out.push_str(&format!("static void {}_{}_exit_(SM_Hsm * const hsm) SM_HSM_RETT;\n", name, sn));
+            out.push_str(&format!(
+                "static void {}_{}_exit_(SM_Hsm * const hsm) SM_HSM_RETT;\n",
+                name, sn
+            ));
         }
         out.push_str(&format!(
             "static SM_RetState {}_{}_(SM_Hsm * const hsm, {} const * const e) SM_HSM_RETT;\n",
@@ -358,14 +400,23 @@ fn push_guard(out: &mut String, head: &str, guard: &str, indent: &str) {
     out.push_str(&format!("{}) {{\n", indent));
 }
 
-fn push_return_target(out: &mut String, ctx: &ClassCtx, target: Option<&str>, via: Option<&str>, indent: &str) {
+fn push_return_target(
+    out: &mut String,
+    ctx: &ClassCtx,
+    target: Option<&str>,
+    via: Option<&str>,
+    indent: &str,
+) {
     match target {
         None => out.push_str(&format!("{}return _SM_HANDLED();\n", indent)),
         Some(t) => {
             if via == Some("history") {
                 out.push_str(&format!("{}return _SM_HIST(me->hist_{});\n", indent, t));
             } else {
-                out.push_str(&format!("{}return _SM_TRAN(&{}_{});\n", indent, ctx.name, t));
+                out.push_str(&format!(
+                    "{}return _SM_TRAN(&{}_{});\n",
+                    indent, ctx.name, t
+                ));
             }
         }
     }
@@ -461,8 +512,11 @@ fn push_prologue(out: &mut String, doc: &Doc, node: usize, indent: &str) {
 fn gen_c_def(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let name = &ctx.name;
-    let evt = c_evt_type(doc, ctx.sc, name);
-    let top_initial = kids(doc, ctx.sc, "initial")
+    let sc = ctx
+        .sc
+        .ok_or_else(|| format!("class {} has no statechart", name))?;
+    let evt = c_evt_type(doc, Some(sc), name);
+    let top_initial = kids(doc, sc, "initial")
         .into_iter()
         .next()
         .ok_or_else(|| format!("class {} has no top-level initial transition", name))?;
@@ -499,12 +553,18 @@ fn gen_c_def(doc: &Doc, cls: usize) -> Result<String, String> {
         } else {
             "(SM_ActionHandler)0".to_string()
         };
-        out.push_str(&format!("static SM_HsmState SM_HSM_ROM {}_{} = {{\n", name, sn));
+        out.push_str(&format!(
+            "static SM_HsmState SM_HSM_ROM {}_{} = {{\n",
+            name, sn
+        ));
         out.push_str(&format!("    {}, // super\n", sup));
         out.push_str(&format!("    {}, // init_\n", init));
         out.push_str(&format!("    {}, // entry_\n", entry));
         out.push_str(&format!("    {}, // exit_\n", exit));
-        out.push_str(&format!("    (SM_StateHandler)&{}_{}_ // handler\n", name, sn));
+        out.push_str(&format!(
+            "    (SM_StateHandler)&{}_{}_ // handler\n",
+            name, sn
+        ));
         out.push_str("};\n");
     }
     out.push('\n');
@@ -528,13 +588,26 @@ fn gen_c_def(doc: &Doc, cls: usize) -> Result<String, String> {
             let h = kids(doc, s, "history")[0];
             let target = attr(doc, h, "target")
                 .map(String::from)
-                .or_else(|| kids(doc, s, "initial").first().and_then(|&i| attr(doc, i, "target")).map(String::from))
-                .or_else(|| ctx.children.get(&s).and_then(|v| v.first()).map(|&c| state_name(doc, c)))
+                .or_else(|| {
+                    kids(doc, s, "initial")
+                        .first()
+                        .and_then(|&i| attr(doc, i, "target"))
+                        .map(String::from)
+                })
+                .or_else(|| {
+                    ctx.children
+                        .get(&s)
+                        .and_then(|v| v.first())
+                        .map(|&c| state_name(doc, c))
+                })
                 .unwrap_or_else(|| sn.clone());
             out.push_str(&format!("    me->hist_{} = &{}_{};\n", sn, name, target));
         }
     }
-    out.push_str(&format!("    return _SM_INIT(&{}_{});\n}}\n\n", name, top_target));
+    out.push_str(&format!(
+        "    return _SM_INIT(&{}_{});\n}}\n\n",
+        name, top_target
+    ));
 
     for &s in &ctx.ordered {
         let sn = state_name(doc, s);
@@ -594,7 +667,11 @@ fn gen_c_def(doc: &Doc, cls: usize) -> Result<String, String> {
         let mut catchalls: Vec<usize> = Vec::new();
         for t in kids(doc, s, "tran") {
             let trig = attr(doc, t, "trig").unwrap_or("");
-            let sigs: Vec<&str> = trig_list(trig).into_iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect();
+            let sigs: Vec<&str> = trig_list(trig)
+                .into_iter()
+                .map(|x| x.trim())
+                .filter(|x| !x.is_empty())
+                .collect();
             if sigs.contains(&xml::CATCH_ALL) {
                 catchalls.push(t);
                 continue;
@@ -624,8 +701,12 @@ fn gen_c_def(doc: &Doc, cls: usize) -> Result<String, String> {
 
 // ------------------------------------------------------------------ Rust --
 
-fn rust_evt_type(doc: &Doc, sc: usize, class_name: &str) -> String {
-    match attr(doc, sc, "evt").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+fn rust_evt_type(doc: &Doc, sc: Option<usize>, class_name: &str) -> String {
+    match sc
+        .and_then(|sc| attr(doc, sc, "evt"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(v) => v.to_string(),
         None => format!("{}Evt", class_name),
     }
@@ -727,7 +808,11 @@ fn emit_rust_branch_chain(out: &mut String, doc: &Doc, ctx: &ClassCtx, node: usi
         } else {
             let t = attr(doc, b, "target");
             let via = attr(doc, b, "via");
-            out.push_str(&format!("{}return {};\n", body_indent, rust_ret_expr(ctx, t, via)));
+            out.push_str(&format!(
+                "{}return {};\n",
+                body_indent,
+                rust_ret_expr(ctx, t, via)
+            ));
         }
     }
     out.push_str(&format!("{}}}\n", indent));
@@ -757,8 +842,11 @@ fn gen_rust_def_sm(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let name = &ctx.name;
     let cname = name;
-    let evt = rust_evt_type(doc, ctx.sc, name);
-    let top_initial = kids(doc, ctx.sc, "initial")
+    let sc = ctx
+        .sc
+        .ok_or_else(|| format!("class {} has no statechart", name))?;
+    let evt = rust_evt_type(doc, Some(sc), name);
+    let top_initial = kids(doc, sc, "initial")
         .into_iter()
         .next()
         .ok_or_else(|| format!("class {} has no top-level initial transition", name))?;
@@ -787,10 +875,23 @@ fn gen_rust_def_sm(doc: &Doc, cls: usize) -> Result<String, String> {
         let h = kids(doc, s, "history")[0];
         let target = attr(doc, h, "target")
             .map(String::from)
-            .or_else(|| kids(doc, s, "initial").first().and_then(|&i| attr(doc, i, "target")).map(String::from))
-            .or_else(|| ctx.children.get(&s).and_then(|v| v.first()).map(|&c| state_name(doc, c)))
+            .or_else(|| {
+                kids(doc, s, "initial")
+                    .first()
+                    .and_then(|&i| attr(doc, i, "target"))
+                    .map(String::from)
+            })
+            .or_else(|| {
+                ctx.children
+                    .get(&s)
+                    .and_then(|v| v.first())
+                    .map(|&c| state_name(doc, c))
+            })
             .unwrap_or_else(|| sn.clone());
-        out.push_str(&format!("        me.hist_{} = Some(&{}_{});\n", sn, name, target));
+        out.push_str(&format!(
+            "        me.hist_{} = Some(&{}_{});\n",
+            sn, name, target
+        ));
     }
     out.push_str(&format!("        &{}_{}\n    }}\n}}\n\n", name, top_target));
 
@@ -879,7 +980,11 @@ fn gen_rust_def_sm(doc: &Doc, cls: usize) -> Result<String, String> {
         let mut catchalls: Vec<usize> = Vec::new();
         for t in kids(doc, s, "tran") {
             let trig = attr(doc, t, "trig").unwrap_or("");
-            let sigs: Vec<&str> = trig_list(trig).into_iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect();
+            let sigs: Vec<&str> = trig_list(trig)
+                .into_iter()
+                .map(|x| x.trim())
+                .filter(|x| !x.is_empty())
+                .collect();
             if sigs.contains(&xml::CATCH_ALL) {
                 catchalls.push(t);
                 continue;

@@ -1,7 +1,9 @@
 //! Minimal AST-based editing ops for umodel-1 (canonical re-serialization).
 
-use crate::xml::{self, attr, kids, Doc, Node, Severity};
-use crate::{find_node_by_key, is_member, is_named, is_relation, node_key, ELEMENT_TAGS, MEMBER_TAGS};
+use crate::xml::{self, Doc, Node, Severity, attr, kids};
+use crate::{
+    ELEMENT_TAGS, MEMBER_TAGS, find_node_by_key, is_member, is_named, is_relation, node_key,
+};
 use std::collections::HashMap;
 
 fn parse(text: &str) -> Result<Doc, String> {
@@ -21,7 +23,9 @@ fn set_attr(doc: &mut Doc, node: usize, key: &str, value: &str) {
     if let Some((_, v)) = doc.nodes[node].attrs.iter_mut().find(|(k, _)| k == key) {
         *v = value.to_string();
     } else {
-        doc.nodes[node].attrs.push((key.to_string(), value.to_string()));
+        doc.nodes[node]
+            .attrs
+            .push((key.to_string(), value.to_string()));
     }
 }
 
@@ -208,7 +212,10 @@ pub fn set_element_note(text: &str, key: &str, note: &str) -> Result<String, Str
 
 pub fn set_interface_role(text: &str, key: &str, role: &str) -> Result<String, String> {
     if !matches!(role, "provides" | "requires") {
-        return Err(format!("interface role must be provides/requires (got {})", role));
+        return Err(format!(
+            "interface role must be provides/requires (got {})",
+            role
+        ));
     }
     let mut doc = parse(text)?;
     let node = find_node_by_key(&doc, key).ok_or_else(|| format!("no interface {}", key))?;
@@ -376,7 +383,8 @@ pub fn set_operation_code(text: &str, key: &str, code: &str) -> Result<String, S
 
 pub fn add_dependency(text: &str, from_key: &str, to_key: &str) -> Result<String, String> {
     let mut doc = parse(text)?;
-    let from = find_node_by_key(&doc, from_key).ok_or_else(|| format!("no element {}", from_key))?;
+    let from =
+        find_node_by_key(&doc, from_key).ok_or_else(|| format!("no element {}", from_key))?;
     if !is_named(&doc.nodes[from].tag) {
         return Err("dependency source must be a named element".into());
     }
@@ -405,7 +413,8 @@ pub fn add_dependency(text: &str, from_key: &str, to_key: &str) -> Result<String
 
 pub fn add_realize(text: &str, from_key: &str, to_key: &str) -> Result<String, String> {
     let mut doc = parse(text)?;
-    let from = find_node_by_key(&doc, from_key).ok_or_else(|| format!("no element {}", from_key))?;
+    let from =
+        find_node_by_key(&doc, from_key).ok_or_else(|| format!("no element {}", from_key))?;
     if !is_named(&doc.nodes[from].tag) {
         return Err("realize source must be a named element".into());
     }
@@ -458,8 +467,8 @@ pub fn set_relation_target(text: &str, key: &str, new_to: &str) -> Result<String
     let from_key = attr(&doc, node, "from")
         .and_then(|v| resolve_ref(&doc, v))
         .ok_or_else(|| "relation has unresolved from".to_string())?;
-    let target = find_node_by_key(&doc, new_to)
-        .ok_or_else(|| format!("no target element {}", new_to))?;
+    let target =
+        find_node_by_key(&doc, new_to).ok_or_else(|| format!("no target element {}", new_to))?;
     let target_tag = doc.nodes[target].tag.as_str();
     if !matches!(target_tag, "component" | "interface" | "subsystem") {
         return Err("relation target must be component/interface/subsystem".into());
@@ -501,17 +510,19 @@ pub fn delete_node(text: &str, key: &str) -> Result<String, String> {
         }
     }
     collect(&old_doc, node, &mut removed_keys);
-    let parent = doc.nodes[node].parent.ok_or_else(|| "no parent".to_string())?;
+    let parent = doc.nodes[node]
+        .parent
+        .ok_or_else(|| "no parent".to_string())?;
     doc.nodes[parent].children.retain(|&c| c != node);
-    // Remove dependencies that reference any deleted element.
+    // Remove relations that reference any deleted element.
     let root = doc.root;
-    let deps: Vec<usize> = doc.nodes[root]
+    let rels: Vec<usize> = doc.nodes[root]
         .children
         .iter()
         .copied()
-        .filter(|&c| doc.nodes[c].tag == "dependency")
+        .filter(|&c| is_relation(&doc.nodes[c].tag))
         .collect();
-    for d in deps {
+    for d in rels {
         let mut hits = false;
         for k in ["from", "to"] {
             if let Some(v) = attr(&old_doc, d, k) {
@@ -540,7 +551,9 @@ pub fn move_element(text: &str, key: &str, dir: i32) -> Result<String, String> {
     if is_relation(&tag) {
         return move_dependency(text, key, dir);
     }
-    let parent = doc.nodes[node].parent.ok_or_else(|| "no parent".to_string())?;
+    let parent = doc.nodes[node]
+        .parent
+        .ok_or_else(|| "no parent".to_string())?;
     let sib_tag = |t: &str| {
         if is_member(&tag) {
             is_member(t)
@@ -554,14 +567,25 @@ pub fn move_element(text: &str, key: &str, dir: i32) -> Result<String, String> {
         .copied()
         .filter(|&c| sib_tag(&doc.nodes[c].tag))
         .collect();
-    let pos = siblings.iter().position(|&c| c == node).ok_or("node not found")?;
+    let pos = siblings
+        .iter()
+        .position(|&c| c == node)
+        .ok_or("node not found")?;
     let next = pos as i32 + dir;
     if next < 0 || next as usize >= siblings.len() {
         return Err("no sibling to move with".into());
     }
     let other = siblings[next as usize];
-    let ia = doc.nodes[parent].children.iter().position(|&c| c == node).unwrap();
-    let ib = doc.nodes[parent].children.iter().position(|&c| c == other).unwrap();
+    let ia = doc.nodes[parent]
+        .children
+        .iter()
+        .position(|&c| c == node)
+        .unwrap();
+    let ib = doc.nodes[parent]
+        .children
+        .iter()
+        .position(|&c| c == other)
+        .unwrap();
     doc.nodes[parent].children.swap(ia, ib);
     let out = xml::write(&doc);
     validate(&out)
@@ -590,14 +614,25 @@ pub fn move_dependency(text: &str, key: &str, dir: i32) -> Result<String, String
                     == Some(from_key.as_str())
         })
         .collect();
-    let pos = siblings.iter().position(|&c| c == node).ok_or("dependency not found")?;
+    let pos = siblings
+        .iter()
+        .position(|&c| c == node)
+        .ok_or("dependency not found")?;
     let next = pos as i32 + dir;
     if next < 0 || next as usize >= siblings.len() {
         return Err("no sibling dependency to move with".into());
     }
     let other = siblings[next as usize];
-    let ia = doc.nodes[root].children.iter().position(|&c| c == node).unwrap();
-    let ib = doc.nodes[root].children.iter().position(|&c| c == other).unwrap();
+    let ia = doc.nodes[root]
+        .children
+        .iter()
+        .position(|&c| c == node)
+        .unwrap();
+    let ib = doc.nodes[root]
+        .children
+        .iter()
+        .position(|&c| c == other)
+        .unwrap();
     doc.nodes[root].children.swap(ia, ib);
     let out = xml::write(&doc);
     validate(&out)
@@ -655,12 +690,18 @@ mod tests {
 
     #[test]
     fn note_add_update_remove() {
-        let out = set_element_note(MODEL, "SmHub::Core::Workspace", "owns the single model").expect("add note");
+        let out = set_element_note(MODEL, "SmHub::Core::Workspace", "owns the single model")
+            .expect("add note");
         assert!(out.contains("<note><![CDATA["), "{}", out);
         assert!(out.contains("owns the single model"), "{}", out);
         assert!(crate::check(&out).iter().all(|p| p.sev != Severity::Error));
-        let out2 = set_element_note(&out, "SmHub::Core::Workspace", "updated note").expect("update note");
-        assert!(out2.contains("updated note") && !out2.contains("owns the single model"), "{}", out2);
+        let out2 =
+            set_element_note(&out, "SmHub::Core::Workspace", "updated note").expect("update note");
+        assert!(
+            out2.contains("updated note") && !out2.contains("owns the single model"),
+            "{}",
+            out2
+        );
         let out3 = set_element_note(&out2, "SmHub::Core::Workspace", "").expect("remove note");
         assert!(!out3.contains("<note>"), "{}", out3);
         assert_eq!(xml::write(&xml::parse(&out3).unwrap()), out3);
@@ -669,7 +710,11 @@ mod tests {
     #[test]
     fn interface_role_and_dependency_ops() {
         let out = set_interface_role(MODEL, "SmHub::Core::IFlow", "requires").expect("role");
-        assert!(out.contains(r#"<interface name="IFlow" role="requires"/>"#), "{}", out);
+        assert!(
+            out.contains(r#"<interface name="IFlow" role="requires"/>"#),
+            "{}",
+            out
+        );
         assert!(set_interface_role(MODEL, "SmHub::Core::IFlow", "bogus").is_err());
         let out2 = set_relation_label(MODEL, "dependency#0", "converted").expect("dep label");
         assert!(out2.contains(r#"label="converted""#), "{}", out2);
@@ -679,11 +724,22 @@ mod tests {
         assert!(out4.contains("dependency note"), "{}", out4);
         let out5 = set_element_note(&out4, "dependency#0", "").expect("dep note clear");
         assert!(!out5.contains("dependency note"), "{}", out5);
-        let out6 = add_realize(MODEL, "SmHub::Core::Workspace", "SmHub::Core::IFlow").expect("add realize");
-        assert!(out6.contains("<realize from=\"SmHub::Core::Workspace\""), "{}", out6);
+        let out6 = add_realize(MODEL, "SmHub::Core::Workspace", "SmHub::Core::IFlow")
+            .expect("add realize");
+        assert!(
+            out6.contains("<realize from=\"SmHub::Core::Workspace\""),
+            "{}",
+            out6
+        );
         assert!(crate::check(&out6).iter().all(|p| p.sev != Severity::Error));
         let out7 = set_relation_kind(&out6, "realize#0", "dependency").expect("kind switch");
-        assert!(out7.contains("<dependency from=\"SmHub::Core::Workspace\" to=\"SmHub::Core::IFlow\"/>"), "{}", out7);
+        assert!(
+            out7.contains(
+                "<dependency from=\"SmHub::Core::Workspace\" to=\"SmHub::Core::IFlow\"/>"
+            ),
+            "{}",
+            out7
+        );
         assert!(crate::check(&out7).iter().all(|p| p.sev != Severity::Error));
         let doc7 = xml::parse(&out7).unwrap();
         let added = (0..doc7.nodes.len())
@@ -691,10 +747,12 @@ mod tests {
             .find(|&i| doc7.nodes[i].tag == "dependency")
             .unwrap();
         let added_key = node_key(&doc7, added);
-        let out8 = set_relation_target(&out7, &added_key, "SmHub::Views::HsmView")
-            .expect("retarget");
+        let out8 =
+            set_relation_target(&out7, &added_key, "SmHub::Views::HsmView").expect("retarget");
         assert!(
-            out8.contains("<dependency from=\"SmHub::Core::Workspace\" to=\"SmHub::Views::HsmView\"/>"),
+            out8.contains(
+                "<dependency from=\"SmHub::Core::Workspace\" to=\"SmHub::Views::HsmView\"/>"
+            ),
             "{}",
             out8
         );
@@ -702,21 +760,84 @@ mod tests {
     }
 
     #[test]
+    fn empty_model_add_package_interface_member_and_delete() {
+        let empty = xml::write(
+            &xml::parse(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<umodel format=\"umodel-1\"/>\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            empty,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<umodel format=\"umodel-1\"/>\n"
+        );
+        let out = add_element(&empty, None, "package", "Core").expect("add package");
+        assert!(out.contains(r#"<package name="Core"/>"#), "{}", out);
+        let out = add_element(&out, Some("Core"), "interface", "IDoc").expect("add interface");
+        let out = add_member(&out, "Core::IDoc", "attribute", "path", "String").expect("add attr");
+        let out = add_member(&out, "Core::IDoc", "operation", "open", "bool").expect("add op");
+        assert!(
+            out.contains(r#"<attribute name="path" type="String"/>"#),
+            "{}",
+            out
+        );
+        assert!(
+            out.contains(r#"<operation name="open" type="bool"/>"#),
+            "{}",
+            out
+        );
+        assert!(crate::check(&out).iter().all(|p| p.sev != Severity::Error));
+        let out = add_element(&out, Some("Core"), "component", "Store").expect("add component");
+        let out = add_realize(&out, "Core::Store", "Core::IDoc").expect("add realize");
+        let deleted = delete_node(&out, "Core::IDoc::attribute:path").expect("delete attr");
+        assert!(!deleted.contains(r#"name="path""#), "{}", deleted);
+        let deleted = delete_node(&deleted, "Core::IDoc").expect("delete interface");
+        assert!(!deleted.contains("<realize"), "{}", deleted);
+        let deleted = delete_node(&deleted, "Core").expect("delete package");
+        assert_eq!(
+            xml::parse(&deleted).unwrap().nodes.len(),
+            1,
+            "empty umodel stays valid: {}",
+            deleted
+        );
+        assert!(
+            crate::check(&deleted)
+                .iter()
+                .all(|p| p.sev != Severity::Error)
+        );
+    }
+
+    #[test]
     fn add_member_dependency_delete_move_ops() {
-        let out = add_member(MODEL, "SmHub::Core::IFlow", "attribute", "len", "u32").expect("add attr");
-        assert!(out.contains(r#"<attribute name="len" type="u32"/>"#), "{}", out);
+        let out =
+            add_member(MODEL, "SmHub::Core::IFlow", "attribute", "len", "u32").expect("add attr");
+        assert!(
+            out.contains(r#"<attribute name="len" type="u32"/>"#),
+            "{}",
+            out
+        );
         let out = add_member(&out, "SmHub::Core::IFlow", "operation", "run", "").expect("add op");
         assert!(out.contains(r#"<operation name="run"/>"#), "{}", out);
-        let out = set_operation_code(&out, "SmHub::Core::IFlow::operation:run", "return;").expect("op code");
+        let out = set_operation_code(&out, "SmHub::Core::IFlow::operation:run", "return;")
+            .expect("op code");
         assert!(out.contains("return;"), "{}", out);
-        let out = set_member_type(&out, "SmHub::Core::IFlow::attribute:len", "usize").expect("member type");
+        let out = set_member_type(&out, "SmHub::Core::IFlow::attribute:len", "usize")
+            .expect("member type");
         assert!(out.contains(r#"type="usize""#), "{}", out);
-        let out = set_member_type(&out, "SmHub::Core::IFlow::attribute:len", "").expect("clear type");
+        let out =
+            set_member_type(&out, "SmHub::Core::IFlow::attribute:len", "").expect("clear type");
         assert!(out.contains(r#"<attribute name="len"/>"#), "{}", out);
-        let renamed = rename_element(&out, "SmHub::Core::IFlow::attribute:len", "len [usize]").expect("weird member name");
-        assert!(renamed.contains(r#"<attribute name="len [usize]"/>"#), "{}", renamed);
-        let out = add_member(&renamed, "SmHub::Core::IFlow", "attribute", "cap", "u32").expect("add attr2");
-        let moved = move_element(&out, "SmHub::Core::IFlow::attribute:cap", -1).expect("move member");
+        let renamed = rename_element(&out, "SmHub::Core::IFlow::attribute:len", "len [usize]")
+            .expect("weird member name");
+        assert!(
+            renamed.contains(r#"<attribute name="len [usize]"/>"#),
+            "{}",
+            renamed
+        );
+        let out = add_member(&renamed, "SmHub::Core::IFlow", "attribute", "cap", "u32")
+            .expect("add attr2");
+        let moved =
+            move_element(&out, "SmHub::Core::IFlow::attribute:cap", -1).expect("move member");
         let doc = xml::parse(&moved).expect("parse");
         let iface = find_node_by_key(&doc, "SmHub::Core::IFlow").unwrap();
         let names: Vec<&str> = kids(&doc, iface, "attribute")
@@ -728,14 +849,24 @@ mod tests {
             .or_else(|_| add_dependency(&moved, "SmHub::Core::Workspace", "SmHub::Core::IFlow"))
             .expect("add dep");
         // Delete an element removes dependencies referencing it.
-        let with_dep = add_dependency(&moved, "SmHub::Core::Workspace", "SmHub::Core::IFlow").expect("dep");
+        let with_dep =
+            add_dependency(&moved, "SmHub::Core::Workspace", "SmHub::Core::IFlow").expect("dep");
         let deleted = delete_node(&with_dep, "SmHub::Core::Workspace").expect("delete");
         assert!(!deleted.contains(r#"name="Workspace""#), "{}", deleted);
-        assert!(crate::check(&deleted).iter().all(|p| p.sev != Severity::Error));
+        assert!(
+            crate::check(&deleted)
+                .iter()
+                .all(|p| p.sev != Severity::Error)
+        );
         // Move dependency up/down among same source's dependencies.
-        let dep2 = add_dependency(&with_dep, "SmHub::Core::Workspace", "SmHub::Views::HsmView").expect("dep2");
+        let dep2 = add_dependency(&with_dep, "SmHub::Core::Workspace", "SmHub::Views::HsmView")
+            .expect("dep2");
         let moved_dep = move_dependency(&dep2, "dependency#2", -1).expect("move dep");
-        assert!(crate::check(&moved_dep).iter().all(|p| p.sev != Severity::Error));
+        assert!(
+            crate::check(&moved_dep)
+                .iter()
+                .all(|p| p.sev != Severity::Error)
+        );
         let _ = out2;
     }
 }

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+
+<package name="AOs">
+
+<class name="Nice">
+
+    <attribute name="asdfsadf" type="bool" visibility="private"/>
+
+<statechart>
+    <initial target="idle"/>
+
+<state name="idle"/>
+</statechart>
+</class>
+</package>
+
+<package name="SMs"/>
+
+</model>

@@ -126,11 +126,7 @@ impl WindowSpace {
         cx.notify();
     }
 
-    pub fn reset_for_document(
-        &mut self,
-        sms: &[(String, String)],
-        cx: &mut Context<Self>,
-    ) {
+    pub fn reset_for_document(&mut self, sms: &[(String, String)], cx: &mut Context<Self>) {
         self.windows.clear();
         self.sm_views.clear();
         self.file_views.clear();
@@ -144,13 +140,9 @@ impl WindowSpace {
             let view = cx.new(|_| HsmDiagramPane::new());
             let sub = cx.subscribe(&view, |_this, _, event: &HsmEvent, cx| match event {
                 HsmEvent::Select(key) => cx.emit(WindowSpaceEvent::Select(key.clone())),
-                HsmEvent::ToggleFold(key) => {
-                    cx.emit(WindowSpaceEvent::ToggleFold(key.clone()))
-                }
+                HsmEvent::ToggleFold(key) => cx.emit(WindowSpaceEvent::ToggleFold(key.clone())),
                 HsmEvent::Delete(key) => cx.emit(WindowSpaceEvent::Delete(key.clone())),
-                HsmEvent::AddTopState(key) => {
-                    cx.emit(WindowSpaceEvent::AddTopState(key.clone()))
-                }
+                HsmEvent::AddTopState(key) => cx.emit(WindowSpaceEvent::AddTopState(key.clone())),
                 HsmEvent::SetTopInitial { key, target } => {
                     cx.emit(WindowSpaceEvent::SetTopInitial {
                         key: key.clone(),
@@ -181,13 +173,9 @@ impl WindowSpace {
             let view = cx.new(|_| HsmDiagramPane::new());
             let sub = cx.subscribe(&view, |_this, _, event: &HsmEvent, cx| match event {
                 HsmEvent::Select(key) => cx.emit(WindowSpaceEvent::Select(key.clone())),
-                HsmEvent::ToggleFold(key) => {
-                    cx.emit(WindowSpaceEvent::ToggleFold(key.clone()))
-                }
+                HsmEvent::ToggleFold(key) => cx.emit(WindowSpaceEvent::ToggleFold(key.clone())),
                 HsmEvent::Delete(key) => cx.emit(WindowSpaceEvent::Delete(key.clone())),
-                HsmEvent::AddTopState(key) => {
-                    cx.emit(WindowSpaceEvent::AddTopState(key.clone()))
-                }
+                HsmEvent::AddTopState(key) => cx.emit(WindowSpaceEvent::AddTopState(key.clone())),
                 HsmEvent::SetTopInitial { key, target } => {
                     cx.emit(WindowSpaceEvent::SetTopInitial {
                         key: key.clone(),
@@ -371,6 +359,29 @@ impl WindowSpace {
         cx.notify();
     }
 
+    pub fn remove_sm_view(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.sm_views.remove(id).is_none() {
+            return;
+        }
+        let win_id = format!("sm:{}", id);
+        self.windows.retain(|w| w.id != win_id);
+        if self.focused.as_deref() == Some(win_id.as_str()) {
+            self.focused = self.windows.last().map(|w| w.id.clone());
+        }
+        if self.drag.as_ref().map(|d| d.id == win_id).unwrap_or(false) {
+            self.drag = None;
+        }
+        if self
+            .resize
+            .as_ref()
+            .map(|r| r.id == win_id)
+            .unwrap_or(false)
+        {
+            self.resize = None;
+        }
+        cx.notify();
+    }
+
     pub fn close_window(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
             return;
@@ -433,7 +444,11 @@ impl WindowSpace {
 
                 if resize.edges.top {
                     let bottom = resize.start_y + resize.start_h;
-                    let max_h = if ch > 0.0 { bottom.max(MIN_H) } else { f32::MAX };
+                    let max_h = if ch > 0.0 {
+                        bottom.max(MIN_H)
+                    } else {
+                        f32::MAX
+                    };
                     let h = (resize.start_h - dh).clamp(MIN_H, max_h);
                     win.h = h;
                     win.y = bottom - h;
@@ -683,11 +698,9 @@ impl Render for WindowSpace {
                 })
                 .overflow_hidden()
                 .occlude()
-                .capture_any_mouse_down(cx.listener(
-                    move |this, _: &MouseDownEvent, _, cx| {
-                        this.on_window_mouse_down(&body_focus_id, cx);
-                    },
-                ))
+                .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    this.on_window_mouse_down(&body_focus_id, cx);
+                }))
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                     this.on_pointer_move(ev, cx);
                 }))
@@ -708,7 +721,10 @@ impl Render for WindowSpace {
                     cx,
                     &w.id,
                     "left",
-                    ResizeEdges { left: true, ..Default::default() },
+                    ResizeEdges {
+                        left: true,
+                        ..Default::default()
+                    },
                     CursorStyle::ResizeLeftRight,
                     Some(0.0),
                     None,
@@ -726,7 +742,10 @@ impl Render for WindowSpace {
                     cx,
                     &w.id,
                     "right",
-                    ResizeEdges { right: true, ..Default::default() },
+                    ResizeEdges {
+                        right: true,
+                        ..Default::default()
+                    },
                     CursorStyle::ResizeLeftRight,
                     None,
                     Some(0.0),
@@ -744,7 +763,10 @@ impl Render for WindowSpace {
                     cx,
                     &w.id,
                     "top",
-                    ResizeEdges { top: true, ..Default::default() },
+                    ResizeEdges {
+                        top: true,
+                        ..Default::default()
+                    },
                     CursorStyle::ResizeUpDown,
                     Some(14.0),
                     None,
@@ -762,7 +784,10 @@ impl Render for WindowSpace {
                     cx,
                     &w.id,
                     "bottom",
-                    ResizeEdges { bottom: true, ..Default::default() },
+                    ResizeEdges {
+                        bottom: true,
+                        ..Default::default()
+                    },
                     CursorStyle::ResizeUpDown,
                     Some(14.0),
                     None,
@@ -780,7 +805,11 @@ impl Render for WindowSpace {
                     cx,
                     &w.id,
                     "tl",
-                    ResizeEdges { left: true, top: true, ..Default::default() },
+                    ResizeEdges {
+                        left: true,
+                        top: true,
+                        ..Default::default()
+                    },
                     CursorStyle::ResizeUpLeftDownRight,
                     Some(0.0),
                     None,
@@ -798,7 +827,11 @@ impl Render for WindowSpace {
                     cx,
                     &w.id,
                     "tr",
-                    ResizeEdges { right: true, top: true, ..Default::default() },
+                    ResizeEdges {
+                        right: true,
+                        top: true,
+                        ..Default::default()
+                    },
                     CursorStyle::ResizeUpRightDownLeft,
                     None,
                     Some(0.0),
@@ -816,7 +849,11 @@ impl Render for WindowSpace {
                     cx,
                     &w.id,
                     "bl",
-                    ResizeEdges { left: true, bottom: true, ..Default::default() },
+                    ResizeEdges {
+                        left: true,
+                        bottom: true,
+                        ..Default::default()
+                    },
                     CursorStyle::ResizeUpRightDownLeft,
                     Some(0.0),
                     None,
@@ -834,7 +871,11 @@ impl Render for WindowSpace {
                     cx,
                     &w.id,
                     "br",
-                    ResizeEdges { right: true, bottom: true, ..Default::default() },
+                    ResizeEdges {
+                        right: true,
+                        bottom: true,
+                        ..Default::default()
+                    },
                     CursorStyle::ResizeUpLeftDownRight,
                     None,
                     Some(0.0),
