@@ -184,10 +184,10 @@ impl DocumentSession {
     }
 
     pub fn render_snapshot(&self, key: &str) -> Option<RenderSnapshot> {
-        let target = self.render_targets.get(key)?;
         let fallback = self.rendered.get(key).cloned().unwrap_or_default();
         match self.parsed.as_ref() {
             Some(ParsedModel::QModel(doc)) => {
+                let target = self.render_targets.get(key)?;
                 let resolved = match (target.class_node, target.statechart_node) {
                     (Some(class_node), Some(statechart_node)) => {
                         Some((class_node, statechart_node))
@@ -214,10 +214,29 @@ impl DocumentSession {
             }
             Some(ParsedModel::UModel(doc)) => Some(RenderSnapshot::UModelLayout {
                 doc: doc.clone(),
-                selected_key: target.layout_key.clone(),
+                selected_key: self
+                    .render_targets
+                    .get(key)
+                    .map(|target| target.layout_key.clone())
+                    .unwrap_or_else(|| key.to_string()),
                 fallback,
             }),
             None => Some(RenderSnapshot::Text { text: fallback }),
+        }
+    }
+
+    /// A valid umodel represents the whole project model, so opening it opens
+    /// the render window immediately. The first outline node gives the render
+    /// window a stable target; an empty umodel uses the document-level key.
+    pub fn initial_render_key(&self) -> Option<String> {
+        match self.parsed.as_ref()? {
+            ParsedModel::UModel(_) => Some(
+                self.outline
+                    .first()
+                    .map(|node| node.key.clone())
+                    .unwrap_or_else(|| "umodel".to_string()),
+            ),
+            ParsedModel::QModel(_) => None,
         }
     }
 
@@ -225,9 +244,9 @@ impl DocumentSession {
     /// for qmodel HSM views, or the model file name for umodel views. It does
     /// not vary with the selected sub-node inside that subject.
     pub fn render_title(&self, key: &str) -> Option<String> {
-        let target = self.render_targets.get(key)?;
         match self.parsed.as_ref() {
             Some(ParsedModel::QModel(doc)) => {
+                let target = self.render_targets.get(key)?;
                 let class_node = target
                     .class_node
                     .or_else(|| {
@@ -1206,6 +1225,7 @@ mod tests {
         let outline = session.outline();
         assert_eq!(outline[0].label, "App");
         assert_eq!(outline[0].meta, "package");
+        assert_eq!(session.initial_render_key(), Some(outline[0].key.clone()));
         let children: Vec<_> = outline[0]
             .children
             .iter()

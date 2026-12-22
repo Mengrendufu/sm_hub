@@ -171,9 +171,25 @@ impl RootView {
         let manager = self.window_manager.clone();
         cx.spawn(async move |_this, cx| match result.await {
             Ok(Some(path)) => {
-                let opened = session.update(cx, |session, cx| session.open(path, cx));
+                let (opened, initial) = session.update(cx, |session, cx| {
+                    let opened = session.open(path, cx);
+                    let initial = opened.as_ref().ok().and_then(|_| {
+                        session.initial_render_key().map(|key| {
+                            let title = session
+                                .render_title(&key)
+                                .unwrap_or_else(|| "model".to_string());
+                            (key, title)
+                        })
+                    });
+                    (opened, initial)
+                });
                 if opened.is_ok() {
                     let _ = manager.update(cx, |manager, cx| manager.clear_windows(cx));
+                    if let Some((key, title)) = initial {
+                        let _ = manager.update(cx, |manager, cx| {
+                            manager.open_render(key, title, (520.0, 420.0), cx);
+                        });
+                    }
                 }
             }
             Ok(None) => {}
@@ -192,8 +208,21 @@ impl RootView {
         let manager = self.window_manager.clone();
         cx.spawn(async move |_this, cx| match result.await {
             Ok(Some(path)) => {
-                let _ = session.update(cx, |session, cx| session.new_at(path, cx));
+                let initial = session.update(cx, |session, cx| {
+                    session.new_at(path, cx);
+                    session.initial_render_key().map(|key| {
+                        let title = session
+                            .render_title(&key)
+                            .unwrap_or_else(|| "model".to_string());
+                        (key, title)
+                    })
+                });
                 let _ = manager.update(cx, |manager, cx| manager.clear_windows(cx));
+                if let Some((key, title)) = initial {
+                    let _ = manager.update(cx, |manager, cx| {
+                        manager.open_render(key, title, (520.0, 420.0), cx);
+                    });
+                }
             }
             Ok(None) => {}
             Err(error) => {

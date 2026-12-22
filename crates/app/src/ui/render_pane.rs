@@ -19,6 +19,45 @@ use crate::ui::render_common::{
 };
 use crate::ui::render_focus::RenderFocus;
 
+fn dim_color_at(color: Rgba, dimmed: bool, opacity: f32) -> Rgba {
+    if dimmed {
+        color.opacity(opacity)
+    } else {
+        color
+    }
+}
+
+fn q_row_dim_opacity(kind: QRowKind) -> f32 {
+    match kind {
+        QRowKind::Tran | QRowKind::Initial | QRowKind::History | QRowKind::Branch => DIM_TRANSITION,
+        QRowKind::Entry | QRowKind::Exit => DIM_ENTRY_EXIT,
+        _ => DIM_STRUCTURE,
+    }
+}
+
+fn q_row_hoverable(kind: QRowKind) -> bool {
+    matches!(
+        kind,
+        QRowKind::State
+            | QRowKind::Entry
+            | QRowKind::Exit
+            | QRowKind::Initial
+            | QRowKind::History
+            | QRowKind::Tran
+            | QRowKind::Branch
+    )
+}
+
+fn u_row_dim_opacity(kind: URowKind) -> f32 {
+    if kind.is_relation() {
+        DIM_TRANSITION
+    } else if kind.is_member() {
+        DIM_ENTRY_EXIT
+    } else {
+        DIM_STRUCTURE
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderEvent {
     Select { key: String },
@@ -249,7 +288,11 @@ fn paint_qmodel(
         let Some(pr) = r.tparent_row else { continue };
         let x = r.x - INDENT + 4.0;
         let y0 = rows[pr].y + 7.0;
-        let color = if r.selected { focus } else { red };
+        let color = dim_color_at(
+            if r.selected { focus } else { red },
+            r.dimmed,
+            DIM_STRUCTURE,
+        );
         let w = guide_width(r.selected);
         polyline_stroke(window, o, &[(x, y0), (x, r.y), (r.x - 3.0, r.y)], w, color);
     }
@@ -362,8 +405,12 @@ fn paint_qmodel(
             let r = &rows[l.row];
             let dir = if l.target_y > l.row_y { 1.0 } else { -1.0 };
             let start_x = r.label_end + 6.0;
-            let color = if r.selected { focus } else { blue };
-            let metrics = link_metrics(r.selected);
+            let color = dim_color_at(
+                if l.focused { focus } else { blue },
+                l.dimmed,
+                DIM_TRANSITION,
+            );
+            let metrics = link_metrics(l.focused);
             let w = metrics.line_width;
             let ah = metrics.arrow_half_width;
             let alen = metrics.arrow_length;
@@ -404,7 +451,11 @@ fn paint_qmodel(
     }
 
     for d in dots {
-        let color = if d.selected { focus } else { blue };
+        let color = dim_color_at(
+            if d.selected { focus } else { blue },
+            d.dimmed,
+            DIM_TRANSITION,
+        );
         circle_paint(
             window,
             o,
@@ -509,7 +560,11 @@ fn paint_umodel(
         let Some(pr) = r.parent_row else { continue };
         let x = r.x - INDENT + 4.0;
         let y0 = rows[pr].y + 7.0;
-        let color = if r.selected { focus } else { guide };
+        let color = dim_color_at(
+            if r.selected { focus } else { guide },
+            r.dimmed,
+            DIM_STRUCTURE,
+        );
         let w = guide_width(r.selected);
         polyline_stroke(window, o, &[(x, y0), (x, r.y), (r.x - 3.0, r.y)], w, color);
     }
@@ -1101,6 +1156,17 @@ fn q_model_inner(
                 cx.stop_propagation();
             }),
         );
+        if hoverable {
+            hit = hit.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.enter_hovered(hover_token, hover_key.clone(), cx);
+                } else {
+                    this.leave_hovered(hover_token, cx);
+                }
+            }));
+        }
+        inner =
+            inner.child(hit.context_menu(move |menu, _, _| element_menu::build(menu, menu_kind)));
     }
     for (i, l) in links.iter().enumerate() {
         let key = l.row_key.clone();
