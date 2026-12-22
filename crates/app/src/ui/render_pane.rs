@@ -743,6 +743,8 @@ fn q_layout_rows(
     doc: &qxml::Doc,
     layout: &QLayout,
     selected_key: &str,
+    selected_focus_key: Option<&str>,
+    hover_focus_key: Option<&str>,
     window: &Window,
 ) -> (
     Vec<QRowVis>,
@@ -867,7 +869,18 @@ fn q_layout_rows(
             }
         }
     }
-    apply_qmodel_focus(doc, &mut rows, &mut links, &mut dots, selected_row);
+    let selected_focus_row =
+        selected_focus_key.and_then(|key| rows.iter().position(|row| row.key == key));
+    let hover_focus_row =
+        hover_focus_key.and_then(|key| rows.iter().position(|row| row.key == key));
+    apply_qmodel_focus(
+        doc,
+        &mut rows,
+        &mut links,
+        &mut dots,
+        selected_focus_row,
+        hover_focus_row,
+    );
     (rows, links, dots, content_w, content_h, selected_row)
 }
 
@@ -881,17 +894,88 @@ fn q_direct_parent(doc: &qxml::Doc, rows: &[QRowVis], idx: usize) -> Option<usiz
         .position(|candidate| candidate.node == xml_parent)
 }
 
+#[derive(Default)]
+struct FocusScope {
+    all: bool,
+    rows: HashSet<usize>,
+    links: HashSet<usize>,
+}
+
+fn q_focus_scope(
+    doc: &qxml::Doc,
+    rows: &[QRowVis],
+    links: &[QLinkVis],
+    focus_row: usize,
+) -> FocusScope {
+    let mut scope = FocusScope::default();
+    if rows[focus_row].kind == QRowKind::Statechart {
+        scope.all = true;
+        return scope;
+    }
+    scope.rows.insert(focus_row);
+    let selected_kind = rows[focus_row].kind;
+    let focus_target = if matches!(selected_kind, QRowKind::Entry | QRowKind::Exit) {
+        q_direct_parent(doc, rows, focus_row).unwrap_or(focus_row)
+    } else {
+        focus_row
+    };
+    if focus_target != focus_row {
+        scope.rows.insert(focus_target);
+    }
+    let focus_kind = rows[focus_target].kind;
+    if matches!(
+        focus_kind,
+        QRowKind::Tran | QRowKind::Initial | QRowKind::History | QRowKind::Branch
+    ) {
+        for (i, link) in links.iter().enumerate() {
+            let incident = link.row == focus_target
+                || link.target_row == focus_target
+                || link.source_row == Some(focus_target);
+            if incident {
+                scope.links.insert(i);
+                scope.rows.insert(link.row);
+                scope.rows.insert(link.target_row);
+                if let Some(source) = link.source_row {
+                    scope.rows.insert(source);
+                }
+            }
+        }
+    } else {
+        // Highlight the focused hierarchy node and all its immediate child
+        // rows (without recursing), plus transition links owned by those
+        // immediate children regardless of their element kind.
+        let level_one: HashSet<usize> = (0..rows.len())
+            .filter(|&i| i != focus_target && q_direct_parent(doc, rows, i) == Some(focus_target))
+            .collect();
+        scope.rows.extend(level_one.iter().copied());
+        // Only lines owned by a direct child row are part of this level.
+        // A child state's initial/transition rows are one level deeper and
+        // must stay dimmed when its parent state is focused.
+        for (i, link) in links.iter().enumerate() {
+            if level_one.contains(&link.row) {
+                scope.links.insert(i);
+            }
+        }
+    }
+    scope
+}
+
 fn apply_qmodel_focus(
     doc: &qxml::Doc,
     rows: &mut [QRowVis],
     links: &mut [QLinkVis],
     dots: &mut [DotVis],
-    selected_row: Option<usize>,
+    selected_focus_row: Option<usize>,
+    hover_focus_row: Option<usize>,
 ) {
-    let Some(selected) = selected_row else {
-        return;
-    };
-    if rows[selected].kind == QRowKind::Statechart {
+    let scopes: Vec<FocusScope> = [selected_focus_row, hover_focus_row]
+        .into_iter()
+        .flatten()
+        .filter(|&row| row < rows.len())
+        .map(|row| q_focus_scope(doc, rows, links, row))
+        .collect();
+
+    if scopes.is_empty() || scopes.iter().any(|scope| scope.all) {
         for row in rows {
             row.dimmed = false;
         }
@@ -905,56 +989,14 @@ fn apply_qmodel_focus(
         }
         return;
     }
+
     let mut focus_rows = HashSet::new();
     let mut focus_links = HashSet::new();
-    focus_rows.insert(selected);
-    let selected_kind = rows[selected].kind;
-    let focus_target = if matches!(selected_kind, QRowKind::Entry | QRowKind::Exit) {
-        q_direct_parent(doc, rows, selected).unwrap_or(selected)
-    } else {
-        selected
-    };
-    if focus_target != selected {
-        focus_rows.insert(focus_target);
+    for scope in scopes {
+        focus_rows.extend(scope.rows);
+        focus_links.extend(scope.links);
     }
-    let focus_kind = rows[focus_target].kind;
-    if matches!(
-        focus_kind,
-        QRowKind::Tran | QRowKind::Initial | QRowKind::History | QRowKind::Branch
-    ) {
-        for (i, link) in links.iter().enumerate() {
-            let incident = link.row == focus_target
-                || link.target_row == focus_target
-                || link.source_row == Some(focus_target);
-            if incident {
-                focus_links.insert(i);
-                focus_rows.insert(link.row);
-                focus_rows.insert(link.target_row);
-                if let Some(source) = link.source_row {
-                    focus_rows.insert(source);
-                }
-            }
-        }
-    } else {
-        // Highlight the selected hierarchy node and all its immediate child
-        // rows (without recursing), plus transition links owned by those
-        // immediate children regardless of their element kind.
-        let level_one: HashSet<usize> = (0..rows.len())
-            .filter(|&i| i != focus_target && q_direct_parent(doc, rows, i) == Some(focus_target))
-            .collect();
-        focus_rows.extend(level_one.iter().copied());
-        for (i, link) in links.iter().enumerate() {
-            let link_owner = link
-                .source_row
-                .or_else(|| q_direct_parent(doc, rows, link.row));
-            if level_one.contains(&link.row)
-                || link_owner
-                    .is_some_and(|owner| owner == focus_target || level_one.contains(&owner))
-            {
-                focus_links.insert(i);
-            }
-        }
-    }
+
     let mut focus_nets = HashSet::new();
     for (i, link) in links.iter_mut().enumerate() {
         link.focused = focus_links.contains(&i);
@@ -1212,6 +1254,8 @@ fn q_model_inner(
 fn u_layout_rows(
     layout: &ULayout,
     selected_key: &str,
+    selected_focus_key: Option<&str>,
+    hover_focus_key: Option<&str>,
     window: &Window,
 ) -> (Vec<URowVis>, Vec<ULinkVis>, f32, f32, Option<usize>) {
     let mut rows = Vec::new();
@@ -1271,19 +1315,75 @@ fn u_layout_rows(
             dimmed: false,
         });
     }
-    apply_umodel_focus(&mut rows, &mut links, selected_row);
+    let selected_focus_row =
+        selected_focus_key.and_then(|key| rows.iter().position(|row| row.key == key));
+    let hover_focus_row =
+        hover_focus_key.and_then(|key| rows.iter().position(|row| row.key == key));
+    apply_umodel_focus(&mut rows, &mut links, selected_focus_row, hover_focus_row);
     (rows, links, content_w, content_h, selected_row)
 }
 
-fn apply_umodel_focus(rows: &mut [URowVis], links: &mut [ULinkVis], selected_row: Option<usize>) {
-    let Some(selected) = selected_row else {
-        return;
-    };
-    let selected_kind = rows[selected].kind;
-    if rows[selected].parent_row.is_none()
+fn u_focus_scope(rows: &[URowVis], links: &[ULinkVis], focus_row: usize) -> FocusScope {
+    let mut scope = FocusScope::default();
+    let selected_kind = rows[focus_row].kind;
+    if rows[focus_row].parent_row.is_none()
         && !selected_kind.is_relation()
         && !selected_kind.is_member()
     {
+        scope.all = true;
+        return scope;
+    }
+    scope.rows.insert(focus_row);
+    if selected_kind.is_relation() {
+        for (i, link) in links.iter().enumerate() {
+            let source_element = rows[link.source_row].parent_row;
+            let incident = link.source_row == focus_row
+                || source_element == Some(focus_row)
+                || link.target_row == focus_row;
+            if incident {
+                scope.links.insert(i);
+                scope.rows.insert(link.source_row);
+                scope.rows.insert(link.target_row);
+                if let Some(source_element) = source_element {
+                    scope.rows.insert(source_element);
+                }
+            }
+        }
+    } else {
+        // Highlight the focused element and its immediate child rows. A
+        // relation row is a child of its source element, so only direct child
+        // relation rows are in this level; relations under child elements are
+        // one level deeper and stay dimmed.
+        let level_one: HashSet<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|&(i, row)| i != focus_row && row.parent_row == Some(focus_row))
+            .map(|(i, _)| i)
+            .collect();
+        scope.rows.extend(level_one.iter().copied());
+        for (i, link) in links.iter().enumerate() {
+            if level_one.contains(&link.source_row) {
+                scope.links.insert(i);
+            }
+        }
+    }
+    scope
+}
+
+fn apply_umodel_focus(
+    rows: &mut [URowVis],
+    links: &mut [ULinkVis],
+    selected_focus_row: Option<usize>,
+    hover_focus_row: Option<usize>,
+) {
+    let scopes: Vec<FocusScope> = [selected_focus_row, hover_focus_row]
+        .into_iter()
+        .flatten()
+        .filter(|&row| row < rows.len())
+        .map(|row| u_focus_scope(rows, links, row))
+        .collect();
+
+    if scopes.is_empty() || scopes.iter().any(|scope| scope.all) {
         for row in rows {
             row.dimmed = false;
         }
@@ -1293,45 +1393,14 @@ fn apply_umodel_focus(rows: &mut [URowVis], links: &mut [ULinkVis], selected_row
         }
         return;
     }
+
     let mut focus_rows = HashSet::new();
     let mut focus_links = HashSet::new();
-    focus_rows.insert(selected);
-    if selected_kind.is_relation() {
-        for (i, link) in links.iter().enumerate() {
-            let source_element = rows[link.source_row].parent_row;
-            let incident = link.source_row == selected
-                || source_element == Some(selected)
-                || link.target_row == selected;
-            if incident {
-                focus_links.insert(i);
-                focus_rows.insert(link.source_row);
-                focus_rows.insert(link.target_row);
-                if let Some(source_element) = source_element {
-                    focus_rows.insert(source_element);
-                }
-            }
-        }
-    } else {
-        // Highlight the selected element and its immediate child rows, plus
-        // relation links owned by those immediate children (hierarchy-based,
-        // independent of row kind).
-        let level_one: HashSet<usize> = rows
-            .iter()
-            .enumerate()
-            .filter(|&(i, row)| i != selected && row.parent_row == Some(selected))
-            .map(|(i, _)| i)
-            .collect();
-        focus_rows.extend(level_one.iter().copied());
-        for (i, link) in links.iter().enumerate() {
-            let owner_element = rows[link.source_row].parent_row;
-            if level_one.contains(&link.source_row)
-                || owner_element == Some(selected)
-                || owner_element.is_some_and(|owner| level_one.contains(&owner))
-            {
-                focus_links.insert(i);
-            }
-        }
+    for scope in scopes {
+        focus_rows.extend(scope.rows);
+        focus_links.extend(scope.links);
     }
+
     for (i, link) in links.iter_mut().enumerate() {
         link.focused = focus_links.contains(&i);
         link.dimmed = !link.focused;
@@ -1523,16 +1592,18 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let effective_selected = self
-                    .focus
-                    .effective_key(
-                        self.selected_key.as_deref().or(Some(selected_key.as_str())),
-                        self.focus_active,
-                    )
-                    .unwrap_or("")
-                    .to_string();
-                let (rows, links, dots, content_w, content_h, selected_row) =
-                    q_layout_rows(&doc, &layout, &effective_selected, window);
+                let selected_for_view =
+                    self.selected_key.as_deref().or(Some(selected_key.as_str()));
+                let selected_focus_key = self.focus_active.then_some(selected_for_view).flatten();
+                let hover_focus_key = self.focus.hovered_key();
+                let (rows, links, dots, content_w, content_h, selected_row) = q_layout_rows(
+                    &doc,
+                    &layout,
+                    selected_for_view.unwrap_or(""),
+                    selected_focus_key,
+                    hover_focus_key,
+                    window,
+                );
                 let inner = q_model_inner(
                     &rows,
                     &links,
@@ -1560,16 +1631,17 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let effective_selected = self
-                    .focus
-                    .effective_key(
-                        self.selected_key.as_deref().or(Some(selected_key.as_str())),
-                        self.focus_active,
-                    )
-                    .unwrap_or("")
-                    .to_string();
-                let (rows, links, content_w, content_h, selected_row) =
-                    u_layout_rows(&layout, &effective_selected, window);
+                let selected_for_view =
+                    self.selected_key.as_deref().or(Some(selected_key.as_str()));
+                let selected_focus_key = self.focus_active.then_some(selected_for_view).flatten();
+                let hover_focus_key = self.focus.hovered_key();
+                let (rows, links, content_w, content_h, selected_row) = u_layout_rows(
+                    &layout,
+                    selected_for_view.unwrap_or(""),
+                    selected_focus_key,
+                    hover_focus_key,
+                    window,
+                );
                 scroll.child(u_model_inner(
                     &rows,
                     &links,
@@ -1581,5 +1653,161 @@ impl Render for RenderPane {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QLinkVis, QRowVis, apply_qmodel_focus};
+    use qmodel_core::layout::RowKind as QRowKind;
+    use qmodel_core::xml as qxml;
+
+    fn q_row(node: usize, kind: QRowKind, tparent_row: Option<usize>) -> QRowVis {
+        QRowVis {
+            node,
+            y: 0.0,
+            x: 0.0,
+            key: format!("n{node}"),
+            text_x: 0.0,
+            label_end: 0.0,
+            kind,
+            can_fold: false,
+            folded: false,
+            has_choice: false,
+            parent_row: None,
+            tparent_row,
+            internal: false,
+            unresolved: false,
+            selected: false,
+            dimmed: false,
+            orphan: false,
+            history_label: None,
+            parts: Vec::new(),
+        }
+    }
+
+    fn q_link(row: usize, source_row: Option<usize>, target_row: usize, net: usize) -> QLinkVis {
+        QLinkVis {
+            row,
+            row_key: format!("n{row}"),
+            source_row,
+            target_row,
+            net,
+            x: 0.0,
+            row_y: 0.0,
+            target_y: 0.0,
+            via_history: false,
+            hist_type: None,
+            focused: false,
+            dimmed: false,
+        }
+    }
+
+    fn child_node(doc: &qxml::Doc, parent: usize, tag: &str) -> usize {
+        doc.nodes[parent]
+            .children
+            .iter()
+            .copied()
+            .find(|&i| doc.nodes[i].tag == tag)
+            .unwrap()
+    }
+
+    fn named_node(doc: &qxml::Doc, tag: &str, name: &str) -> usize {
+        doc.nodes
+            .iter()
+            .position(|n| n.tag == tag && n.attrs.iter().any(|(k, v)| k == "name" && v == name))
+            .unwrap()
+    }
+
+    #[test]
+    fn parent_state_focus_stays_on_direct_child_rows_and_lines() {
+        let text = r#"<model format="qmodel-1" framework="qpc">
+  <package name="P">
+    <class name="C">
+      <statechart evt="E">
+        <state name="parent">
+          <initial target="child"/>
+          <tran trig="P" target="idle"/>
+        </state>
+        <state name="child" super="parent">
+          <initial target="idle"/>
+          <tran trig="C" target="idle"/>
+        </state>
+        <state name="idle"/>
+      </statechart>
+    </class>
+  </package>
+</model>"#;
+        let doc = qxml::parse(text).unwrap();
+        let parent = named_node(&doc, "state", "parent");
+        let child = named_node(&doc, "state", "child");
+        let parent_init = child_node(&doc, parent, "initial");
+        let child_init = child_node(&doc, child, "initial");
+
+        // Row 0 = parent state, 1 = parent initial, 2 = child state,
+        // 3 = child initial. The child init row is one level below the
+        // parent's direct children and must stay dimmed.
+        let mut rows = vec![
+            q_row(parent, QRowKind::State, None),
+            q_row(parent_init, QRowKind::Initial, None),
+            q_row(child, QRowKind::State, Some(0)),
+            q_row(child_init, QRowKind::Initial, None),
+        ];
+        let mut links = vec![q_link(1, Some(0), 2, 0), q_link(3, Some(2), 0, 1)];
+
+        apply_qmodel_focus(&doc, &mut rows, &mut links, &mut [], Some(0), None);
+
+        assert!(!rows[0].dimmed);
+        assert!(!rows[1].dimmed);
+        assert!(!rows[2].dimmed);
+        assert!(rows[3].dimmed);
+        assert!(links[0].focused);
+        assert!(!links[1].focused);
+        assert!(links[1].dimmed);
+    }
+
+    #[test]
+    fn selected_focus_and_hover_focus_union_without_cancelling_each_other() {
+        let text = r#"<model format="qmodel-1" framework="qpc">
+  <package name="P">
+    <class name="C">
+      <statechart evt="E">
+        <state name="parent">
+          <initial target="child"/>
+          <tran trig="P" target="idle"/>
+        </state>
+        <state name="child" super="parent">
+          <initial target="idle"/>
+          <tran trig="C" target="idle"/>
+        </state>
+        <state name="idle"/>
+      </statechart>
+    </class>
+  </package>
+</model>"#;
+        let doc = qxml::parse(text).unwrap();
+        let parent = named_node(&doc, "state", "parent");
+        let child = named_node(&doc, "state", "child");
+        let parent_init = child_node(&doc, parent, "initial");
+        let child_init = child_node(&doc, child, "initial");
+
+        let mut rows = vec![
+            q_row(parent, QRowKind::State, None),
+            q_row(parent_init, QRowKind::Initial, None),
+            q_row(child, QRowKind::State, Some(0)),
+            q_row(child_init, QRowKind::Initial, None),
+        ];
+        let mut links = vec![q_link(1, Some(0), 2, 0), q_link(3, Some(2), 0, 1)];
+
+        // Selected row 0 (persistent A) and hovered row 2 (transient B) both
+        // contribute their one-level scopes; A is not cancelled by B.
+        apply_qmodel_focus(&doc, &mut rows, &mut links, &mut [], Some(0), Some(2));
+
+        assert!(!rows[0].dimmed);
+        assert!(!rows[1].dimmed);
+        assert!(!rows[2].dimmed);
+        assert!(!rows[3].dimmed);
+        assert!(links[0].focused);
+        assert!(links[1].focused);
     }
 }
