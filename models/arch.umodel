@@ -2,5 +2,87 @@
 
 <umodel format="umodel-1">
 
-    <package name="Application"/>
+    <package name="Application">
+
+        <note><![CDATA[
+当前实现范围：只有一个最简 GPUI 窗口，UI 固定占用一条主线程；顶部为自绘标题栏，其下方应用操作栏当前放置 Undo/Redo 两个禁用图标按钮，以及分隔线后的 CodeGen 图标按钮（悬停显示 Generate code 标签，尚未接入生成执行）和 C/Rust 语言选择下拉框（默认 Rust，仅保留 UI 选择状态），窗口主体目前只有居中的 smodel 占位文本。Open/New 经 FilesOps 选择并校验 .qmodel/.umodel 路径后显示结果提示，尚无模型解析、打开或创建落盘能力；Ctrl-Z/Ctrl-Y 已由 InputRouter 归一化为单步 Undo/Redo 按键动作，当前动作本身仍禁用。
+        ]]></note>
+
+        <subsystem name="UI">
+
+            <note><![CDATA[
+UI 子系统：只包含界面显示元素，统一运行在单一 UI 主线程；当前已落地的独立组件为自绘窗口标题栏和应用操作栏（Undo/Redo 按钮组、分隔线、CodeGen 按钮与 C/Rust 语言选择下拉框）；窗口主体暂时是空内容占位。
+            ]]></note>
+
+            <component name="TitleBar">
+
+                <interface name="ITitleBar" role="provides">
+                    <operation name="open()" type="void"/>
+                    <operation name="new()" type="void"/>
+                    <operation name="minimize()" type="void"/>
+                    <operation name="toggleMaximize()" type="void"/>
+                    <operation name="close()" type="void"/>
+
+                    <note><![CDATA[
+标题栏按钮动作契约：Open/New 通过 FilesOps 选择并校验模型路径，并在内容区显示结果提示；最小化、最大化/还原、关闭按钮直接控制宿主窗口。
+                    ]]></note>
+                </interface>
+
+                <note><![CDATA[
+自绘窗口标题栏组件：替换 Windows 原生标题栏，居中显示 smodel；左侧提供 Open、New 两个图标按钮，右侧提供最小化、最大化/还原、关闭窗口按钮，并承担标题栏拖动。
+                ]]></note>
+            </component>
+
+            <component name="ActionBar">
+
+                <interface name="IActionBar" role="provides">
+                    <operation name="undo()" type="void"/>
+                    <operation name="redo()" type="void"/>
+                    <operation name="codegen()" type="void"/>
+                    <operation name="selectLanguage(language)" type="void"/>
+
+                    <note><![CDATA[
+应用操作栏按钮契约：Undo/Redo 两个图标按钮当前均禁用，等待模型编辑与撤销/重做历史栈落地后启用；其快捷键语义由 InputRouter 归一化到相同动作。Undo/Redo 按钮组右侧以竖向分隔线隔开 CodeGen 图标按钮与语言选择下拉框；语言选择仅提供 C/Rust 两项且默认 Rust，当前只保存 UI 选择状态；CodeGen 按钮仅图标显示，光标悬停时显示 Generate code 标签，尚未接入代码生成执行。
+                    ]]></note>
+                </interface>
+
+                <note><![CDATA[
+应用操作栏组件：位于标题栏正下方，将 Undo/Redo 图标按钮编为一组，右侧放置分隔线，再放置 CodeGen 图标按钮与 C/Rust 语言选择下拉框组成的功能组，并作为后续应用级功能按钮的固定容器。
+                ]]></note>
+            </component>
+        </subsystem>
+
+        <component name="InputRouter">
+
+            <interface name="IInputRouter" role="provides">
+                <operation name="resolveKey(event)" type="Option&lt;UiAction>"/>
+
+                <note><![CDATA[
+键盘事件归一化契约：仅精确 Ctrl-Z 映射为 Undo、精确 Ctrl-Y 映射为 Redo；忽略 Ctrl 之外的修饰键组合与按键自动重复（is_held）；每次非重复按键最多解析出一个动作，不执行动作、不持有撤销/重做历史栈。
+                ]]></note>
+            </interface>
+
+            <note><![CDATA[
+输入路由组件：位于 UI 之外，把 GPUI 键盘事件统一归一化为语义 UI 动作；当前动作结果交由 UI 根组件处理，与按钮共用同一动作语义。
+            ]]></note>
+        </component>
+
+        <component name="FilesOps">
+
+            <interface name="IFilesOps" role="provides">
+                <operation name="open_model()" type="Result&lt;Option&lt;PathBuf>, FilesError>"/>
+                <operation name="new_model()" type="Result&lt;Option&lt;PathBuf>, FilesError>"/>
+
+                <note><![CDATA[
+模型文件选择策略：只接受 .qmodel/.umodel；新建默认 new_model.qmodel，无扩展名时补 .qmodel。OS 原生路径窗口直接复用 GPUI Platform 能力，不在本项目重复建立平台端口抽象。
+                ]]></note>
+            </interface>
+
+            <note><![CDATA[
+FilesOps 策略组件：把原生路径选择结果收敛为模型文件策略；不读模型、不写文件，并负责 WSL UNC 起始目录的本地目录回退。
+            ]]></note>
+        </component>
+    </package>
+    <dependency from="Application::InputRouter" to="Application::UI::ActionBar::IActionBar" label="maps Ctrl-Z/Ctrl-Y to undo/redo actions"/>
+    <dependency from="Application::UI::TitleBar" to="Application::FilesOps::IFilesOps" label="Open/New use model path policy"/>
 </umodel>
