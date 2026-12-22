@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+qmodel-core = { path = "../qmodel-core" }
+umodel-core = { path = "../umodel-core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }

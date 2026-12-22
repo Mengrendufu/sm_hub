@@ -1,0 +1,1398 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::*;
+use qmodel_core::xml as qxml;
+use umodel_core::xml as uxml;
+
+use crate::application::file_monitor::{FileMonitor, FileStatus};
+use crate::application::model_core::{
+    DiagnosticSeverity, ModelCore, ModelDiagnostic, ModelFormat, ParsedModel,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutlineKind {
+    Package,
+    Subsystem,
+    Component,
+    Interface,
+    Class,
+    Statechart,
+    Attribute,
+    Operation,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineNode {
+    pub key: String,
+    pub kind: OutlineKind,
+    pub label: String,
+    pub meta: String,
+    pub children: Vec<OutlineNode>,
+}
+
+#[derive(Clone, Debug)]
+pub enum RenderSnapshot {
+    Statechart {
+        doc: qxml::Doc,
+        selected_key: String,
+        class_node: usize,
+        statechart_node: usize,
+        fallback: String,
+    },
+    UModelLayout {
+        doc: uxml::Doc,
+        selected_key: String,
+        fallback: String,
+    },
+    Text {
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InspectorInfo {
+    pub title: String,
+    pub fields: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct RenderTarget {
+    node: usize,
+    class_node: Option<usize>,
+    statechart_node: Option<usize>,
+    layout_key: String,
+}
+
+/// Single active model document. Owns the working text, parsed model cache,
+/// dirty state, and file monitoring baseline.
+pub struct DocumentSession {
+    path: Option<PathBuf>,
+    format: Option<ModelFormat>,
+    disk_text: String,
+    text: String,
+    parsed: Option<ParsedModel>,
+    diagnostics: Vec<ModelDiagnostic>,
+    dirty: bool,
+    error: Option<String>,
+    monitor: FileMonitor,
+    file_status: FileStatus,
+    revision: u64,
+    outline: Vec<OutlineNode>,
+    rendered: BTreeMap<String, String>,
+    render_targets: BTreeMap<String, RenderTarget>,
+}
+
+impl DocumentSession {
+    pub fn new() -> Self {
+        Self {
+            path: None,
+            format: None,
+            disk_text: String::new(),
+            text: String::new(),
+            parsed: None,
+            diagnostics: Vec::new(),
+            dirty: false,
+            error: None,
+            monitor: FileMonitor::new(),
+            file_status: FileStatus::Untracked,
+            revision: 0,
+            outline: Vec::new(),
+            rendered: BTreeMap::new(),
+            render_targets: BTreeMap::new(),
+        }
+    }
+
+    pub fn has_document(&self) -> bool {
+        self.path.is_some()
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn format(&self) -> Option<ModelFormat> {
+        self.format
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn file_status(&self) -> FileStatus {
+        self.file_status
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn diagnostics(&self) -> &[ModelDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn outline(&self) -> Vec<OutlineNode> {
+        self.outline.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn render_node(&self, key: &str) -> Option<String> {
+        self.rendered.get(key).cloned()
+    }
+
+    pub fn selection_info(&self, key: &str) -> Option<InspectorInfo> {
+        let node = self
+            .render_targets
+            .get(key)
+            .map(|target| target.node)
+            .or_else(|| node_for_render_key(self.parsed.as_ref()?, key))?;
+        match self.parsed.as_ref()? {
+            ParsedModel::QModel(doc) => qmodel_inspector_info(doc, node),
+            ParsedModel::UModel(doc) => umodel_inspector_info(doc, node),
+        }
+    }
+
+    /// Map a render-layout row key to the nearest Outline node key (the
+    /// owning statechart for a state/transition, or the direct node for
+    /// UML elements).  This lets render selection drive the Outline without
+    /// retargeting the render window.
+    pub fn outline_key_for_render_key(&self, key: &str) -> Option<String> {
+        let parsed = self.parsed.as_ref()?;
+        match parsed {
+            ParsedModel::QModel(doc) => {
+                let node = qmodel_node_for_key(doc, key)?;
+                outline_key_for_node(&self.render_targets, node, |n| {
+                    doc.nodes.get(n).and_then(|node| node.parent)
+                })
+            }
+            ParsedModel::UModel(doc) => {
+                let node = umodel_core::find_node_by_key(doc, key)?;
+                outline_key_for_node(&self.render_targets, node, |n| {
+                    doc.nodes.get(n).and_then(|node| node.parent)
+                })
+            }
+        }
+    }
+
+    pub fn render_snapshot(&self, key: &str) -> Option<RenderSnapshot> {
+        let target = self.render_targets.get(key)?;
+        let fallback = self.rendered.get(key).cloned().unwrap_or_default();
+        match self.parsed.as_ref() {
+            Some(ParsedModel::QModel(doc)) => {
+                let resolved = match (target.class_node, target.statechart_node) {
+                    (Some(class_node), Some(statechart_node)) => {
+                        Some((class_node, statechart_node))
+                    }
+                    _ => first_statechart_in(doc, doc.root),
+                };
+                match resolved {
+                    Some((class_node, statechart_node)) => {
+                        let selected_key = if target.statechart_node.is_some() {
+                            target.layout_key.clone()
+                        } else {
+                            qmodel_core::layout::node_key(&doc, statechart_node)
+                        };
+                        Some(RenderSnapshot::Statechart {
+                            doc: doc.clone(),
+                            selected_key,
+                            class_node,
+                            statechart_node,
+                            fallback,
+                        })
+                    }
+                    None => Some(RenderSnapshot::Text { text: fallback }),
+                }
+            }
+            Some(ParsedModel::UModel(doc)) => Some(RenderSnapshot::UModelLayout {
+                doc: doc.clone(),
+                selected_key: target.layout_key.clone(),
+                fallback,
+            }),
+            None => Some(RenderSnapshot::Text { text: fallback }),
+        }
+    }
+
+    /// Render window title is fixed by its rendered subject: the owning class
+    /// for qmodel HSM views, or the model file name for umodel views. It does
+    /// not vary with the selected sub-node inside that subject.
+    pub fn render_title(&self, key: &str) -> Option<String> {
+        let target = self.render_targets.get(key)?;
+        match self.parsed.as_ref() {
+            Some(ParsedModel::QModel(doc)) => {
+                let class_node = target
+                    .class_node
+                    .or_else(|| {
+                        enclosing_class(doc, target.node)
+                            .or_else(|| first_class_in(doc, target.node))
+                    })
+                    .or_else(|| first_class_in(doc, doc.root));
+                class_node
+                    .and_then(|class_node| qxml::attr(doc, class_node, "name"))
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| self.file_name())
+            }
+            Some(ParsedModel::UModel(_)) => self.file_name().or_else(|| Some("umodel".into())),
+            None => None,
+        }
+    }
+
+    fn file_name(&self) -> Option<String> {
+        self.path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
+        let result = self.open_path(&path);
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
+        }
+        cx.notify();
+        result
+    }
+
+    pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
+
+    fn open_path(&mut self, path: &Path) -> Result<(), String> {
+        let format = format_for_path(path)?;
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let text = String::from_utf8(bytes.clone())
+            .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+
+        if let Some(old_path) = self.path.as_deref() {
+            if old_path != path {
+                self.monitor.forget(old_path);
+            }
+        }
+
+        self.path = Some(path.to_path_buf());
+        self.format = Some(format);
+        self.disk_text = text.clone();
+        self.text = text;
+        self.dirty = false;
+        self.file_status = FileStatus::Current;
+        self.monitor.observe(path, &bytes);
+        self.reparse_and_cache(format);
+        self.error = first_error(&self.diagnostics);
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn new_at(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Err(error) = self.new_at_path(path) {
+            self.error = Some(error);
+        }
+        cx.notify();
+    }
+
+    fn new_at_path(&mut self, path: PathBuf) -> Result<(), String> {
+        let format = format_for_path(&path)?;
+        if let Some(old_path) = self.path.as_deref() {
+            self.monitor.forget(old_path);
+        }
+        let text = match format {
+            ModelFormat::QModel => {
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model format=\"qmodel-1\" framework=\"qpc\" codegen=\"Rust\"/>\n"
+                    .to_string()
+            }
+            ModelFormat::UModel => {
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<umodel format=\"umodel-1\"/>\n"
+                    .to_string()
+            }
+        };
+        self.path = Some(path);
+        self.format = Some(format);
+        self.disk_text = String::new();
+        self.text = text;
+        self.dirty = true;
+        self.file_status = FileStatus::Untracked;
+        self.monitor.forget(self.path.as_deref().unwrap());
+        self.reparse_and_cache(format);
+        self.error = first_error(&self.diagnostics);
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.set_text_inner(text) {
+            cx.notify();
+        }
+    }
+
+    fn set_text_inner(&mut self, text: String) -> bool {
+        if self.text == text {
+            return false;
+        }
+        self.text = text;
+        self.dirty = self.text != self.disk_text;
+        if let Some(format) = self.format {
+            self.diagnostics = ModelCore::validate(format, &self.text);
+            match ModelCore::parse(format, &self.text) {
+                Ok(parsed) => {
+                    self.parsed = Some(parsed);
+                    self.rebuild_cache();
+                }
+                Err(_) => {
+                    // Keep the last valid parsed tree visible while the user fixes
+                    // a temporary syntax error in the source editor.
+                }
+            }
+            self.error = first_error(&self.diagnostics);
+        }
+        self.revision += 1;
+        true
+    }
+
+    pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let result = self.save_inner();
+        cx.notify();
+        result
+    }
+
+    fn save_inner(&mut self) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            self.error = Some("no document to save".into());
+            return Err(self.error.clone().unwrap());
+        };
+        if self.format.is_none() {
+            self.error = Some("document has no model format".into());
+            return Err(self.error.clone().unwrap());
+        }
+
+        match self.monitor.check(&path) {
+            Ok(FileStatus::Changed) => {
+                self.file_status = FileStatus::Changed;
+                self.error = Some("external change detected; not overwriting".into());
+                return Err(self.error.clone().unwrap());
+            }
+            Ok(FileStatus::Missing) => {
+                self.file_status = FileStatus::Missing;
+                self.error = Some("file missing; not overwriting".into());
+                return Err(self.error.clone().unwrap());
+            }
+            Ok(status) => {
+                self.file_status = status;
+            }
+            Err(error) => {
+                self.file_status = FileStatus::Unreadable;
+                self.error = Some(format!("cannot check file before save: {error}"));
+                return Err(self.error.clone().unwrap());
+            }
+        }
+
+        if let Err(error) = std::fs::write(&path, self.text.as_bytes()) {
+            let message = format!("save failed: {error}");
+            self.error = Some(message.clone());
+            return Err(message);
+        }
+        self.disk_text = self.text.clone();
+        self.dirty = false;
+        self.file_status = FileStatus::Current;
+        self.monitor.observe(&path, self.text.as_bytes());
+        self.error = first_error(&self.diagnostics);
+        Ok(())
+    }
+
+    pub fn poll_external(&mut self, cx: &mut Context<Self>) {
+        if self.poll_external_inner() {
+            cx.notify();
+        }
+    }
+
+    fn poll_external_inner(&mut self) -> bool {
+        let Some(path) = self.path.clone() else {
+            return false;
+        };
+        let status = match self.monitor.check(&path) {
+            Ok(status) => status,
+            Err(_) => FileStatus::Unreadable,
+        };
+        let status_changed = self.file_status != status;
+        self.file_status = status;
+
+        if status == FileStatus::Changed && !self.dirty {
+            return self.reload_from_disk_inner() || status_changed;
+        }
+        status_changed
+    }
+
+    fn reload_from_disk_inner(&mut self) -> bool {
+        let Some(path) = self.path.clone() else {
+            return false;
+        };
+        let Some(format) = self.format else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.file_status = FileStatus::Unreadable;
+            return true;
+        };
+        let Ok(text) = String::from_utf8(bytes.clone()) else {
+            self.file_status = FileStatus::Unreadable;
+            return true;
+        };
+        self.monitor.observe(&path, &bytes);
+        self.disk_text = text.clone();
+        self.text = text;
+        self.dirty = false;
+        self.file_status = FileStatus::Current;
+        self.reparse_and_cache(format);
+        self.error = first_error(&self.diagnostics);
+        self.revision += 1;
+        true
+    }
+
+    fn reparse_and_cache(&mut self, format: ModelFormat) {
+        self.diagnostics = ModelCore::validate(format, &self.text);
+        self.parsed = ModelCore::parse(format, &self.text).ok();
+        self.rebuild_cache();
+    }
+
+    fn rebuild_cache(&mut self) {
+        self.outline.clear();
+        self.rendered.clear();
+        self.render_targets.clear();
+        let Some(parsed) = &self.parsed else {
+            return;
+        };
+        match parsed {
+            ParsedModel::QModel(doc) => {
+                self.outline = qmodel_outline(doc, &mut self.rendered, &mut self.render_targets);
+            }
+            ParsedModel::UModel(doc) => {
+                self.outline = umodel_outline(doc, &mut self.rendered, &mut self.render_targets);
+            }
+        }
+    }
+}
+
+fn format_for_path(path: &Path) -> Result<ModelFormat, String> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("qmodel") => Ok(ModelFormat::QModel),
+        Some(ext) if ext.eq_ignore_ascii_case("umodel") => Ok(ModelFormat::UModel),
+        _ => Err(format!(
+            "unsupported model file: {} (expected .qmodel or .umodel)",
+            path.display()
+        )),
+    }
+}
+
+fn first_error(diagnostics: &[ModelDiagnostic]) -> Option<String> {
+    diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+        .map(|diagnostic| format!("line {}: {}", diagnostic.line, diagnostic.message))
+}
+
+fn source_for_node(text: &str, node: &qxml::Node) -> String {
+    source_lines(text, node.line, node.end_line)
+}
+
+fn source_for_umodel_node(text: &str, node: &uxml::Node) -> String {
+    source_lines(text, node.line, node.end_line)
+}
+
+fn source_lines(text: &str, start_line: usize, end_line: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let start = start_line
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
+    let end = end_line
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1))
+        .max(start);
+    lines[start..=end].join("\n")
+}
+
+fn node_for_render_key(parsed: &ParsedModel, key: &str) -> Option<usize> {
+    match parsed {
+        ParsedModel::QModel(doc) => qmodel_node_for_key(doc, key),
+        ParsedModel::UModel(doc) => umodel_core::find_node_by_key(doc, key),
+    }
+}
+
+fn qmodel_node_for_key(doc: &qxml::Doc, key: &str) -> Option<usize> {
+    (0..doc.nodes.len()).find(|&idx| qmodel_core::layout::node_key(doc, idx) == key)
+}
+
+fn outline_key_for_node(
+    targets: &BTreeMap<String, RenderTarget>,
+    node: usize,
+    parent: impl Fn(usize) -> Option<usize>,
+) -> Option<String> {
+    let mut current = Some(node);
+    while let Some(idx) = current {
+        if let Some((key, _)) = targets.iter().find(|(_, target)| target.node == idx) {
+            return Some(key.clone());
+        }
+        current = parent(idx);
+    }
+    None
+}
+
+fn first_class_in(doc: &qxml::Doc, idx: usize) -> Option<usize> {
+    if doc.nodes[idx].tag == "class" {
+        return Some(idx);
+    }
+    for &child in &doc.nodes[idx].children {
+        if let Some(found) = first_class_in(doc, child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn enclosing_class(doc: &qxml::Doc, idx: usize) -> Option<usize> {
+    let mut cur = Some(idx);
+    while let Some(i) = cur {
+        if doc.nodes[i].tag == "class" {
+            return Some(i);
+        }
+        cur = doc.nodes[i].parent;
+    }
+    None
+}
+
+fn first_statechart_in(doc: &qxml::Doc, idx: usize) -> Option<(usize, usize)> {
+    if doc.nodes[idx].tag == "class" {
+        if let Some(statechart_node) = qxml::kids(doc, idx, "statechart").into_iter().next() {
+            return Some((idx, statechart_node));
+        }
+    }
+    for &child in &doc.nodes[idx].children {
+        if let Some(found) = first_statechart_in(doc, child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn qmodel_outline(
+    doc: &qxml::Doc,
+    rendered: &mut BTreeMap<String, String>,
+    targets: &mut BTreeMap<String, RenderTarget>,
+) -> Vec<OutlineNode> {
+    fn enclosing_statechart(doc: &qxml::Doc, idx: usize) -> Option<(usize, usize)> {
+        let mut cur = Some(idx);
+        while let Some(i) = cur {
+            match doc.nodes[i].tag.as_str() {
+                "statechart" => {
+                    return doc.nodes[i]
+                        .parent
+                        .filter(|&p| doc.nodes[p].tag == "class")
+                        .map(|p| (p, i));
+                }
+                "class" => {
+                    return qxml::kids(doc, i, "statechart")
+                        .into_iter()
+                        .next()
+                        .map(|sc| (i, sc));
+                }
+                _ => cur = doc.nodes[i].parent,
+            }
+        }
+        None
+    }
+    fn walk(
+        doc: &qxml::Doc,
+        idx: usize,
+        parent_key: &str,
+        rendered: &mut BTreeMap<String, String>,
+        targets: &mut BTreeMap<String, RenderTarget>,
+    ) -> OutlineNode {
+        let node = &doc.nodes[idx];
+        let tag = node.tag.as_str();
+        let name = qxml::attr(doc, idx, "name").unwrap_or("");
+        let label = if tag == "statechart" {
+            "SM".to_string()
+        } else if name.is_empty() {
+            tag.to_string()
+        } else {
+            name.to_string()
+        };
+        let meta = if tag == "statechart" {
+            qxml::attr(doc, idx, "evt")
+                .filter(|evt| !evt.is_empty())
+                .unwrap_or("statechart")
+                .to_string()
+        } else if matches!(tag, "attribute" | "operation") {
+            qxml::attr(doc, idx, "type")
+                .filter(|ty| !ty.is_empty())
+                .unwrap_or(tag)
+                .to_string()
+        } else {
+            tag.to_string()
+        };
+        let key_tail = if name.is_empty() {
+            idx.to_string()
+        } else {
+            name.to_string()
+        };
+        let key = format!("{parent_key}/{tag}:{key_tail}");
+        let _ = rendered.insert(key.clone(), source_for_node(&doc.text, node));
+
+        let enclosing = enclosing_statechart(doc, idx);
+        let resolved = enclosing.or_else(|| first_statechart_in(doc, idx));
+        let (class_node, statechart_node) = match resolved {
+            Some((class_node, statechart_node)) => (Some(class_node), Some(statechart_node)),
+            None => (None, None),
+        };
+        let layout_key = match statechart_node {
+            Some(sc) if tag == "statechart" || tag == "class" || enclosing.is_none() => {
+                qmodel_core::layout::node_key(doc, sc)
+            }
+            _ => qmodel_core::layout::node_key(doc, idx),
+        };
+        let _ = targets.insert(
+            key.clone(),
+            RenderTarget {
+                node: idx,
+                class_node,
+                statechart_node,
+                layout_key,
+            },
+        );
+
+        let children = node
+            .children
+            .iter()
+            .copied()
+            .filter(|&child| {
+                matches!(
+                    doc.nodes[child].tag.as_str(),
+                    "package" | "class" | "statechart" | "attribute" | "operation"
+                )
+            })
+            .map(|child| walk(doc, child, &key, rendered, targets))
+            .collect();
+        let kind = match tag {
+            "package" => OutlineKind::Package,
+            "class" => OutlineKind::Class,
+            "statechart" => OutlineKind::Statechart,
+            "attribute" => OutlineKind::Attribute,
+            "operation" => OutlineKind::Operation,
+            _ => OutlineKind::Unknown,
+        };
+        OutlineNode {
+            key,
+            kind,
+            label,
+            meta,
+            children,
+        }
+    }
+
+    let root = doc.root;
+    doc.nodes[root]
+        .children
+        .iter()
+        .copied()
+        .filter(|&child| matches!(doc.nodes[child].tag.as_str(), "package" | "class"))
+        .map(|child| walk(doc, child, "qmodel", rendered, targets))
+        .collect()
+}
+
+fn umodel_outline(
+    doc: &uxml::Doc,
+    rendered: &mut BTreeMap<String, String>,
+    targets: &mut BTreeMap<String, RenderTarget>,
+) -> Vec<OutlineNode> {
+    fn walk(
+        doc: &uxml::Doc,
+        idx: usize,
+        parent_key: &str,
+        rendered: &mut BTreeMap<String, String>,
+        targets: &mut BTreeMap<String, RenderTarget>,
+    ) -> OutlineNode {
+        let node = &doc.nodes[idx];
+        let tag = node.tag.as_str();
+        let name = uxml::attr(doc, idx, "name").unwrap_or("");
+        let label = if name.is_empty() {
+            tag.to_string()
+        } else {
+            name.to_string()
+        };
+        let meta = if tag == "interface" {
+            format!(
+                "interface · {}",
+                uxml::attr(doc, idx, "role").unwrap_or("provides")
+            )
+        } else if matches!(tag, "attribute" | "operation") {
+            uxml::attr(doc, idx, "type")
+                .filter(|ty| !ty.is_empty())
+                .unwrap_or(tag)
+                .to_string()
+        } else {
+            tag.to_string()
+        };
+        let key_part = if !name.is_empty() {
+            name.to_string()
+        } else {
+            idx.to_string()
+        };
+        let key = format!("{parent_key}/{tag}:{key_part}");
+        let _ = rendered.insert(key.clone(), source_for_umodel_node(&doc.text, node));
+        let _ = targets.insert(
+            key.clone(),
+            RenderTarget {
+                node: idx,
+                class_node: None,
+                statechart_node: None,
+                layout_key: umodel_core::node_key(doc, idx),
+            },
+        );
+        let children = if matches!(tag, "attribute" | "operation") {
+            Vec::new()
+        } else {
+            node.children
+                .iter()
+                .copied()
+                .filter(|&child| {
+                    matches!(
+                        doc.nodes[child].tag.as_str(),
+                        "package"
+                            | "subsystem"
+                            | "component"
+                            | "interface"
+                            | "attribute"
+                            | "operation"
+                    )
+                })
+                .map(|child| walk(doc, child, &key, rendered, targets))
+                .collect()
+        };
+        let kind = match tag {
+            "package" => OutlineKind::Package,
+            "subsystem" => OutlineKind::Subsystem,
+            "component" => OutlineKind::Component,
+            "interface" => OutlineKind::Interface,
+            "attribute" => OutlineKind::Attribute,
+            "operation" => OutlineKind::Operation,
+            _ => OutlineKind::Unknown,
+        };
+        OutlineNode {
+            key,
+            kind,
+            label,
+            meta,
+            children,
+        }
+    }
+
+    let root = doc.root;
+    doc.nodes[root]
+        .children
+        .iter()
+        .copied()
+        .filter(|&child| {
+            matches!(
+                doc.nodes[child].tag.as_str(),
+                "package" | "subsystem" | "component" | "interface" | "attribute" | "operation"
+            )
+        })
+        .map(|child| walk(doc, child, "umodel", rendered, targets))
+        .collect()
+}
+
+fn push_inspector_field(fields: &mut Vec<(String, String)>, label: &str, value: &str) {
+    let value = value.trim_end();
+    if !value.trim().is_empty() {
+        fields.push((label.to_string(), value.to_string()));
+    }
+}
+
+fn qmodel_inspector_info(doc: &qxml::Doc, node: usize) -> Option<InspectorInfo> {
+    let n = doc.nodes.get(node)?;
+    let tag = n.tag.as_str();
+    let name = qxml::attr(doc, node, "name").unwrap_or("").to_string();
+    let mut fields = Vec::new();
+    let title = match tag {
+        "package" => {
+            push_inspector_field(&mut fields, "Kind", "package");
+            push_inspector_field(&mut fields, "Name", &name);
+            format!("package {name}")
+        }
+        "class" => {
+            push_inspector_field(&mut fields, "Kind", "class");
+            push_inspector_field(&mut fields, "Name", &name);
+            if let Some(super_name) = qxml::attr(doc, node, "super") {
+                push_inspector_field(&mut fields, "Super", super_name);
+            }
+            format!("class {name}")
+        }
+        "statechart" => {
+            push_inspector_field(&mut fields, "Kind", "statechart");
+            if let Some(evt) = qxml::attr(doc, node, "evt") {
+                push_inspector_field(&mut fields, "Event type", evt);
+            }
+            let states = qxml::kids(doc, node, "state");
+            push_inspector_field(&mut fields, "States", &states.len().to_string());
+            if let Some(initial) = qxml::kids(doc, node, "initial").into_iter().next() {
+                if let Some(target) = qxml::attr(doc, initial, "target") {
+                    push_inspector_field(&mut fields, "Initial target", target);
+                }
+            }
+            "SM (statechart)".to_string()
+        }
+        "attribute" => {
+            push_inspector_field(&mut fields, "Kind", "attribute");
+            push_inspector_field(&mut fields, "Name", &name);
+            if let Some(ty) = qxml::attr(doc, node, "type") {
+                push_inspector_field(&mut fields, "Type", ty);
+            }
+            if let Some(visibility) = qxml::attr(doc, node, "visibility") {
+                push_inspector_field(&mut fields, "Visibility", visibility);
+            }
+            if let Some(modifiers) = qxml::attr(doc, node, "modifiers") {
+                push_inspector_field(&mut fields, "Modifiers", modifiers);
+            }
+            format!("attribute {name}")
+        }
+        "operation" => {
+            push_inspector_field(&mut fields, "Kind", "operation");
+            push_inspector_field(&mut fields, "Name", &name);
+            if let Some(ty) = qxml::attr(doc, node, "type") {
+                push_inspector_field(&mut fields, "Type", ty);
+            }
+            if let Some(visibility) = qxml::attr(doc, node, "visibility") {
+                push_inspector_field(&mut fields, "Visibility", visibility);
+            }
+            if let Some(modifiers) = qxml::attr(doc, node, "modifiers") {
+                push_inspector_field(&mut fields, "Modifiers", modifiers);
+            }
+            if let Some(code) = qxml::block_text(doc, node, "code") {
+                push_inspector_field(&mut fields, "Code", &code);
+            }
+            format!("operation {name}")
+        }
+        "state" => {
+            push_inspector_field(&mut fields, "Kind", "state");
+            push_inspector_field(&mut fields, "Name", &name);
+            if let Some(super_name) = qxml::attr(doc, node, "super") {
+                push_inspector_field(&mut fields, "Super", super_name);
+            }
+            if let Some(entry) = qxml::block_text(doc, node, "entry") {
+                push_inspector_field(&mut fields, "Entry", &entry);
+            }
+            if let Some(exit) = qxml::block_text(doc, node, "exit") {
+                push_inspector_field(&mut fields, "Exit", &exit);
+            }
+            format!("state {name}")
+        }
+        "initial" => {
+            push_inspector_field(&mut fields, "Kind", "initial");
+            if let Some(target) = qxml::attr(doc, node, "target") {
+                push_inspector_field(&mut fields, "Target", target);
+            }
+            if let Some(action) = qxml::block_text(doc, node, "action") {
+                push_inspector_field(&mut fields, "Action", &action);
+            }
+            "initial".to_string()
+        }
+        "history" => {
+            push_inspector_field(&mut fields, "Kind", "history");
+            if let Some(kind) = qxml::attr(doc, node, "type") {
+                push_inspector_field(&mut fields, "History type", kind);
+            }
+            if let Some(target) = qxml::attr(doc, node, "target") {
+                push_inspector_field(&mut fields, "Target", target);
+            }
+            if let Some(action) = qxml::block_text(doc, node, "action") {
+                push_inspector_field(&mut fields, "Action", &action);
+            }
+            "history".to_string()
+        }
+        "tran" => {
+            push_inspector_field(&mut fields, "Kind", "tran");
+            if let Some(trig) = qxml::attr(doc, node, "trig") {
+                push_inspector_field(&mut fields, "Trigger", trig);
+            }
+            if let Some(target) = qxml::attr(doc, node, "target") {
+                push_inspector_field(&mut fields, "Target", target);
+            }
+            if let Some(via) = qxml::attr(doc, node, "via") {
+                push_inspector_field(&mut fields, "Via", via);
+            }
+            if let Some(guard) = qxml::block_text(doc, node, "guard") {
+                push_inspector_field(&mut fields, "Guard", &guard);
+            }
+            if let Some(action) = qxml::block_text(doc, node, "action") {
+                push_inspector_field(&mut fields, "Action", &action);
+            }
+            let title = qxml::attr(doc, node, "trig")
+                .filter(|trig| !trig.is_empty())
+                .map(|trig| format!("tran {trig}"))
+                .unwrap_or_else(|| "tran".to_string());
+            title
+        }
+        "choice" => {
+            push_inspector_field(&mut fields, "Kind", "choice");
+            if let Some(target) = qxml::attr(doc, node, "target") {
+                push_inspector_field(&mut fields, "Target", target);
+            }
+            if let Some(via) = qxml::attr(doc, node, "via") {
+                push_inspector_field(&mut fields, "Via", via);
+            }
+            if let Some(guard) = qxml::block_text(doc, node, "guard") {
+                push_inspector_field(&mut fields, "Guard", &guard);
+            }
+            "choice".to_string()
+        }
+        "else" => {
+            push_inspector_field(&mut fields, "Kind", "else");
+            if let Some(target) = qxml::attr(doc, node, "target") {
+                push_inspector_field(&mut fields, "Target", target);
+            }
+            if let Some(via) = qxml::attr(doc, node, "via") {
+                push_inspector_field(&mut fields, "Via", via);
+            }
+            if let Some(action) = qxml::block_text(doc, node, "action") {
+                push_inspector_field(&mut fields, "Action", &action);
+            }
+            "else".to_string()
+        }
+        other => {
+            push_inspector_field(&mut fields, "Kind", other);
+            push_inspector_field(&mut fields, "Name", &name);
+            if name.is_empty() {
+                other.to_string()
+            } else {
+                format!("{other} {name}")
+            }
+        }
+    };
+    if let Some(doc_text) = qxml::block_text(doc, node, "doc") {
+        push_inspector_field(&mut fields, "Doc", &doc_text);
+    }
+    push_inspector_field(&mut fields, "Line", &n.line.to_string());
+    Some(InspectorInfo { title, fields })
+}
+
+fn umodel_inspector_info(doc: &uxml::Doc, node: usize) -> Option<InspectorInfo> {
+    let n = doc.nodes.get(node)?;
+    let tag = n.tag.as_str();
+    let name = uxml::attr(doc, node, "name").unwrap_or("").to_string();
+    let mut fields = Vec::new();
+    push_inspector_field(&mut fields, "Kind", tag);
+    push_inspector_field(&mut fields, "Name", &name);
+    if tag == "interface" {
+        push_inspector_field(
+            &mut fields,
+            "Role",
+            uxml::attr(doc, node, "role").unwrap_or("provides"),
+        );
+    }
+    if matches!(tag, "attribute" | "operation") {
+        if let Some(ty) = uxml::attr(doc, node, "type") {
+            push_inspector_field(&mut fields, "Type", ty);
+        }
+    }
+    if matches!(tag, "dependency" | "realize") {
+        if let Some(from) = uxml::attr(doc, node, "from") {
+            push_inspector_field(&mut fields, "From", from);
+        }
+        if let Some(to) = uxml::attr(doc, node, "to") {
+            push_inspector_field(&mut fields, "To", to);
+        }
+        if let Some(label) = uxml::attr(doc, node, "label") {
+            push_inspector_field(&mut fields, "Label", label);
+        }
+    }
+    if let Some(note) = uxml::block_text(doc, node, "note") {
+        push_inspector_field(&mut fields, "Note", &note);
+    }
+    push_inspector_field(&mut fields, "Line", &n.line.to_string());
+    let title = if name.is_empty() {
+        tag.to_string()
+    } else {
+        format!("{tag} {name}")
+    };
+    Some(InspectorInfo { title, fields })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{DocumentSession, OutlineNode, RenderSnapshot};
+    use crate::application::file_monitor::FileStatus;
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_path(ext: &str) -> PathBuf {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sm_hub_session_{}_{id}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("model.{ext}"))
+    }
+
+    fn open_session(path: &PathBuf) -> DocumentSession {
+        let mut session = DocumentSession::new();
+        session.open_path(path).unwrap();
+        session
+    }
+
+    fn flatten(nodes: &[OutlineNode]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for node in nodes {
+            out.push((node.key.clone(), node.label.clone()));
+            out.extend(flatten(&node.children));
+        }
+        out
+    }
+
+    #[test]
+    fn opens_qmodel_and_builds_outline_and_render_text() {
+        let path = temp_path("qmodel");
+        fs::write(
+            &path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<statechart evt="FlowEvt">
+<initial target="idle"/>
+<state name="idle"/>
+</statechart>
+</class>
+</package>
+</model>
+"#,
+        )
+        .unwrap();
+        let session = open_session(&path);
+        assert_eq!(session.file_status(), FileStatus::Current);
+        assert!(!session.dirty());
+        let outline = session.outline();
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].label, "Demo");
+        assert_eq!(outline[0].meta, "package");
+        let class = &outline[0].children[0];
+        assert_eq!(class.label, "Flow");
+        assert_eq!(class.meta, "class");
+        let sm = class
+            .children
+            .iter()
+            .find(|node| node.label == "SM")
+            .expect("statechart node");
+        assert_eq!(sm.meta, "FlowEvt");
+        let statechart_key = sm.key.clone();
+        let package_info = session.selection_info(&outline[0].key).unwrap();
+        assert_eq!(package_info.title, "package Demo");
+        assert!(
+            package_info
+                .fields
+                .contains(&("Kind".into(), "package".into()))
+        );
+        let class_info = session
+            .selection_info(&class.key)
+            .expect("class inspector info");
+        assert_eq!(class_info.title, "class Flow");
+        let statechart_info = session
+            .selection_info(&statechart_key)
+            .expect("statechart inspector info");
+        assert_eq!(statechart_info.title, "SM (statechart)");
+        assert!(
+            statechart_info
+                .fields
+                .contains(&("Event type".into(), "FlowEvt".into()))
+        );
+        assert_eq!(
+            session.render_title(&outline[0].key).as_deref(),
+            Some("Flow")
+        );
+        assert_eq!(session.render_title(&class.key).as_deref(), Some("Flow"));
+        assert_eq!(
+            session.render_title(&statechart_key).as_deref(),
+            Some("Flow")
+        );
+        let flat = flatten(&outline);
+        assert!(flat.iter().any(|(_, label)| label == "Flow"));
+        let rendered = session.render_node(&statechart_key).unwrap();
+        assert!(rendered.contains("<statechart evt=\"FlowEvt\">"));
+        assert!(rendered.contains("<state name=\"idle\"/>"));
+        let snapshot = session.render_snapshot(&statechart_key).unwrap();
+        assert!(matches!(
+            snapshot,
+            RenderSnapshot::Statechart {
+                class_node: _,
+                statechart_node: _,
+                ..
+            }
+        ));
+        assert!(matches!(
+            session.render_snapshot(&outline[0].key),
+            Some(RenderSnapshot::Statechart { .. })
+        ));
+        let class_key = flat
+            .iter()
+            .find(|(_, label)| label == "Flow")
+            .unwrap()
+            .0
+            .clone();
+        let Some(RenderSnapshot::Statechart {
+            doc,
+            class_node,
+            statechart_node,
+            ..
+        }) = session.render_snapshot(&class_key)
+        else {
+            panic!("class with statechart should render the scoped statechart");
+        };
+        let statechart_layout = qmodel_core::layout::layout_statechart(
+            &doc,
+            class_node,
+            statechart_node,
+            &std::collections::HashSet::new(),
+            false,
+            true,
+        );
+        assert!(
+            statechart_layout
+                .rows
+                .iter()
+                .any(|row| { row.kind == qmodel_core::layout::RowKind::State })
+        );
+        assert!(statechart_layout.rows.iter().all(|row| {
+            !matches!(
+                row.kind,
+                qmodel_core::layout::RowKind::Package
+                    | qmodel_core::layout::RowKind::Class
+                    | qmodel_core::layout::RowKind::Attribute
+                    | qmodel_core::layout::RowKind::Operation
+            )
+        }));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn opens_umodel_and_builds_outline() {
+        let path = temp_path("umodel");
+        fs::write(
+            &path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Window"/>
+        <component name="Panel"/>
+    </package>
+    <dependency from="App::Window" to="App::Panel" label="calls"/>
+</umodel>
+"#,
+        )
+        .unwrap();
+        let session = open_session(&path);
+        let outline = session.outline();
+        assert_eq!(outline[0].label, "App");
+        assert_eq!(outline[0].meta, "package");
+        let children: Vec<_> = outline[0]
+            .children
+            .iter()
+            .map(|n| n.label.as_str())
+            .collect();
+        assert_eq!(children, vec!["Window", "Panel"]);
+        assert_eq!(
+            session.render_title(&outline[0].key).as_deref(),
+            Some("model.umodel")
+        );
+        assert_eq!(
+            session.render_title(&outline[0].children[0].key).as_deref(),
+            Some("model.umodel")
+        );
+        assert!(
+            session
+                .render_node(&outline[0].key)
+                .unwrap()
+                .contains("<package name=\"App\">")
+        );
+        assert!(matches!(
+            session.render_snapshot(&outline[0].key),
+            Some(RenderSnapshot::UModelLayout { .. })
+        ));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn umodel_outline_includes_interface_members_and_meta() {
+        let path = temp_path("umodel");
+        fs::write(
+            &path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <interface name="IContract" role="requires">
+            <attribute name="limit" type="u16"/>
+            <operation name="run" type="bool"/>
+        </interface>
+    </package>
+</umodel>
+"#,
+        )
+        .unwrap();
+        let session = open_session(&path);
+        let outline = session.outline();
+        assert_eq!(outline[0].children[0].label, "IContract");
+        assert_eq!(outline[0].children[0].meta, "interface · requires");
+        let members: Vec<_> = outline[0].children[0]
+            .children
+            .iter()
+            .map(|node| (node.label.as_str(), node.meta.as_str()))
+            .collect();
+        assert_eq!(members, vec![("limit", "u16"), ("run", "bool")]);
+        let interface = &outline[0].children[0];
+        let info = session
+            .selection_info(&interface.key)
+            .expect("interface inspector info");
+        assert_eq!(info.title, "interface IContract");
+        assert!(info.fields.contains(&("Role".into(), "requires".into())));
+        let member_info = session
+            .selection_info(&interface.children[0].key)
+            .expect("member inspector info");
+        assert_eq!(member_info.title, "attribute limit");
+        assert!(member_info.fields.contains(&("Type".into(), "u16".into())));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn edits_stay_in_memory_until_save_and_external_change_reloads_when_clean() {
+        let path = temp_path("qmodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow"/>
+</package>
+</model>
+"#;
+        fs::write(&path, original).unwrap();
+        let mut session = open_session(&path);
+
+        let edited = original.replace("Flow", "Flow2");
+        session.set_text_inner(edited.clone());
+        assert!(session.dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        assert!(session.save_inner().is_ok());
+        assert!(!session.dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+        let external = edited.replace("Flow2", "External");
+        fs::write(&path, &external).unwrap();
+        assert!(session.poll_external_inner());
+        assert_eq!(session.text(), external);
+        assert_eq!(session.file_status(), FileStatus::Current);
+
+        // A dirty local edit must not be overwritten by an external change.
+        session.set_text_inner(external.replace("External", "Local"));
+        fs::write(&path, &edited).unwrap();
+        assert!(session.poll_external_inner());
+        assert_eq!(session.file_status(), FileStatus::Changed);
+        assert_eq!(session.text(), external.replace("External", "Local"));
+        assert!(session.save_inner().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn render_row_keys_resolve_inspector_and_outline_owner() {
+        let qpath = temp_path("qmodel");
+        let qtext = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<statechart evt="FlowEvt">
+<initial target="idle"/>
+<state name="idle">
+<tran trig="START" target="running"/>
+</state>
+<state name="running"/>
+</statechart>
+</class>
+</package>
+</model>
+"#;
+        fs::write(&qpath, qtext).unwrap();
+        let qsession = open_session(&qpath);
+        let qdoc = qmodel_core::xml::parse(qtext).unwrap();
+        let idle_node = (0..qdoc.nodes.len())
+            .find(|&idx| {
+                qdoc.nodes[idx].tag == "state"
+                    && qmodel_core::xml::attr(&qdoc, idx, "name") == Some("idle")
+            })
+            .expect("idle state node");
+        let idle_key = qmodel_core::layout::node_key(&qdoc, idle_node);
+        let idle_info = qsession
+            .selection_info(&idle_key)
+            .expect("render row selection info");
+        assert_eq!(idle_info.title, "state idle");
+        assert!(idle_info.fields.contains(&("Kind".into(), "state".into())));
+        let qoutline = qsession.outline();
+        let statechart_key = qoutline[0].children[0]
+            .children
+            .iter()
+            .find(|node| node.label == "SM")
+            .expect("statechart outline node")
+            .key
+            .clone();
+        assert_eq!(
+            qsession.outline_key_for_render_key(&idle_key),
+            Some(statechart_key)
+        );
+
+        let upath = temp_path("umodel");
+        let utext = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Window"/>
+        <component name="Panel"/>
+    </package>
+    <dependency from="App::Window" to="App::Panel" label="calls"/>
+</umodel>
+"#;
+        fs::write(&upath, utext).unwrap();
+        let usession = open_session(&upath);
+        let udoc = umodel_core::xml::parse(utext).unwrap();
+        let window_node = (0..udoc.nodes.len())
+            .find(|&idx| {
+                udoc.nodes[idx].tag == "component"
+                    && umodel_core::xml::attr(&udoc, idx, "name") == Some("Window")
+            })
+            .expect("window component node");
+        let window_key = umodel_core::node_key(&udoc, window_node);
+        let window_info = usession
+            .selection_info(&window_key)
+            .expect("umodel render row selection info");
+        assert_eq!(window_info.title, "component Window");
+        let uoutline = usession.outline();
+        assert_eq!(
+            usession.outline_key_for_render_key(&window_key),
+            Some(uoutline[0].children[0].key.clone())
+        );
+
+        fs::remove_dir_all(qpath.parent().unwrap()).unwrap();
+        fs::remove_dir_all(upath.parent().unwrap()).unwrap();
+    }
+}

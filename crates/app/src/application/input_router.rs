@@ -5,6 +5,7 @@ use gpui_kit::*;
 pub enum UiAction {
     Undo,
     Redo,
+    Save,
 }
 
 /// Input routing component: maps keyboard events to semantic UI actions.
@@ -31,6 +32,8 @@ impl InputRouter {
             Some(UiAction::Undo)
         } else if key.eq_ignore_ascii_case("y") {
             Some(UiAction::Redo)
+        } else if key.eq_ignore_ascii_case("s") {
+            Some(UiAction::Save)
         } else {
             None
         }
@@ -60,6 +63,10 @@ mod tests {
         assert_eq!(
             InputRouter::resolve_key(&key_event("ctrl-y", false)),
             Some(UiAction::Redo)
+        );
+        assert_eq!(
+            InputRouter::resolve_key(&key_event("ctrl-s", false)),
+            Some(UiAction::Save)
         );
 
         assert_eq!(InputRouter::resolve_key(&key_event("ctrl-z", true)), None);

@@ -1,4 +1,4 @@
-//! Global visual style: compact, minimal, square-cornered, dark foggy-gray
+//! Global visual style: compact, minimal, softly rounded dark foggy-gray
 //! palette with #595959 ground and stronger-contrast light gray foreground.
 
 use gpui_kit::component::Theme;
@@ -7,9 +7,9 @@ use gpui_kit::*;
 
 pub fn install(cx: &mut App) {
     Theme::update(cx, |theme| {
-        theme.radius = px(0.0);
-        theme.radius_lg = px(0.0);
-        theme.window_radius = px(0.0);
+        theme.radius = px(6.0);
+        theme.radius_lg = px(8.0);
+        theme.window_radius = px(8.0);
         theme.shadow = false;
         theme.focus_ring = false;
         theme.font_size = px(17.0);

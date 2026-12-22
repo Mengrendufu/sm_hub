@@ -5160,6 +5160,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
+name = "qmodel-core"
+version = "0.1.0"
+
+[[package]]
 name = "qoi"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6214,6 +6218,8 @@ name = "sm_hub"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "qmodel-core",
+ "umodel-core",
 ]
 
 [[package]]
@@ -6936,6 +6942,10 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "umodel-core"
+version = "0.1.0"
 
 [[package]]
 name = "unicase"

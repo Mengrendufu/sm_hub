@@ -5,14 +5,21 @@
     <package name="Application">
 
         <note><![CDATA[
-当前实现范围：只有一个最简 GPUI 窗口，UI 固定占用一条主线程；顶部为自绘标题栏，其下方应用操作栏当前放置 Undo/Redo 两个禁用图标按钮，以及分隔线后的 CodeGen 图标按钮（悬停显示 Generate code 标签，尚未接入生成执行）和 C/Rust 语言选择下拉框（默认 Rust，仅保留 UI 选择状态），窗口主体目前只有居中的 smodel 占位文本。Open/New 经 FilesOps 选择并校验 .qmodel/.umodel 路径后显示结果提示，尚无模型解析、打开或创建落盘能力；Ctrl-Z/Ctrl-Y 已由 InputRouter 归一化为单步 Undo/Redo 按键动作，当前动作本身仍禁用。
+当前实现范围：只有一个 GPUI 窗口，UI 固定占用单一主线程；顶部为自绘标题栏和其下方的应用操作栏，底部为文档状态栏；窗口主体由左侧 OutlinePane、中央 WindowSpace 和右侧 InspectorPane 组成。打开文件后不自动创建浮动窗口：DocumentSession 读取并解析实际 qmodel/umodel 文本，OutlinePane 展示模型树；选择模型节点时通过 WindowManager 的同一渲染窗口更新焦点目标，不按节点新建窗口；同一文档（含特定 umodel 文件）最多只有一个渲染窗口。渲染窗口以只读图形显示所选节点对应的 HSM 状态图或 UML 结构图（布局来自 qmodel-core/umodel-core layout），可点击渲染行选择元素并驱动 Outline/Inspector，布局为空等情况下回退 XML 源文本；渲染窗口标题栏提供 `</>` 图标按钮在渲染图与 Model source 可编辑源码之间切换，不再有独立源码窗口。DocumentSession 负责内存文本、磁盘基线和保存规则：外部修改每 500ms 在被 UI 线程轮询并在非 dirty 时刷新模型树/渲染窗口，dirty 时只报告 Changed 不覆盖；sm_hub 内修改只更新内存，只有 Ctrl-S 才写入权威模型文件，且保存前重新检查外部修改，Changed/Missing/Unreadable 时拒绝盲目覆盖。CodeGen 尚未接入执行；Undo/Redo 仍禁用。
         ]]></note>
 
         <subsystem name="UI">
 
             <note><![CDATA[
-UI 子系统：只包含界面显示元素，统一运行在单一 UI 主线程；当前已落地的独立组件为自绘窗口标题栏和应用操作栏（Undo/Redo 按钮组、分隔线、CodeGen 按钮与 C/Rust 语言选择下拉框）；窗口主体暂时是空内容占位。
+UI 子系统：只包含界面显示元素，统一运行在单一 UI 主线程；全局主题启用 6px 常规控件圆角、8px 大表面圆角与 8px 窗口圆角；浮动窗口四角使用 8px 圆角；左右侧栏带 8px 外缩进并四角使用 8px 圆角，置于工作区 muted 画布底色之上；左右侧栏的 resizable 分隔手柄空闲时不绘制分隔线，仅在悬停/按下/拖拽时显示短圆角指示条；顶部标题栏与操作栏，下方为左右可调宽 dock 和中央多浮动窗口区域，最底部为文档状态栏；RootView 组装标题栏、操作栏、三栏工作区与状态栏。拖动/缩放瞬态指针状态留在 WindowSpace，窗口集合、焦点、z-order 和边界归 WindowManager。
             ]]></note>
+
+            <component name="RootView">
+
+                <note><![CDATA[
+窗口根组件（组合根）：唯一窗口的 GPUI 渲染根，持有 TitleBar 控件、ActionBar、OutlinePane、WindowSpace、InspectorPane、StatusBar 实体；创建并持有 DocumentSession 与 WindowManager，启动 UI 主线程 500ms 定时轮询 session.pollExternal，持有根焦点并将按键经 InputRouter 解析（Ctrl-S 调用 save）；订阅 OutlineEvent::Open 后先把选中 key 转发给 InspectorPane；qmodel 仅当点击对象为 SM statechart 时才调用 DocumentSession::renderTitle(key) 取得固定标题（qmodel 为所属 class 名、umodel 为文件名），按当前文档格式选择初始窗口尺寸（qmodel 440×320、umodel 520×420）交给 WindowManager::openRender 并重置渲染行选择，qmodel 的 package/class/attribute/operation 点击只更新选择与 Inspector、不弹出或重定向 HSM 渲染窗口；umodel 点击继续打开/更新唯一 UML 渲染窗口；订阅 WindowSpaceEvent::SelectRender 后通过 session.outlineKeyForRenderKey 和 selectionInfo 同步 Outline 归属节点与 Inspector；使用 h_resizable 组成左侧 200px 固定栏、中间 WindowSpace、右侧 260px 固定栏（侧栏内缩 8px 圆角），上方自绘标题栏与操作栏、下方 StatusBar；不直接解析模型、读写磁盘、绘制图形或管理浮动窗口状态。
+                ]]></note>
+            </component>
 
             <component name="TitleBar">
 
@@ -24,7 +31,7 @@ UI 子系统：只包含界面显示元素，统一运行在单一 UI 主线程�
                     <operation name="close()" type="void"/>
 
                     <note><![CDATA[
-标题栏按钮动作契约：Open/New 通过 FilesOps 选择并校验模型路径，并在内容区显示结果提示；最小化、最大化/还原、关闭按钮直接控制宿主窗口。
+标题栏按钮动作契约：Open 经 FilesOps 选择路径后通过 DocumentSession 读取并解析实际模型文件，不自动打开浮动窗口；New 经 FilesOps 选择路径后在内存中创建对应空模型模板并标记 dirty，不在 Ctrl-S 前写磁盘；最小化、最大化/还原、关闭按钮直接控制宿主窗口。
                     ]]></note>
                 </interface>
 
@@ -50,7 +57,147 @@ UI 子系统：只包含界面显示元素，统一运行在单一 UI 主线程�
 应用操作栏组件：位于标题栏正下方，将 Undo/Redo 图标按钮编为一组，右侧放置分隔线，再放置 CodeGen 图标按钮与 C/Rust 语言选择下拉框组成的功能组，并作为后续应用级功能按钮的固定容器。
                 ]]></note>
             </component>
+
+            <component name="OutlinePane">
+
+                <note><![CDATA[
+固定左侧 dock 组件：面板占位宽度 200px，内容外缩进 8px，可通过 resizable 分隔手柄横向调整（空闲不绘制分隔线，仅在悬停/按下/拖拽时显示短圆角指示条）；宿主窗口缩放时保持自身宽度，不随中央区域伸缩；不显示标题，四角使用 8px 圆角。对齐 main ExplorerPane 成熟模型树：text_sm 标签 + text_xs muted meta、12px 层级缩进、2px 行纵向内边距、4px 行间距；可折叠节点使用 12px 宽的 ▾/▸ 折叠槽和 12px 图标列（▣ package / ▢ class / ◈ SM / ƒ operation / ◇ attribute·interface / ▤ subsystem / ◫ component，按类型着色）；选中行使用 accent 背景，未选中 hover 使用 muted 背景，不再使用色点、左侧竖线和额外边框。有文档时展示解析后的模型树（qmodel：package/class/statechart/attribute/operation；umodel：package/subsystem/component/interface 及其 attribute/operation 成员），状态机显示为 SM + evt meta、成员显示类型 meta、interface 显示 role meta；dependency/realize 关系行被过滤，不显示在侧栏，也不再包含 Model source 入口；点击 qmodel 的 SM statechart 节点才打开/更新唯一 HSM 渲染窗口并聚焦该窗口，qmodel 其他节点只更新 Outline 选中与 Inspector；点击 umodel 模型节点将所选目标交给唯一 UML 渲染窗口并聚焦该窗口；渲染图点击元素时通过 setSelected 设置最近归属 Outline 节点（不重新打开渲染窗口）并展开其祖先；选中项在新文档 outline 中不存在时自动清除；无文档时显示 No model open — use New… or Open…。行支持右键菜单展示：按当前文档格式与节点类型生成候选操作草案，仅展示并关闭，不执行模型编辑或写模型。
+                ]]></note>
+            </component>
+
+            <component name="WindowSpace">
+
+                <note><![CDATA[
+中央工作空间组件：弹性占据左右 dock 之间的区域，作为多浮动窗口画布；初始没有任何窗口，不提供新建窗口按钮；从 WindowManager 读取窗口集合和焦点，绘制浮动窗口、标题栏、`</>` 模式切换按钮与关闭按钮，并将焦点、切换、关闭、移动和八向缩放请求转交 WindowManager，右下角缩放手柄显示 ◢ grip；默认渲染窗尺寸 HSM 440×320、UModel 520×420，最小 240×150；不提供固定文档绑定。渲染窗口按 RenderMode 内嵌只读 RenderPane 或可编辑 Editor：Diagram 模式下由 WindowSpace 在 DocumentSession revision 或渲染 key 变化时刷新对应 RenderSnapshot；订阅 RenderPane 选择事件并转发 WindowSpaceEvent::SelectRender，Outline 重新选择时重置渲染行选择；Source 模式下 Editor 与 DocumentSession 当前工作文本双向同步，外部重载时更新编辑器内容；拖拽和缩放的瞬态指针状态只保存在本组件内。
+                ]]></note>
+            </component>
+
+            <component name="RenderPane">
+
+                <note><![CDATA[
+只读渲染视图组件：接收 DocumentSession 的 RenderSnapshot，并在窗口内绘制线性层级图。qmodel 的 outline 节点（含 package/class/statechart/attribute/operation）一律解析到所属或子树的 statechart 范围，使用 qmodel-core::layout::layout_statechart，只渲染状态机内容（不混入 model/package/class/attribute/operation 等结构行，那些只留在 Outline；无 statechart 时回退文本；`SM statechart` 标题 lead=4，左缘与下方状态树形导线 x=MARGIN+4 对齐）；绘制状态层级导线、初始/历史标记（历史行与 via="history" 目标统一为背景填充圆 + 蓝色描边 + H/H* 文本）、选项菱形（背景填充 + 蓝色描边）、内部转换方块、转换箭头、共享 lane 节点、交叉净空 halo 与选中行高亮。umodel 节点使用 umodel-core::layout::layout 绘制 package/subsystem/component/interface 图标、依赖/实现边与共享 lane；与 HSM 渲染逐项对齐：元素行绘制层级导线（#8fa8bd，选中焦点加粗 1.6/3.6）、图标与 rail（rail 3.5/5.0）、依赖/实现关系行作为转换样式行在名称前绘制箭头图标且不绘制 rail、interface 成员行绘制属性/操作图标且不绘制 rail；链接先铺背景 halo 再绘制，选中链接最后加粗（线宽 1.2/3.2、箭头 4.0/5.5、halo 7/11），实心/空心头及空心图标均使用当前渲染背景填充，空心轮廓与 HSM 统一为 1.2/2.4；名称统一 bold 14px（普通 #f0f0f0、选中 #ffd27f），meta 统一 normal 14px MatterDetail 灰 #c0c0c0、选中不改变颜色；关系语义色只用于箭头/rail 等图形，不用于标签文字。布局为空或解析不可用时回退为原始 XML 文本。当前图视图只读，但渲染行支持点击选择：点击行发出 RenderEvent::Select 驱动 Outline/Inspector，选中行使用柔和 focus 洗底与左 accent 条（不再画整行亮边框），未选中行使用更淡 hover，仅保留本地折叠集合和选中行 key；不执行模型编辑、添加/删除或写模型；右键行按元素类型展示只读候选操作菜单草案（仅展示并关闭，不执行命令），也不直接读取 DocumentSession；折叠命中只重新计算当前视图形状，不回写模型。图元绘制、配色、LinkMetrics、选中高亮、hover/折叠命区与 canvas 外壳统一调用 RenderCommon。
+                ]]></note>
+            </component>
+
+            <component name="RenderCommon">
+
+                <note><![CDATA[
+共享渲染层（无状态辅助组件）：由 ui/render_common.rs 承载，集中 HSM 与 UML 两条渲染管线共用的视觉词汇、几何图元与交互外壳——线/折线/填充/矩形/圆/折叠三角绘制，字号 14px 与调色板（焦点 #ffb020、选中文字 #ffd27f、正文 #f0f0f0、详情 #c0c0c0、折叠 #d0d0d0、层级导线 #8fa8bd、rail #e89a9a、dependency #b8cce0、realize #c4b4dc、interface #a8d0c4、orphan #f0a0a0），LinkMetrics（线宽 1.2/3.2、箭头 4.0/5.5、长度 7/9、halo 7/11、空心轮廓 1.2/2.4），rail/guide/history/dot 尺寸，实心与背景填充空心箭头，选中行使用柔和圆角 focus 洗底 + 左侧 accent 条（不画整行亮边框），canvas/图层外壳，行 hover（未选中行浅色）与可点击选择/折叠 hit 覆盖层。不持有状态、不解析模型、不决定布局；qmodel/umodel 管线只保留各自布局适配和语义图形，共享风格调整只需修改此组件。
+                ]]></note>
+            </component>
+
+            <component name="ElementMenu">
+
+                <note><![CDATA[
+共享右键菜单展示层（无状态辅助组件）：由 ui/element_menu.rs 承载；根据模型格式和元素类型生成只读候选操作菜单草案，菜单项点击仅关闭菜单，不执行模型编辑、不写文件、不触发命令；不提供 Rename（后续由右侧 Inspector 编辑），Delete 项使用 danger 红色渲染；qmodel 覆盖 package/class/statechart/attribute/operation/state/entry/exit/initial/history/transition/branch，umodel 覆盖 package/subsystem/component/interface/attribute/operation/dependency/realize，未知类型显示禁用的 No actions available；由 OutlinePane 行与 RenderPane 渲染行触发。
+                ]]></note>
+            </component>
+
+            <component name="InspectorPane">
+
+                <note><![CDATA[
+固定右侧 dock 组件：面板占位宽度 260px，内容外缩进 8px，可通过 resizable 分隔手柄横向调整（空闲不绘制分隔线，仅在悬停/按下/拖拽时显示短圆角指示条）；宿主窗口缩放时保持自身宽度，不随中央区域伸缩；不显示标题，四角使用 8px 圆角。绑定 Outline 或渲染窗口当前选中节点，经 DocumentSession::selectionInfo(key) 获取并展示真实元素属性（渲染行键也按 layout key 解析到具体 state/transition/umodel 元素）：标题为 `{kind} {name}` / `SM (statechart)`，字段包括 Kind、Name、Type/Event type、Role/Super/Visibility/Modifiers、States/Initial target、Doc/Note、Code 与 Line；代码与说明以 mono 块展示；未选中时提示 `Select a node in the Outline.`，无文档时提示 `No model open — use New… or Open…`；不再展示文档路径/窗口计数等提示信息。
+                ]]></note>
+            </component>
+
+            <component name="StatusBar">
+
+                <note><![CDATA[
+底部文档状态栏组件：高度 24px，背景与根窗口一致，顶部细边框分隔；读取 DocumentSession 展示当前文档路径（长路径截断）、Format · Saved/Modified、File 状态、Diagnostics 数量与首个 Error（danger 色截断）；无文档时显示 No model open；右侧固定显示 sm_hub。承接从 Inspector 移出的文档级元数据，不展示聚焦窗口或窗口计数。
+                ]]></note>
+            </component>
         </subsystem>
+
+        <component name="WindowManager">
+
+            <interface name="IWindowManager" role="provides">
+                <operation name="openRender(key, title, size)" type="WindowId"/>
+                <operation name="toggleRenderSource(id)" type="void"/>
+                <operation name="clearWindows()" type="void"/>
+                <operation name="closeWindow(id)" type="void"/>
+                <operation name="focusWindow(id)" type="void"/>
+                <operation name="setWindowBounds(id, bounds)" type="void"/>
+                <operation name="windows()" type="[FloatingWindow]"/>
+                <operation name="focusedId()" type="Option&lt;WindowId>"/>
+
+                <note><![CDATA[
+窗口管理契约：维护窗口集合的 z-order（末尾为最上层）、当前焦点窗口、级联新窗口位置和每窗 FloatingBounds；初始窗口集合为空。新渲染窗口采用 main 节奏：级联位置 x=48+step×26、y=48+step×22，初始尺寸 HSM 440×320、UModel 520×420，最小 240×150；WindowContent 只有 Render { key, mode }，mode 为 Diagram 或 Source：openRender 对当前文档（含特定 umodel 文件）最多保留一个渲染窗口，已有渲染窗口时只更新其 key、固定标题并将 mode 切回 Diagram 后置顶聚焦（标题来自 DocumentSession::renderTitle：qmodel 显示所属 class 名，umodel 显示文件名，不因选择子节点而变动），不存在时才创建，不再按所选元素新建窗口；toggleRenderSource 在 Diagram 与 Source 之间切换并聚焦；clearWindows 在切换文档时清空窗口；focusWindow 置顶并更新焦点，closeWindow 移除窗口并回退焦点；focusedId 返回当前焦点窗口 id 供 WindowSpace 判定活动窗口高亮。
+                ]]></note>
+            </interface>
+
+            <note><![CDATA[
+WindowManager 组件：位于 UI 之外的应用状态层，管理浮动窗口集合、z-order、焦点、边界和内容描述符；不拥有文档文本、不读取或写入文件、不解析或渲染模型、不负责指针拖动/缩放的瞬态状态、不直接操作宿主 OS 窗口。
+            ]]></note>
+        </component>
+
+        <component name="DocumentSession">
+
+            <interface name="IDocumentSession" role="provides">
+                <operation name="open(path)" type="Result&lt;(), String>"/>
+                <operation name="newAt(path)" type="void"/>
+                <operation name="setText(text)" type="void"/>
+                <operation name="setError(error)" type="void"/>
+                <operation name="save()" type="Result&lt;(), String>"/>
+                <operation name="pollExternal()" type="void"/>
+                <operation name="hasDocument()" type="bool"/>
+                <operation name="path()" type="Option&lt;PathBuf>"/>
+                <operation name="format()" type="Option&lt;ModelFormat>"/>
+                <operation name="text()" type="String"/>
+                <operation name="revision()" type="u64"/>
+                <operation name="dirty()" type="bool"/>
+                <operation name="fileStatus()" type="FileStatus"/>
+                <operation name="error()" type="Option&lt;String>"/>
+                <operation name="diagnostics()" type="[ModelDiagnostic]"/>
+                <operation name="outline()" type="[OutlineNode]"/>
+                <operation name="renderNode(key)" type="Option&lt;String>"/>
+                <operation name="selectionInfo(key)" type="Option&lt;InspectorInfo>"/>
+                <operation name="outlineKeyForRenderKey(key)" type="Option&lt;String>"/>
+                <operation name="renderSnapshot(key)" type="Option&lt;RenderSnapshot>"/>
+                <operation name="renderTitle(key)" type="Option&lt;String>"/>
+
+                <note><![CDATA[
+单文档会话契约：open 读取实际 UTF-8 文件、按扩展名选择 qmodel/umodel、调用 ModelCore 解析校验并由 FileMonitor 记录基线；解析失败仍保留文本以便编辑，但 outline 为空。newAt 创建内存空模板、dirty=true、文件状态 Untracked，且不写磁盘。setText 只更新内存工作文本并相对磁盘基线计算 dirty；parse 成功时刷新 parsed 缓存、outline、render source 与 RenderTarget，语法暂时错误时保留上一次有效缓存但返回 diagnostics。save 先检查 FileMonitor：Changed/Missing/Unreadable 拒绝覆盖；Current/Untracked 时写入当前文本，成功后更新磁盘基线并清除 dirty。pollExternal 每 500ms 由 UI 主线程调用：Changed 且非 dirty 时自动从磁盘重载并刷新缓存/revision；Changed 且 dirty 时只保留 Changed 状态、不覆盖本地修改；Missing/Unreadable 只报告状态。renderSnapshot 返回 Statechart/UModelLayout/Text 快照：Statechart 携带原文档、所选布局 key、class 与 statechart 节点；UModelLayout 携带原文档与所选布局 key；Text 为回退 XML 文本；selectionInfo 同时支持 Outline key 和渲染行 layout key；outlineKeyForRenderKey 返回渲染行键最近归属的 Outline key；revision 只在文本重载/打开/新建/编辑时增加，保存和状态变化不增加。
+                ]]></note>
+            </interface>
+
+            <note><![CDATA[
+DocumentSession 组件：位于 UI 之外的应用状态层，是当前打开模型文档的唯一所有者，持有工作文本、最后确认磁盘文本、dirty 标志、解析缓存、诊断、OutlineNode（含 meta）、render 源文本映射、RenderTarget 映射（node/class/statechart/layout key）和 FileMonitor 基线；不启动独立后台线程，由根视图以 UI 线程定时器轮询外部变化；不执行图形绘制、布局计算或代码生成。selectionInfo 先按 Outline key 的 RenderTarget.node，找不到时按渲染行 layout key 解析已解析 XML 节点并生成 InspectorInfo（标题 + Kind/Name/Type/Event type/Role/Super/Visibility/Modifiers/States/Initial target/Entry/Exit/Trigger/Target/Via/Guard/Action/Doc/Note/Code/Line 字段，压缩空字段）；outlineKeyForRenderKey 将渲染行键沿父链映射到最近 Outline 节点；renderNode 保留节点源片段读取；renderSnapshot 返回当前选中节点对应的 statechart-only 或 UML 结构渲染快照；renderTitle 固定返回渲染窗口标题——qmodel 为所属 class 名（不随 class 内子节点选择变化），umodel 为该 umodel 文件名（不随所选 UML 元素变化）。setError 记录文件路径选择或打开错误，供 StatusBar 显示。
+            ]]></note>
+        </component>
+
+        <component name="ModelCore">
+
+            <interface name="IModelCore" role="provides">
+                <operation name="parseModel(format, text)" type="Result&lt;ParsedModel, ModelParseError>"/>
+                <operation name="validateModel(format, text)" type="[ModelDiagnostic]"/>
+                <operation name="canonicalizeModel(format, text)" type="Result&lt;String, ModelParseError>"/>
+
+                <note><![CDATA[
+纯文本模型契约：format 区分 QModel/UModel；parseModel 返回对应解析文档或带行号的解析错误；validateModel 返回 Error/Warning 级别、行号与消息的诊断列表；canonicalizeModel 返回规范化文本。输入输出只含文本、解析文档和诊断，不触发文件读写或 UI 操作。
+                ]]></note>
+            </interface>
+
+            <note><![CDATA[
+ModelCore 组件：位于 UI 之外的应用层纯后端，包装 qmodel-core 与 umodel-core 的 XML parser、语义/结构 checker 和 canonical writer；DocumentSession 已调用 parseModel 与 validateModel 驱动打开、编辑和外部重载，canonicalizeModel 仍作为独立纯文本能力保留；不操作文件系统、GPUI 或窗口，不持有文档会话状态。
+            ]]></note>
+        </component>
+
+        <component name="FileMonitor">
+
+            <interface name="IFileMonitor" role="provides">
+                <operation name="observe(path, bytes)" type="void"/>
+                <operation name="check(path)" type="Result&lt;FileStatus, FileMonitorError>"/>
+                <operation name="forget(path)" type="void"/>
+
+                <note><![CDATA[
+文件监控契约：observe 在成功加载、外部重载或保存后记录该路径最后一次确认的原始字节内容指纹；check 读取当前磁盘内容并与基线比较，返回 Untracked/Current/Changed/Missing，除 NotFound 外的读取错误以 FileMonitorError 返回，由 DocumentSession 映射为 Unreadable；forget 在切换文档时移除旧路径跟踪。判断基于内容长度与 FNV-1a 哈希，覆盖同长度原地改写，不依赖时间戳，也不持有文档正文。check 只报告磁盘事实，不做冲突决策；保存前重新 check，发现 Changed/Missing/Unreadable 时禁止盲目覆盖；只有成功加载或保存后才 observe 新基线。FileMonitor 不写文件、不改文档、不启动后台线程。
+                ]]></note>
+            </interface>
+
+            <note><![CDATA[
+FileMonitor 组件：位于 UI 之外的应用后端，提供 observe/check/forget 能力并有单元测试覆盖；已作为 DocumentSession 的内部状态用于实际文件打开、定时外部变化检测、保存冲突过滤和文档切换清理；不直接接触 UI、ModelCore、渲染或代码生成。
+            ]]></note>
+        </component>
 
         <component name="InputRouter">
 
@@ -58,12 +205,12 @@ UI 子系统：只包含界面显示元素，统一运行在单一 UI 主线程�
                 <operation name="resolveKey(event)" type="Option&lt;UiAction>"/>
 
                 <note><![CDATA[
-键盘事件归一化契约：仅精确 Ctrl-Z 映射为 Undo、精确 Ctrl-Y 映射为 Redo；忽略 Ctrl 之外的修饰键组合与按键自动重复（is_held）；每次非重复按键最多解析出一个动作，不执行动作、不持有撤销/重做历史栈。
+键盘事件归一化契约：仅精确 Ctrl-Z 映射为 Undo、Ctrl-Y 映射为 Redo、Ctrl-S 映射为 Save；忽略 Ctrl 之外的修饰键组合与按键自动重复（is_held）；每次非重复按键最多解析出一个动作。Ctrl-S 由根视图调用 DocumentSession::save 写入权威文件；Undo/Redo 尚未接入历史栈，仍只消费快捷键不执行动作。
                 ]]></note>
             </interface>
 
             <note><![CDATA[
-输入路由组件：位于 UI 之外，把 GPUI 键盘事件统一归一化为语义 UI 动作；当前动作结果交由 UI 根组件处理，与按钮共用同一动作语义。
+输入路由组件：位于 UI 之外，把 GPUI 键盘事件统一归一化为语义动作；根视图持有焦点并消费动作，Ctrl-S 触发保存，Undo/Redo 等待历史栈。
             ]]></note>
         </component>
 
@@ -83,6 +230,25 @@ FilesOps 策略组件：把原生路径选择结果收敛为模型文件策略�
             ]]></note>
         </component>
     </package>
-    <dependency from="Application::InputRouter" to="Application::UI::ActionBar::IActionBar" label="maps Ctrl-Z/Ctrl-Y to undo/redo actions"/>
-    <dependency from="Application::UI::TitleBar" to="Application::FilesOps::IFilesOps" label="Open/New use model path policy"/>
+    <dependency from="Application::UI::RootView" to="Application::UI::TitleBar" label="hosts title bar and handles Open/New controls"/>
+    <dependency from="Application::UI::RootView" to="Application::UI::ActionBar" label="hosts action bar"/>
+    <dependency from="Application::UI::RootView" to="Application::UI::OutlinePane" label="hosts outline and subscribes Open selection events"/>
+    <dependency from="Application::UI::RootView" to="Application::UI::WindowSpace" label="hosts floating window canvas and subscribes render selection events"/>
+    <dependency from="Application::UI::RootView" to="Application::UI::InspectorPane" label="hosts inspector and forwards outline/render selected key"/>
+    <dependency from="Application::UI::RootView" to="Application::UI::StatusBar" label="hosts document status bar"/>
+    <dependency from="Application::UI::RootView" to="Application::DocumentSession::IDocumentSession" label="owns session; open/new/setError/save/poll/format"/>
+    <dependency from="Application::UI::RootView" to="Application::WindowManager::IWindowManager" label="owns manager; opens render window and clears windows"/>
+    <dependency from="Application::UI::RootView" to="Application::FilesOps::IFilesOps" label="Open/New choose model paths"/>
+    <dependency from="Application::UI::RootView" to="Application::InputRouter::IInputRouter" label="resolves keyboard shortcuts and triggers save"/>
+    <dependency from="Application::UI::OutlinePane" to="Application::DocumentSession::IDocumentSession" label="reads outline tree/meta and document presence; clears invalid selection; setSelected from render rows"/>
+    <dependency from="Application::UI::OutlinePane" to="Application::UI::ElementMenu" label="builds type-specific read-only context menu from outline rows"/>
+    <dependency from="Application::UI::WindowSpace" to="Application::DocumentSession::IDocumentSession" label="reads render snapshots and edits full model source"/>
+    <dependency from="Application::UI::WindowSpace" to="Application::UI::RenderPane" label="hosts read-only diagram views and subscribes row selection events"/>
+    <dependency from="Application::UI::WindowSpace" to="Application::WindowManager::IWindowManager" label="renders and edits floating window collection"/>
+    <dependency from="Application::UI::RenderPane" to="Application::UI::RenderCommon" label="uses shared primitives, palette, link metrics, selection, overlays and canvas shell"/>
+    <dependency from="Application::UI::RenderPane" to="Application::UI::ElementMenu" label="builds type-specific read-only context menu from rendered rows"/>
+    <dependency from="Application::UI::InspectorPane" to="Application::DocumentSession::IDocumentSession" label="reads selected Outline or render row InspectorInfo"/>
+    <dependency from="Application::UI::StatusBar" to="Application::DocumentSession::IDocumentSession" label="reads document path, format, dirty/file status, diagnostics and error"/>
+    <dependency from="Application::DocumentSession" to="Application::ModelCore::IModelCore" label="parses and validates model text"/>
+    <dependency from="Application::DocumentSession" to="Application::FileMonitor::IFileMonitor" label="tracks disk baseline and external changes"/>
 </umodel>
