@@ -1,5 +1,6 @@
-/// Transient render focus state: hover temporarily overrides the selected
-/// element focus, and mouse leave restores selection focus.
+/// Transient render hover state. Selection focus is owned separately by the
+/// persistent selected key; hover is an orthogonal transient focus layer.
+/// Mouse leave only clears this hover layer and never changes selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HoverTarget {
     token: usize,
@@ -50,15 +51,10 @@ impl RenderFocus {
         false
     }
 
-    pub fn effective_key<'a>(
-        &'a self,
-        selected_key: Option<&'a str>,
-        focus_active: bool,
-    ) -> Option<&'a str> {
-        self.hovered
-            .as_ref()
-            .map(|target| target.key.as_str())
-            .or_else(|| focus_active.then_some(selected_key).flatten())
+    /// The transient hover focus key, kept independent from the persistent
+    /// clicked/selection focus key.
+    pub fn hovered_key(&self) -> Option<&str> {
+        self.hovered.as_ref().map(|target| target.key.as_str())
     }
 }
 
@@ -67,29 +63,17 @@ mod tests {
     use super::RenderFocus;
 
     #[test]
-    fn hover_overrides_selection_and_leave_restores_it() {
+    fn hover_is_an_independent_transient_key() {
         let mut focus = RenderFocus::new();
-        assert_eq!(
-            focus.effective_key(Some("selected"), true),
-            Some("selected")
-        );
-        assert_eq!(focus.effective_key(Some("selected"), false), None);
+        assert_eq!(focus.hovered_key(), None);
 
         assert!(focus.enter_hovered(1, "hovered".into()));
         assert!(!focus.enter_hovered(1, "hovered".into()));
-        assert_eq!(focus.effective_key(Some("selected"), true), Some("hovered"));
-        assert_eq!(
-            focus.effective_key(Some("selected"), false),
-            Some("hovered")
-        );
+        assert_eq!(focus.hovered_key(), Some("hovered"));
 
         assert!(focus.leave_hovered(1));
         assert!(!focus.leave_hovered(1));
-        assert_eq!(
-            focus.effective_key(Some("selected"), true),
-            Some("selected")
-        );
-        assert_eq!(focus.effective_key(Some("selected"), false), None);
+        assert_eq!(focus.hovered_key(), None);
     }
 
     #[test]
@@ -100,9 +84,9 @@ mod tests {
         // leave; the old token must not erase the new hover.
         assert!(focus.enter_hovered(2, "row-b".into()));
         assert!(!focus.leave_hovered(1));
-        assert_eq!(focus.effective_key(None, false), Some("row-b"));
+        assert_eq!(focus.hovered_key(), Some("row-b"));
         assert!(focus.leave_hovered(2));
-        assert_eq!(focus.effective_key(None, false), None);
+        assert_eq!(focus.hovered_key(), None);
 
         assert!(!focus.clear_hover());
     }
