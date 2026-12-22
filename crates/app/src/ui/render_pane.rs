@@ -67,6 +67,7 @@ pub struct RenderPane {
     snapshot: Option<RenderSnapshot>,
     selected_key: Option<String>,
     focus_active: bool,
+    selection_cleared: bool,
     focus: RenderFocus,
     folded: std::collections::HashSet<String>,
 }
@@ -79,6 +80,7 @@ impl RenderPane {
             snapshot: None,
             selected_key: None,
             focus_active: true,
+            selection_cleared: false,
             focus: RenderFocus::new(),
             folded: std::collections::HashSet::new(),
         }
@@ -86,12 +88,17 @@ impl RenderPane {
 
     pub fn set_snapshot(&mut self, snapshot: Option<RenderSnapshot>, cx: &mut Context<Self>) {
         let was_first = self.snapshot.is_none();
-        self.selected_key = snapshot_selected_key(snapshot.as_ref());
-        self.focus_active = if was_first {
-            false
+        if was_first {
+            self.selected_key = snapshot_selected_key(snapshot.as_ref());
+            self.focus_active = false;
+            self.selection_cleared = false;
+        } else if self.selection_cleared {
+            self.selected_key = None;
+            self.focus_active = false;
         } else {
-            self.focus_active && self.selected_key.is_some()
-        };
+            self.selected_key = snapshot_selected_key(snapshot.as_ref());
+            self.focus_active = self.focus_active && self.selected_key.is_some();
+        }
         self.focus.clear_hover();
         self.snapshot = snapshot;
         cx.notify();
@@ -99,11 +106,12 @@ impl RenderPane {
 
     pub fn reset_selection(&mut self, cx: &mut Context<Self>) {
         let selected = snapshot_selected_key(self.snapshot.as_ref());
-        let changed = self.selected_key != selected || !self.focus_active;
+        let changed = self.selection_cleared || self.selected_key != selected || !self.focus_active;
         let hover_changed = self.focus.clear_hover();
         if changed {
             self.selected_key = selected;
             self.focus_active = true;
+            self.selection_cleared = false;
         }
         if changed || hover_changed {
             cx.notify();
@@ -112,12 +120,20 @@ impl RenderPane {
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         let hover_changed = self.focus.clear_hover();
-        if self.selected_key.is_none() && !self.focus_active && !hover_changed {
-            return;
-        }
-        self.selected_key = None;
+        let changed =
+            self.selected_key.take().is_some() || self.focus_active || !self.selection_cleared;
         self.focus_active = false;
-        cx.notify();
+        self.selection_cleared = true;
+        if changed || hover_changed {
+            cx.notify();
+        }
+    }
+
+    fn selected_key_for_view<'a>(&'a self, snapshot_selected_key: &'a str) -> Option<&'a str> {
+        if self.selection_cleared {
+            return None;
+        }
+        self.selected_key.as_deref().or(Some(snapshot_selected_key))
     }
 
     fn enter_hovered(&mut self, token: usize, key: String, cx: &mut Context<Self>) {
@@ -134,7 +150,10 @@ impl RenderPane {
 
     fn select_key(&mut self, key: String, cx: &mut Context<Self>) {
         let hover_changed = self.focus.clear_hover();
-        if self.selected_key.as_deref() == Some(key.as_str()) && self.focus_active {
+        if !self.selection_cleared
+            && self.selected_key.as_deref() == Some(key.as_str())
+            && self.focus_active
+        {
             if hover_changed {
                 cx.notify();
             }
@@ -142,6 +161,7 @@ impl RenderPane {
         }
         self.selected_key = Some(key.clone());
         self.focus_active = true;
+        self.selection_cleared = false;
         cx.emit(RenderEvent::Select { key });
         cx.notify();
     }
@@ -242,8 +262,6 @@ struct QRowVis {
 struct QLinkVis {
     row: usize,
     row_key: String,
-    source_row: Option<usize>,
-    target_row: usize,
     net: usize,
     x: f32,
     row_y: f32,
@@ -497,7 +515,6 @@ struct URowVis {
 struct ULinkVis {
     row_key: String,
     source_row: usize,
-    target_row: usize,
     x: f32,
     start_x: f32,
     source_y: f32,
@@ -812,15 +829,9 @@ fn q_layout_rows(
         if l.row >= rows.len() || l.target_row >= rows.len() {
             continue;
         }
-        let source_depth = layout.rows[l.row].depth;
-        let source_row = (0..l.row).rev().find(|&idx| {
-            rows[idx].kind == QRowKind::State && layout.rows[idx].depth + 1 == source_depth
-        });
         links.push(QLinkVis {
             row: l.row,
             row_key: rows[l.row].key.clone(),
-            source_row,
-            target_row: l.target_row,
             net: l.net,
             x: lane0 + l.lane as f32 * LANE_GAP,
             row_y: rows[l.row].y,
@@ -901,6 +912,26 @@ struct FocusScope {
     links: HashSet<usize>,
 }
 
+fn q_link_in_focus_scope(
+    rows: &[QRowVis],
+    mut row: usize,
+    focus_row: usize,
+    level_one: &HashSet<usize>,
+) -> bool {
+    loop {
+        if row == focus_row || level_one.contains(&row) {
+            return true;
+        }
+        if rows[row].kind != QRowKind::Branch {
+            return false;
+        }
+        let Some(parent) = rows[row].parent_row else {
+            return false;
+        };
+        row = parent;
+    }
+}
+
 fn q_focus_scope(
     doc: &qxml::Doc,
     rows: &[QRowVis],
@@ -912,49 +943,18 @@ fn q_focus_scope(
         scope.all = true;
         return scope;
     }
+    // Every non-root row uses the same hierarchy rule regardless of its
+    // element kind: focus the row, its immediate child rows, and the
+    // transition lines owned by those rows (including branch chains below
+    // a focused/direct-child transition).
     scope.rows.insert(focus_row);
-    let selected_kind = rows[focus_row].kind;
-    let focus_target = if matches!(selected_kind, QRowKind::Entry | QRowKind::Exit) {
-        q_direct_parent(doc, rows, focus_row).unwrap_or(focus_row)
-    } else {
-        focus_row
-    };
-    if focus_target != focus_row {
-        scope.rows.insert(focus_target);
-    }
-    let focus_kind = rows[focus_target].kind;
-    if matches!(
-        focus_kind,
-        QRowKind::Tran | QRowKind::Initial | QRowKind::History | QRowKind::Branch
-    ) {
-        for (i, link) in links.iter().enumerate() {
-            let incident = link.row == focus_target
-                || link.target_row == focus_target
-                || link.source_row == Some(focus_target);
-            if incident {
-                scope.links.insert(i);
-                scope.rows.insert(link.row);
-                scope.rows.insert(link.target_row);
-                if let Some(source) = link.source_row {
-                    scope.rows.insert(source);
-                }
-            }
-        }
-    } else {
-        // Highlight the focused hierarchy node and all its immediate child
-        // rows (without recursing), plus transition links owned by those
-        // immediate children regardless of their element kind.
-        let level_one: HashSet<usize> = (0..rows.len())
-            .filter(|&i| i != focus_target && q_direct_parent(doc, rows, i) == Some(focus_target))
-            .collect();
-        scope.rows.extend(level_one.iter().copied());
-        // Only lines owned by a direct child row are part of this level.
-        // A child state's initial/transition rows are one level deeper and
-        // must stay dimmed when its parent state is focused.
-        for (i, link) in links.iter().enumerate() {
-            if level_one.contains(&link.row) {
-                scope.links.insert(i);
-            }
+    let level_one: HashSet<usize> = (0..rows.len())
+        .filter(|&i| i != focus_row && q_direct_parent(doc, rows, i) == Some(focus_row))
+        .collect();
+    scope.rows.extend(level_one.iter().copied());
+    for (i, link) in links.iter().enumerate() {
+        if q_link_in_focus_scope(rows, link.row, focus_row, &level_one) {
+            scope.links.insert(i);
         }
     }
     scope
@@ -1071,12 +1071,15 @@ fn q_model_inner(
                 r.dimmed,
                 DIM_STRUCTURE,
             );
+            let icon_slot = 14.0;
+            // The state hierarchy guide for top-level states is drawn at
+            // x = row.x + 4. Center the statechart glyph on that guide.
             inner = inner.child(
                 div()
                     .absolute()
-                    .left(px(r.x + 4.0))
+                    .left(px(r.x + 4.0 - icon_slot / 2.0))
                     .top(px(r.y - ROW / 2.0))
-                    .w(px(14.0))
+                    .w(px(icon_slot))
                     .h(px(ROW))
                     .flex()
                     .items_center()
@@ -1305,7 +1308,6 @@ fn u_layout_rows(
         links.push(ULinkVis {
             row_key: rows[l.source_row].key.clone(),
             source_row: l.source_row,
-            target_row: l.target_row,
             x: lane0 + l.lane as f32 * LANE_GAP,
             start_x: rows[l.source_row].label_end + 6.0,
             source_y: rows[l.source_row].y,
@@ -1325,46 +1327,23 @@ fn u_layout_rows(
 
 fn u_focus_scope(rows: &[URowVis], links: &[ULinkVis], focus_row: usize) -> FocusScope {
     let mut scope = FocusScope::default();
-    let selected_kind = rows[focus_row].kind;
-    if rows[focus_row].parent_row.is_none()
-        && !selected_kind.is_relation()
-        && !selected_kind.is_member()
-    {
+    if rows[focus_row].parent_row.is_none() {
         scope.all = true;
         return scope;
     }
+    // UML views follow the same hierarchy-only rule: focus the row, its
+    // immediate child rows, and the relation lines owned by those rows.
     scope.rows.insert(focus_row);
-    if selected_kind.is_relation() {
-        for (i, link) in links.iter().enumerate() {
-            let source_element = rows[link.source_row].parent_row;
-            let incident = link.source_row == focus_row
-                || source_element == Some(focus_row)
-                || link.target_row == focus_row;
-            if incident {
-                scope.links.insert(i);
-                scope.rows.insert(link.source_row);
-                scope.rows.insert(link.target_row);
-                if let Some(source_element) = source_element {
-                    scope.rows.insert(source_element);
-                }
-            }
-        }
-    } else {
-        // Highlight the focused element and its immediate child rows. A
-        // relation row is a child of its source element, so only direct child
-        // relation rows are in this level; relations under child elements are
-        // one level deeper and stay dimmed.
-        let level_one: HashSet<usize> = rows
-            .iter()
-            .enumerate()
-            .filter(|&(i, row)| i != focus_row && row.parent_row == Some(focus_row))
-            .map(|(i, _)| i)
-            .collect();
-        scope.rows.extend(level_one.iter().copied());
-        for (i, link) in links.iter().enumerate() {
-            if level_one.contains(&link.source_row) {
-                scope.links.insert(i);
-            }
+    let level_one: HashSet<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|&(i, row)| i != focus_row && row.parent_row == Some(focus_row))
+        .map(|(i, _)| i)
+        .collect();
+    scope.rows.extend(level_one.iter().copied());
+    for (i, link) in links.iter().enumerate() {
+        if link.source_row == focus_row || level_one.contains(&link.source_row) {
+            scope.links.insert(i);
         }
     }
     scope
@@ -1592,8 +1571,7 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let selected_for_view =
-                    self.selected_key.as_deref().or(Some(selected_key.as_str()));
+                let selected_for_view = self.selected_key_for_view(selected_key.as_str());
                 let selected_focus_key = self.focus_active.then_some(selected_for_view).flatten();
                 let hover_focus_key = self.focus.hovered_key();
                 let (rows, links, dots, content_w, content_h, selected_row) = q_layout_rows(
@@ -1631,8 +1609,7 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let selected_for_view =
-                    self.selected_key.as_deref().or(Some(selected_key.as_str()));
+                let selected_for_view = self.selected_key_for_view(selected_key.as_str());
                 let selected_focus_key = self.focus_active.then_some(selected_for_view).flatten();
                 let hover_focus_key = self.focus.hovered_key();
                 let (rows, links, content_w, content_h, selected_row) = u_layout_rows(
@@ -1658,9 +1635,13 @@ impl Render for RenderPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{QLinkVis, QRowVis, apply_qmodel_focus};
+    use super::{
+        QLinkVis, QRowVis, RenderPane, ULinkVis, URowVis, apply_qmodel_focus, q_focus_scope,
+        u_focus_scope,
+    };
     use qmodel_core::layout::RowKind as QRowKind;
     use qmodel_core::xml as qxml;
+    use umodel_core::layout::{RelKind, RowKind as URowKind};
 
     fn q_row(node: usize, kind: QRowKind, tparent_row: Option<usize>) -> QRowVis {
         QRowVis {
@@ -1686,12 +1667,10 @@ mod tests {
         }
     }
 
-    fn q_link(row: usize, source_row: Option<usize>, target_row: usize, net: usize) -> QLinkVis {
+    fn q_link(row: usize, net: usize) -> QLinkVis {
         QLinkVis {
             row,
             row_key: format!("n{row}"),
-            source_row,
-            target_row,
             net,
             x: 0.0,
             row_y: 0.0,
@@ -1753,7 +1732,7 @@ mod tests {
             q_row(child, QRowKind::State, Some(0)),
             q_row(child_init, QRowKind::Initial, None),
         ];
-        let mut links = vec![q_link(1, Some(0), 2, 0), q_link(3, Some(2), 0, 1)];
+        let mut links = vec![q_link(1, 0), q_link(3, 1)];
 
         apply_qmodel_focus(&doc, &mut rows, &mut links, &mut [], Some(0), None);
 
@@ -1797,7 +1776,7 @@ mod tests {
             q_row(child, QRowKind::State, Some(0)),
             q_row(child_init, QRowKind::Initial, None),
         ];
-        let mut links = vec![q_link(1, Some(0), 2, 0), q_link(3, Some(2), 0, 1)];
+        let mut links = vec![q_link(1, 0), q_link(3, 1)];
 
         // Selected row 0 (persistent A) and hovered row 2 (transient B) both
         // contribute their one-level scopes; A is not cancelled by B.
@@ -1809,5 +1788,176 @@ mod tests {
         assert!(!rows[3].dimmed);
         assert!(links[0].focused);
         assert!(links[1].focused);
+    }
+
+    fn node_with_attr(doc: &qxml::Doc, tag: &str, key: &str, value: &str) -> usize {
+        doc.nodes
+            .iter()
+            .position(|n| n.tag == tag && n.attrs.iter().any(|(k, v)| k == key && v == value))
+            .unwrap()
+    }
+
+    #[test]
+    fn transition_focus_highlights_its_direct_children_by_hierarchy() {
+        let text = r#"<model format="qmodel-1" framework="qpc">
+  <package name="P">
+    <class name="C">
+      <statechart evt="E">
+        <state name="pedsFlash">
+          <tran trig="TIMEOUT">
+            <choice>
+              <guard>me->flashCtr != 0U</guard>
+              <choice>
+                <guard>Pelican_isFlashOn(me)</guard>
+                <else target="idle"/>
+              </choice>
+              <else><action>flash();</action></else>
+            </choice>
+            <else target="idle"/>
+          </tran>
+        </state>
+        <state name="idle"/>
+      </statechart>
+    </class>
+  </package>
+</model>"#;
+        let doc = qxml::parse(text).unwrap();
+        let timeout = node_with_attr(&doc, "tran", "trig", "TIMEOUT");
+        let choice = child_node(&doc, timeout, "choice");
+        let nested_choice = child_node(&doc, choice, "choice");
+        let outer_else = doc.nodes[timeout]
+            .children
+            .iter()
+            .copied()
+            .find(|&i| doc.nodes[i].tag == "else")
+            .unwrap();
+        let inner_else = doc.nodes[choice]
+            .children
+            .iter()
+            .copied()
+            .find(|&i| doc.nodes[i].tag == "else")
+            .unwrap();
+        let idle = named_node(&doc, "state", "idle");
+
+        let mut rows = vec![
+            q_row(timeout, QRowKind::Tran, None),
+            q_row(choice, QRowKind::Branch, None),
+            q_row(nested_choice, QRowKind::Branch, None),
+            q_row(outer_else, QRowKind::Branch, None),
+            q_row(inner_else, QRowKind::Branch, None),
+            q_row(idle, QRowKind::State, None),
+        ];
+        rows[1].parent_row = Some(0);
+        rows[2].parent_row = Some(1);
+        rows[3].parent_row = Some(0);
+        rows[4].parent_row = Some(1);
+
+        let links = vec![q_link(3, 0), q_link(4, 1)];
+        let scope = q_focus_scope(&doc, &rows, &links, 0);
+
+        assert!(scope.rows.contains(&0));
+        assert!(
+            scope.rows.contains(&1),
+            "direct choice row must be highlighted"
+        );
+        assert!(
+            scope.rows.contains(&3),
+            "direct else row must be highlighted"
+        );
+        assert!(
+            !scope.rows.contains(&2),
+            "nested choice stays one level down"
+        );
+        assert!(!scope.rows.contains(&4), "nested else stays one level down");
+        assert!(
+            scope.links.contains(&0),
+            "outer branch line is owned by a direct child"
+        );
+        assert!(
+            scope.links.contains(&1),
+            "inner branch line enters the direct-child branch chain"
+        );
+    }
+
+    #[test]
+    fn cleared_selection_has_no_selected_row_or_focus_fallback() {
+        let mut pane = RenderPane::new();
+        assert_eq!(pane.selected_key_for_view("statechart"), Some("statechart"));
+
+        pane.selected_key = Some("state".into());
+        pane.focus_active = true;
+        assert_eq!(pane.selected_key_for_view("statechart"), Some("state"));
+
+        pane.selected_key = None;
+        pane.focus_active = false;
+        pane.selection_cleared = true;
+        assert_eq!(pane.selected_key_for_view("statechart"), None);
+
+        pane.selected_key = Some("state".into());
+        pane.focus_active = true;
+        pane.selection_cleared = false;
+        assert_eq!(pane.selected_key_for_view("statechart"), Some("state"));
+    }
+
+    fn u_row(parent_row: Option<usize>, kind: URowKind) -> URowVis {
+        URowVis {
+            y: 0.0,
+            x: 0.0,
+            key: String::new(),
+            text_x: 0.0,
+            label_end: 0.0,
+            kind,
+            role: None,
+            parent_row,
+            can_fold: false,
+            folded: false,
+            selected: false,
+            dimmed: false,
+            label: String::new(),
+            meta: String::new(),
+        }
+    }
+
+    fn u_link(source_row: usize) -> ULinkVis {
+        ULinkVis {
+            row_key: String::new(),
+            source_row,
+            x: 0.0,
+            start_x: 0.0,
+            source_y: 0.0,
+            target_y: 0.0,
+            kind: RelKind::Dependency,
+            focused: false,
+            dimmed: false,
+        }
+    }
+
+    #[test]
+    fn umodel_focus_uses_hierarchy_for_elements_and_relations() {
+        let rows = vec![
+            u_row(None, URowKind::Package),
+            u_row(Some(0), URowKind::Subsystem),
+            u_row(Some(1), URowKind::Dependency),
+            u_row(Some(1), URowKind::Component),
+            u_row(Some(3), URowKind::Dependency),
+        ];
+        let links = vec![u_link(2), u_link(4)];
+
+        let root_scope = u_focus_scope(&rows, &links, 0);
+        assert!(root_scope.all);
+
+        let subsystem_scope = u_focus_scope(&rows, &links, 1);
+        assert!(subsystem_scope.rows.contains(&1));
+        assert!(subsystem_scope.rows.contains(&2));
+        assert!(subsystem_scope.rows.contains(&3));
+        assert!(!subsystem_scope.rows.contains(&4));
+        assert!(subsystem_scope.links.contains(&0));
+        assert!(!subsystem_scope.links.contains(&1));
+
+        let relation_scope = u_focus_scope(&rows, &links, 2);
+        assert!(relation_scope.rows.contains(&2));
+        assert!(!relation_scope.rows.contains(&0));
+        assert!(!relation_scope.rows.contains(&1));
+        assert!(relation_scope.links.contains(&0));
     }
 }

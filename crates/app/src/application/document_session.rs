@@ -9,6 +9,9 @@ use crate::application::file_monitor::{FileMonitor, FileStatus};
 use crate::application::model_core::{
     DiagnosticSeverity, ModelCore, ModelDiagnostic, ModelFormat, ParsedModel,
 };
+use crate::application::model_editing::{
+    InspectorEdit, ModelEditKind, ModelEditSpec, ModelEditing,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutlineKind {
@@ -55,6 +58,7 @@ pub enum RenderSnapshot {
 pub struct InspectorInfo {
     pub title: String,
     pub fields: Vec<(String, String)>,
+    pub edits: Vec<InspectorEdit>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,15 +154,63 @@ impl DocumentSession {
     }
 
     pub fn selection_info(&self, key: &str) -> Option<InspectorInfo> {
-        let node = self
-            .render_targets
+        let node = self.selection_node(key)?;
+        let parsed = self.parsed.as_ref()?;
+        let mut info = match parsed {
+            ParsedModel::QModel(doc) => qmodel_inspector_info(doc, node)?,
+            ParsedModel::UModel(doc) => umodel_inspector_info(doc, node)?,
+        };
+        info.edits = crate::application::model_editing::editable_fields(parsed, node);
+        Some(info)
+    }
+
+    fn selection_node(&self, key: &str) -> Option<usize> {
+        self.render_targets
             .get(key)
             .map(|target| target.node)
-            .or_else(|| node_for_render_key(self.parsed.as_ref()?, key))?;
-        match self.parsed.as_ref()? {
-            ParsedModel::QModel(doc) => qmodel_inspector_info(doc, node),
-            ParsedModel::UModel(doc) => umodel_inspector_info(doc, node),
+            .or_else(|| node_for_render_key(self.parsed.as_ref()?, key))
+    }
+
+    pub fn apply_selection_edit(
+        &mut self,
+        key: &str,
+        target: ModelEditKind,
+        value: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = self.apply_selection_edit_inner(key, target, &value);
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
         }
+        cx.notify();
+        result
+    }
+
+    fn apply_selection_edit_inner(
+        &mut self,
+        key: &str,
+        target: ModelEditKind,
+        value: &str,
+    ) -> Result<(), String> {
+        let format = self.format.ok_or_else(|| "no model open".to_string())?;
+        let node = self
+            .selection_node(key)
+            .ok_or_else(|| "selected element is no longer available".to_string())?;
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or_else(|| "model is not currently parsed".to_string())?;
+        let path = crate::application::model_editing::path_for_node(parsed, node)
+            .ok_or_else(|| "selected element path is unavailable".to_string())?;
+        let spec = ModelEditSpec {
+            path,
+            target,
+            value: value.to_string(),
+        };
+        let text = ModelEditing::apply(format, &self.text, &spec)
+            .map_err(|error| format!("model edit failed: {error}"))?;
+        self.set_text_inner(text);
+        Ok(())
     }
 
     /// Map a render-layout row key to the nearest Outline node key (the
@@ -1002,7 +1054,11 @@ fn qmodel_inspector_info(doc: &qxml::Doc, node: usize) -> Option<InspectorInfo> 
         push_inspector_field(&mut fields, "Doc", &doc_text);
     }
     push_inspector_field(&mut fields, "Line", &n.line.to_string());
-    Some(InspectorInfo { title, fields })
+    Some(InspectorInfo {
+        title,
+        fields,
+        edits: Vec::new(),
+    })
 }
 
 fn umodel_inspector_info(doc: &uxml::Doc, node: usize) -> Option<InspectorInfo> {
@@ -1044,7 +1100,11 @@ fn umodel_inspector_info(doc: &uxml::Doc, node: usize) -> Option<InspectorInfo> 
     } else {
         format!("{tag} {name}")
     };
-    Some(InspectorInfo { title, fields })
+    Some(InspectorInfo {
+        title,
+        fields,
+        edits: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -1055,6 +1115,7 @@ mod tests {
 
     use super::{DocumentSession, OutlineNode, RenderSnapshot};
     use crate::application::file_monitor::FileStatus;
+    use crate::application::model_editing::ModelEditKind;
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -1468,5 +1529,158 @@ mod tests {
 
         fs::remove_dir_all(qpath.parent().unwrap()).unwrap();
         fs::remove_dir_all(upath.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn inspector_field_edit_updates_working_text_and_saves_later() {
+        let path = temp_path("qmodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<attribute name="mode" type="u8"/>
+</class>
+</package>
+</model>
+"#;
+        fs::write(&path, original).unwrap();
+        let mut session = open_session(&path);
+        let outline = session.outline();
+        let attribute_key = outline[0].children[0].children[0].key.clone();
+        let info = session.selection_info(&attribute_key).unwrap();
+        let edits: Vec<_> = info
+            .edits
+            .iter()
+            .map(|edit| (edit.label.as_str(), edit.value.as_str()))
+            .collect();
+        assert!(edits.contains(&("Type", "u8")), "{edits:?}");
+
+        session
+            .apply_selection_edit_inner(&attribute_key, ModelEditKind::Attribute("type"), "u16")
+            .unwrap();
+        assert!(session.dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(
+            session
+                .text()
+                .contains("<attribute name=\"mode\" type=\"u16\"/>")
+        );
+        let info = session.selection_info(&attribute_key).unwrap();
+        assert!(
+            info.edits
+                .iter()
+                .any(|edit| edit.label == "Type" && edit.value == "u16")
+        );
+        assert!(
+            info.fields
+                .contains(&("Type".to_string(), "u16".to_string()))
+        );
+
+        session
+            .apply_selection_edit_inner(
+                &attribute_key,
+                ModelEditKind::Block("doc"),
+                "Main mode.\nSecond line.",
+            )
+            .unwrap();
+        assert!(session.text().contains("Main mode."));
+        assert!(session.dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        session.save_inner().unwrap();
+        assert!(!session.dirty());
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("<attribute name=\"mode\" type=\"u16\">"));
+        assert!(saved.contains("Main mode."));
+        assert!(
+            super::ModelCore::validate(crate::application::model_core::ModelFormat::QModel, &saved)
+                .iter()
+                .all(|diagnostic| diagnostic.severity
+                    != crate::application::model_core::DiagnosticSeverity::Error)
+        );
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn inspector_umodel_role_and_relation_label_edit_round_trip() {
+        let path = temp_path("umodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <interface name="IContract" role="provides"/>
+        <component name="Window"/>
+    </package>
+    <dependency from="App::Window" to="App::IContract" label="lends"/>
+</umodel>
+"#;
+        fs::write(&path, original).unwrap();
+        let mut session = open_session(&path);
+        let outline = session.outline();
+        let interface_key = outline[0].children[0].key.clone();
+        let info = session.selection_info(&interface_key).unwrap();
+        assert!(
+            info.edits
+                .iter()
+                .any(|edit| edit.label == "Role" && edit.value == "provides")
+        );
+        session
+            .apply_selection_edit_inner(
+                &interface_key,
+                ModelEditKind::Attribute("role"),
+                "requires",
+            )
+            .unwrap();
+        assert!(session.text().contains("role=\"requires\""));
+        assert!(session.dirty());
+
+        let doc = umodel_core::xml::parse(&session.text()).unwrap();
+        let dependency_node = (0..doc.nodes.len())
+            .find(|&idx| doc.nodes[idx].tag == "dependency")
+            .unwrap();
+        let dependency_key = umodel_core::node_key(&doc, dependency_node);
+        let dependency_info = session.selection_info(&dependency_key).unwrap();
+        assert!(
+            dependency_info
+                .edits
+                .iter()
+                .any(|edit| edit.label == "Label" && edit.value == "lends")
+        );
+        session
+            .apply_selection_edit_inner(&dependency_key, ModelEditKind::Attribute("label"), "calls")
+            .unwrap();
+        assert!(
+            session.text().contains(
+                "<dependency from=\"App::Window\" to=\"App::IContract\" label=\"calls\"/>"
+            )
+        );
+        session.save_inner().unwrap();
+        assert!(!session.dirty());
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("label=\"calls\"")
+        );
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn invalid_inspector_edit_target_keeps_text_and_reports_error() {
+        let path = temp_path("qmodel");
+        let original = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model format=\"qmodel-1\" framework=\"qpc\"/>\n";
+        fs::write(&path, original).unwrap();
+        let mut session = open_session(&path);
+        let result = session.apply_selection_edit_inner(
+            "missing-key",
+            ModelEditKind::Attribute("evt"),
+            "Evt",
+        );
+        assert!(result.is_err());
+        assert_eq!(session.text(), original);
+        assert!(!session.dirty());
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
