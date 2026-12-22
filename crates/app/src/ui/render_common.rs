@@ -10,6 +10,11 @@ pub const INDENT: f32 = 26.0;
 pub const MARGIN: f32 = 16.0;
 pub const LANE_GAP: f32 = 14.0;
 
+/// Role-based dimming levels; transitions fade most, rails/guides less.
+pub const DIM_TRANSITION: f32 = 0.15;
+pub const DIM_ENTRY_EXIT: f32 = 0.25;
+pub const DIM_STRUCTURE: f32 = 0.35;
+
 pub fn focus_color() -> Rgba {
     rgb(0xffb020)
 }

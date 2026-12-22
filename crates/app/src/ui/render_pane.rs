@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::*;
@@ -8,13 +10,14 @@ use umodel_core::layout::{InterfaceRole, Layout as ULayout, RelKind, RowKind as 
 use crate::application::document_session::RenderSnapshot;
 use crate::ui::element_menu::{self, ElementMenuKind};
 use crate::ui::render_common::{
-    self, FONT_SIZE, HISTORY_MARKER_RADIUS, INDENT, LANE_GAP, MARGIN, ROW, circle_paint,
-    dependency_color, detail_color, dot_radius, focus_color, fold_color, fold_hit_overlay,
-    fold_tri, guide_color, guide_width, history_radius, hollow_border_width, interface_color,
-    line_stroke, link_metrics, measure_line, orphan_color, paint_arrow_head, paint_row_selection,
-    poly_fill, polyline_stroke, rail_width, realize_color, rect_fill, rect_stroke, row_hit_overlay,
-    selected_text_color, state_rail_color, text_color,
+    self, DIM_ENTRY_EXIT, DIM_STRUCTURE, DIM_TRANSITION, FONT_SIZE, HISTORY_MARKER_RADIUS, INDENT,
+    LANE_GAP, MARGIN, ROW, circle_paint, dependency_color, detail_color, dot_radius, focus_color,
+    fold_color, fold_hit_overlay, fold_tri, guide_color, guide_width, history_radius,
+    hollow_border_width, interface_color, line_stroke, link_metrics, measure_line, orphan_color,
+    paint_arrow_head, paint_row_selection, poly_fill, polyline_stroke, rail_width, realize_color,
+    rect_fill, rect_stroke, row_hit_overlay, selected_text_color, state_rail_color, text_color,
 };
+use crate::ui::render_focus::RenderFocus;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderEvent {
@@ -24,6 +27,8 @@ pub enum RenderEvent {
 pub struct RenderPane {
     snapshot: Option<RenderSnapshot>,
     selected_key: Option<String>,
+    focus_active: bool,
+    focus: RenderFocus,
     folded: std::collections::HashSet<String>,
 }
 
@@ -34,29 +39,70 @@ impl RenderPane {
         Self {
             snapshot: None,
             selected_key: None,
+            focus_active: true,
+            focus: RenderFocus::new(),
             folded: std::collections::HashSet::new(),
         }
     }
 
     pub fn set_snapshot(&mut self, snapshot: Option<RenderSnapshot>, cx: &mut Context<Self>) {
+        let was_first = self.snapshot.is_none();
         self.selected_key = snapshot_selected_key(snapshot.as_ref());
+        self.focus_active = if was_first {
+            false
+        } else {
+            self.focus_active && self.selected_key.is_some()
+        };
+        self.focus.clear_hover();
         self.snapshot = snapshot;
         cx.notify();
     }
 
     pub fn reset_selection(&mut self, cx: &mut Context<Self>) {
         let selected = snapshot_selected_key(self.snapshot.as_ref());
-        if self.selected_key != selected {
+        let changed = self.selected_key != selected || !self.focus_active;
+        let hover_changed = self.focus.clear_hover();
+        if changed {
             self.selected_key = selected;
+            self.focus_active = true;
+        }
+        if changed || hover_changed {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        let hover_changed = self.focus.clear_hover();
+        if self.selected_key.is_none() && !self.focus_active && !hover_changed {
+            return;
+        }
+        self.selected_key = None;
+        self.focus_active = false;
+        cx.notify();
+    }
+
+    fn enter_hovered(&mut self, token: usize, key: String, cx: &mut Context<Self>) {
+        if self.focus.enter_hovered(token, key) {
+            cx.notify();
+        }
+    }
+
+    fn leave_hovered(&mut self, token: usize, cx: &mut Context<Self>) {
+        if self.focus.leave_hovered(token) {
             cx.notify();
         }
     }
 
     fn select_key(&mut self, key: String, cx: &mut Context<Self>) {
-        if self.selected_key.as_deref() == Some(key.as_str()) {
+        let hover_changed = self.focus.clear_hover();
+        if self.selected_key.as_deref() == Some(key.as_str()) && self.focus_active {
+            if hover_changed {
+                cx.notify();
+            }
             return;
         }
         self.selected_key = Some(key.clone());
+        self.focus_active = true;
         cx.emit(RenderEvent::Select { key });
         cx.notify();
     }
@@ -86,29 +132,30 @@ fn part_font(style: PartStyle) -> (bool, bool) {
     }
 }
 
-fn part_color(style: PartStyle, selected: bool, orphan: bool) -> Rgba {
-    if selected
+fn part_color(style: PartStyle, selected: bool, orphan: bool, dim_opacity: f32) -> Rgba {
+    let color = if selected
         && !matches!(
             style,
             PartStyle::MatterDetail | PartStyle::Code | PartStyle::BriefCode
-        )
-    {
-        return selected_text_color();
-    }
-    match style {
-        PartStyle::MatterName => text_color(),
-        PartStyle::MatterDetail => detail_color(),
-        PartStyle::StateName => {
-            if orphan {
-                orphan_color()
-            } else {
-                text_color()
+        ) {
+        selected_text_color()
+    } else {
+        match style {
+            PartStyle::MatterName => text_color(),
+            PartStyle::MatterDetail => detail_color(),
+            PartStyle::StateName => {
+                if orphan {
+                    orphan_color()
+                } else {
+                    text_color()
+                }
             }
+            PartStyle::Trig | PartStyle::TrigCatchAll | PartStyle::TrigBrief => text_color(),
+            PartStyle::BriefCode | PartStyle::Code => detail_color(),
+            PartStyle::Label | PartStyle::None => text_color(),
         }
-        PartStyle::Trig | PartStyle::TrigCatchAll | PartStyle::TrigBrief => text_color(),
-        PartStyle::BriefCode | PartStyle::Code => detail_color(),
-        PartStyle::Label | PartStyle::None => text_color(),
-    }
+    };
+    color.opacity(dim_opacity)
 }
 
 fn rel_color(kind: RelKind) -> Rgba {
@@ -131,6 +178,7 @@ fn kind_color(kind: URowKind) -> Rgba {
 
 #[derive(Clone)]
 struct QRowVis {
+    node: usize,
     y: f32,
     x: f32,
     key: String,
@@ -145,6 +193,7 @@ struct QRowVis {
     internal: bool,
     unresolved: bool,
     selected: bool,
+    dimmed: bool,
     orphan: bool,
     history_label: Option<String>,
     parts: Vec<qmodel_core::layout::Part>,
@@ -153,18 +202,26 @@ struct QRowVis {
 #[derive(Clone)]
 struct QLinkVis {
     row: usize,
+    row_key: String,
+    source_row: Option<usize>,
+    target_row: usize,
+    net: usize,
     x: f32,
     row_y: f32,
     target_y: f32,
     via_history: bool,
     hist_type: Option<String>,
+    focused: bool,
+    dimmed: bool,
 }
 
 #[derive(Clone)]
 struct DotVis {
+    net: usize,
     x: f32,
     y: f32,
     selected: bool,
+    dimmed: bool,
 }
 
 fn paint_qmodel(
@@ -198,13 +255,19 @@ fn paint_qmodel(
     }
 
     for r in rows {
-        let tc = if r.selected { focus } else { blue };
+        let row_dim = q_row_dim_opacity(r.kind);
+        let tc = dim_color_at(if r.selected { focus } else { blue }, r.dimmed, row_dim);
+        let fold = dim_color_at(fold, r.dimmed, row_dim);
         match r.kind {
             QRowKind::State => {
                 if r.can_fold {
                     poly_fill(window, o, &fold_tri(r.folded, r.x, r.y), fold);
                 }
-                let rail = if r.selected { focus } else { red };
+                let rail = dim_color_at(
+                    if r.selected { focus } else { red },
+                    r.dimmed,
+                    DIM_STRUCTURE,
+                );
                 let w = rail_width(r.selected);
                 line_stroke(window, o, r.label_end + 8.0, r.y, right - 8.0, r.y, w, rail);
             }
@@ -275,13 +338,12 @@ fn paint_qmodel(
 
     // A background-colored halo under each lane leaves clean gaps at crossings.
     for l in links {
-        let r = &rows[l.row];
         let dir = if l.target_y > l.row_y { 1.0 } else { -1.0 };
-        let metrics = link_metrics(r.selected);
+        let metrics = link_metrics(l.focused);
         let halo = metrics.halo_width;
         let alen = metrics.arrow_length;
         let (start, end) = if l.via_history {
-            let radius = history_radius(r.selected);
+            let radius = history_radius(l.focused);
             let tip = l.target_y - dir * radius;
             let base = tip - dir * alen;
             (l.row_y + dir * 6.0, base)
@@ -291,13 +353,13 @@ fn paint_qmodel(
         line_stroke(window, o, l.x, start, l.x, end, halo, background);
     }
 
-    // Draw selected links on top of unselected ones so focus stays visible.
-    for selected_pass in [false, true] {
+    // Draw focused links on top of dimmed/unrelated ones so focus stays visible.
+    for focused_pass in [false, true] {
         for l in links {
-            let r = &rows[l.row];
-            if r.selected != selected_pass {
+            if l.focused != focused_pass {
                 continue;
             }
+            let r = &rows[l.row];
             let dir = if l.target_y > l.row_y { 1.0 } else { -1.0 };
             let start_x = r.label_end + 6.0;
             let color = if r.selected { focus } else { blue };
@@ -307,7 +369,7 @@ fn paint_qmodel(
             let alen = metrics.arrow_length;
             line_stroke(window, o, start_x, l.row_y, l.x, l.row_y, w, color);
             if l.via_history {
-                let radius = history_radius(r.selected);
+                let radius = history_radius(l.focused);
                 let tip = l.target_y - dir * radius;
                 let base = tip - dir * alen;
                 line_stroke(window, o, l.x, l.row_y, l.x, base, w, color);
@@ -375,18 +437,23 @@ struct URowVis {
     can_fold: bool,
     folded: bool,
     selected: bool,
+    dimmed: bool,
     label: String,
     meta: String,
 }
 
 #[derive(Clone)]
 struct ULinkVis {
+    row_key: String,
+    source_row: usize,
+    target_row: usize,
     x: f32,
     start_x: f32,
     source_y: f32,
     target_y: f32,
     kind: RelKind,
-    selected: bool,
+    focused: bool,
+    dimmed: bool,
 }
 
 fn paint_interface_icon(
@@ -449,9 +516,11 @@ fn paint_umodel(
 
     for r in rows {
         if let Some(rk) = r.kind.rel_kind() {
-            // Transition-like relation row: carries the semantic arrowhead,
-            // and intentionally has no rail (like HSM transition rows).
-            let color = if r.selected { focus } else { rel_color(rk) };
+            let color = dim_color_at(
+                if r.selected { focus } else { rel_color(rk) },
+                r.dimmed,
+                DIM_TRANSITION,
+            );
             let ix = r.x + 16.0;
             let dpts = [(ix, r.y - 5.0), (ix, r.y + 5.0), (ix + 10.0, r.y)];
             match rk {
@@ -467,12 +536,15 @@ fn paint_umodel(
             continue;
         }
         if r.kind.is_member() {
-            // Interface member row: kind glyph, no rail.
-            let color = if r.selected {
-                focus
-            } else {
-                kind_color(r.kind)
-            };
+            let color = dim_color_at(
+                if r.selected {
+                    focus
+                } else {
+                    kind_color(r.kind)
+                },
+                r.dimmed,
+                DIM_ENTRY_EXIT,
+            );
             let ix = r.x + 16.0;
             match r.kind {
                 URowKind::Attribute => {
@@ -497,15 +569,24 @@ fn paint_umodel(
         }
 
         if r.can_fold {
-            poly_fill(window, o, &fold_tri(r.folded, r.x, r.y), fold);
+            poly_fill(
+                window,
+                o,
+                &fold_tri(r.folded, r.x, r.y),
+                dim_color_at(fold, r.dimmed, DIM_STRUCTURE),
+            );
         }
-        let kc = if r.selected {
-            focus
-        } else if r.kind == URowKind::Interface {
-            interface_color()
-        } else {
-            kind_color(r.kind)
-        };
+        let kc = dim_color_at(
+            if r.selected {
+                focus
+            } else if r.kind == URowKind::Interface {
+                interface_color()
+            } else {
+                kind_color(r.kind)
+            },
+            r.dimmed,
+            DIM_STRUCTURE,
+        );
         let ix = r.x + 16.0;
         match r.kind {
             URowKind::Package | URowKind::Subsystem => {
@@ -545,7 +626,7 @@ fn paint_umodel(
     // Background halos keep lanes visually separate when they cross rails.
     for l in links {
         let dir = if l.target_y > l.source_y { 1.0 } else { -1.0 };
-        let metrics = link_metrics(l.selected);
+        let metrics = link_metrics(l.focused);
         let halo = metrics.halo_width;
         let alen = metrics.arrow_length;
         line_stroke(
@@ -560,15 +641,19 @@ fn paint_umodel(
         );
     }
 
-    // Selected links draw last and carry the same emphasis as HSM links.
-    for selected_pass in [false, true] {
+    // Focused links draw last and carry the same emphasis as HSM links.
+    for focused_pass in [false, true] {
         for l in links {
-            if l.selected != selected_pass {
+            if l.focused != focused_pass {
                 continue;
             }
-            let tc = if l.selected { focus } else { rel_color(l.kind) };
+            let tc = dim_color_at(
+                if l.focused { focus } else { rel_color(l.kind) },
+                l.dimmed,
+                DIM_TRANSITION,
+            );
             let dir = if l.target_y > l.source_y { 1.0 } else { -1.0 };
-            let metrics = link_metrics(l.selected);
+            let metrics = link_metrics(l.focused);
             let w = metrics.line_width;
             let ah = metrics.arrow_half_width;
             let alen = metrics.arrow_length;
@@ -639,6 +724,7 @@ fn q_layout_rows(
             None
         };
         rows.push(QRowVis {
+            node: r.node,
             y: MARGIN + 10.0 + i as f32 * ROW,
             x,
             key: r.key.clone(),
@@ -653,6 +739,7 @@ fn q_layout_rows(
             internal: r.internal,
             unresolved: r.unresolved,
             selected,
+            dimmed: false,
             orphan: r.orphan,
             history_label,
             parts: r.parts.clone(),
@@ -668,23 +755,32 @@ fn q_layout_rows(
         if l.row >= rows.len() || l.target_row >= rows.len() {
             continue;
         }
+        let source_depth = layout.rows[l.row].depth;
+        let source_row = (0..l.row).rev().find(|&idx| {
+            rows[idx].kind == QRowKind::State && layout.rows[idx].depth + 1 == source_depth
+        });
         links.push(QLinkVis {
             row: l.row,
+            row_key: rows[l.row].key.clone(),
+            source_row,
+            target_row: l.target_row,
+            net: l.net,
             x: lane0 + l.lane as f32 * LANE_GAP,
             row_y: rows[l.row].y,
             target_y: rows[l.target_row].y,
             via_history: l.via_history,
             hist_type: l.hist_type.clone(),
+            focused: false,
+            dimmed: false,
         });
     }
     let mut dots = Vec::new();
-    for net in &layout.nets {
+    for (net_idx, net) in layout.nets.iter().enumerate() {
         if net.members.len() < 2 {
             continue;
         }
         let mut lo = f32::MAX;
         let mut hi = f32::MIN;
-        let mut net_selected = false;
         for &li in &net.members {
             let Some(l) = layout.links.get(li) else {
                 continue;
@@ -696,7 +792,6 @@ fn q_layout_rows(
             let ty = rows[l.target_row].y;
             lo = lo.min(ry.min(ty));
             hi = hi.max(ry.max(ty));
-            net_selected |= rows[l.row].selected;
         }
         for &li in &net.members {
             let Some(l) = layout.links.get(li) else {
@@ -708,14 +803,138 @@ fn q_layout_rows(
             let ry = rows[l.row].y;
             if ry > lo && ry < hi {
                 dots.push(DotVis {
+                    net: net_idx,
                     x: lane0 + l.lane as f32 * LANE_GAP,
                     y: ry,
-                    selected: net_selected,
+                    selected: false,
+                    dimmed: false,
                 });
             }
         }
     }
+    apply_qmodel_focus(doc, &mut rows, &mut links, &mut dots, selected_row);
     (rows, links, dots, content_w, content_h, selected_row)
+}
+
+fn q_direct_parent(doc: &qxml::Doc, rows: &[QRowVis], idx: usize) -> Option<usize> {
+    let row = &rows[idx];
+    if row.kind == QRowKind::State {
+        return row.tparent_row;
+    }
+    let xml_parent = doc.nodes.get(row.node).and_then(|node| node.parent)?;
+    rows.iter()
+        .position(|candidate| candidate.node == xml_parent)
+}
+
+fn apply_qmodel_focus(
+    doc: &qxml::Doc,
+    rows: &mut [QRowVis],
+    links: &mut [QLinkVis],
+    dots: &mut [DotVis],
+    selected_row: Option<usize>,
+) {
+    let Some(selected) = selected_row else {
+        return;
+    };
+    if rows[selected].kind == QRowKind::Statechart {
+        for row in rows {
+            row.dimmed = false;
+        }
+        for link in links {
+            link.focused = false;
+            link.dimmed = false;
+        }
+        for dot in dots {
+            dot.selected = false;
+            dot.dimmed = false;
+        }
+        return;
+    }
+    let mut focus_rows = HashSet::new();
+    let mut focus_links = HashSet::new();
+    focus_rows.insert(selected);
+    let selected_kind = rows[selected].kind;
+    let focus_target = if matches!(selected_kind, QRowKind::Entry | QRowKind::Exit) {
+        q_direct_parent(doc, rows, selected).unwrap_or(selected)
+    } else {
+        selected
+    };
+    if focus_target != selected {
+        focus_rows.insert(focus_target);
+    }
+    let focus_kind = rows[focus_target].kind;
+    if matches!(
+        focus_kind,
+        QRowKind::Tran | QRowKind::Initial | QRowKind::History | QRowKind::Branch
+    ) {
+        for (i, link) in links.iter().enumerate() {
+            let incident = link.row == focus_target
+                || link.target_row == focus_target
+                || link.source_row == Some(focus_target);
+            if incident {
+                focus_links.insert(i);
+                focus_rows.insert(link.row);
+                focus_rows.insert(link.target_row);
+                if let Some(source) = link.source_row {
+                    focus_rows.insert(source);
+                }
+            }
+        }
+    } else {
+        // Highlight the selected hierarchy node and all its immediate child
+        // rows (without recursing), plus transition links owned by those
+        // immediate children regardless of their element kind.
+        let level_one: HashSet<usize> = (0..rows.len())
+            .filter(|&i| i != focus_target && q_direct_parent(doc, rows, i) == Some(focus_target))
+            .collect();
+        focus_rows.extend(level_one.iter().copied());
+        for (i, link) in links.iter().enumerate() {
+            let link_owner = link
+                .source_row
+                .or_else(|| q_direct_parent(doc, rows, link.row));
+            if level_one.contains(&link.row)
+                || link_owner
+                    .is_some_and(|owner| owner == focus_target || level_one.contains(&owner))
+            {
+                focus_links.insert(i);
+            }
+        }
+    }
+    let mut focus_nets = HashSet::new();
+    for (i, link) in links.iter_mut().enumerate() {
+        link.focused = focus_links.contains(&i);
+        link.dimmed = !link.focused;
+        if link.focused {
+            focus_nets.insert(link.net);
+        }
+    }
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.dimmed = !focus_rows.contains(&i);
+    }
+    for dot in dots {
+        dot.selected = focus_nets.contains(&dot.net);
+        dot.dimmed = !dot.selected;
+    }
+}
+
+fn link_hit_box(
+    id: String,
+    x: f32,
+    y1: f32,
+    y2: f32,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let top = y1.min(y2) - 4.0;
+    let height = (y1 - y2).abs() + 8.0;
+    div()
+        .id(ElementId::Name(id.into()))
+        .absolute()
+        .left(px(x - 6.0))
+        .top(px(top))
+        .w(px(12.0))
+        .h(px(height.max(12.0)))
+        .cursor_pointer()
+        .on_click(on_click)
 }
 
 fn q_model_inner(
@@ -745,6 +964,31 @@ fn q_model_inner(
     });
     let mut inner = render_common::diagram_base(content_w, content_h, canvas_el);
     for r in rows {
+        if r.kind == QRowKind::Statechart {
+            let icon_color = dim_color_at(
+                if r.selected {
+                    focus_color()
+                } else {
+                    state_rail_color()
+                },
+                r.dimmed,
+                DIM_STRUCTURE,
+            );
+            inner = inner.child(
+                div()
+                    .absolute()
+                    .left(px(r.x + 4.0))
+                    .top(px(r.y - ROW / 2.0))
+                    .w(px(14.0))
+                    .h(px(ROW))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(icon_color)
+                    .child("◈"),
+            );
+        }
         let mut lab = div()
             .absolute()
             .left(px(r.text_x))
@@ -757,9 +1001,14 @@ fn q_model_inner(
                 continue;
             }
             let (bold, italic) = part_font(part.style);
+            let label_dim = if r.dimmed {
+                q_row_dim_opacity(r.kind)
+            } else {
+                1.0
+            };
             let mut sp = div()
                 .text_size(px(FONT_SIZE))
-                .text_color(part_color(part.style, r.selected, r.orphan))
+                .text_color(part_color(part.style, r.selected, r.orphan, label_dim))
                 .child(part.text.clone());
             if bold {
                 sp = sp.font_weight(FontWeight::BOLD);
@@ -771,11 +1020,15 @@ fn q_model_inner(
         }
         inner = inner.child(lab);
         if let Some(history) = &r.history_label {
-            let color = if r.selected {
-                focus_color()
-            } else {
-                dependency_color()
-            };
+            let color = dim_color_at(
+                if r.selected {
+                    focus_color()
+                } else {
+                    dependency_color()
+                },
+                r.dimmed,
+                DIM_TRANSITION,
+            );
             inner = inner.child(
                 div()
                     .absolute()
@@ -802,17 +1055,20 @@ fn q_model_inner(
         if !seen_markers.insert(key) {
             continue;
         }
-        let selected = rows.get(l.row).map(|r| r.selected).unwrap_or(false);
         let label = match l.hist_type.as_deref() {
             Some("deep") => "H*",
             Some(_) => "H",
             None => "?",
         };
-        let color = if selected {
-            focus_color()
-        } else {
-            dependency_color()
-        };
+        let color = dim_color_at(
+            if l.focused {
+                focus_color()
+            } else {
+                dependency_color()
+            },
+            l.dimmed,
+            DIM_TRANSITION,
+        );
         inner = inner.child(
             div()
                 .absolute()
@@ -829,20 +1085,46 @@ fn q_model_inner(
                 .child(label),
         );
     }
-    for r in rows {
+    for (row_index, r) in rows.iter().enumerate() {
         let key = r.key.clone();
+        let hover_key = r.key.clone();
+        let hover_token = row_index;
+        let hoverable = q_row_hoverable(r.kind);
         let menu_kind = ElementMenuKind::from_qrow(r.kind);
+        let mut hit = row_hit_overlay(
+            &r.key,
+            r.y,
+            content_w,
+            r.selected,
+            cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.select_key(key.clone(), cx);
+                cx.stop_propagation();
+            }),
+        );
+    }
+    for (i, l) in links.iter().enumerate() {
+        let key = l.row_key.clone();
+        let hover_key = l.row_key.clone();
+        let hover_token = rows.len() + i;
+        let menu_kind = ElementMenuKind::from_qrow(rows[l.row].kind);
         inner = inner.child(
-            row_hit_overlay(
-                &r.key,
-                r.y,
-                content_w,
-                r.selected,
+            link_hit_box(
+                format!("render-qlink-{i}"),
+                l.x,
+                l.row_y,
+                l.target_y,
                 cx.listener(move |this, _: &ClickEvent, _window, cx| {
                     this.select_key(key.clone(), cx);
                     cx.stop_propagation();
                 }),
             )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.enter_hovered(hover_token, hover_key.clone(), cx);
+                } else {
+                    this.leave_hovered(hover_token, cx);
+                }
+            }))
             .context_menu(move |menu, _, _| element_menu::build(menu, menu_kind)),
         );
     }
@@ -895,6 +1177,7 @@ fn u_layout_rows(
             can_fold: r.can_fold,
             folded: r.folded,
             selected,
+            dimmed: false,
             label: r.label.clone(),
             meta: r.meta.clone(),
         });
@@ -910,15 +1193,86 @@ fn u_layout_rows(
             continue;
         }
         links.push(ULinkVis {
+            row_key: rows[l.source_row].key.clone(),
+            source_row: l.source_row,
+            target_row: l.target_row,
             x: lane0 + l.lane as f32 * LANE_GAP,
             start_x: rows[l.source_row].label_end + 6.0,
             source_y: rows[l.source_row].y,
             target_y: rows[l.target_row].y,
             kind: l.kind,
-            selected: rows[l.source_row].selected,
+            focused: false,
+            dimmed: false,
         });
     }
+    apply_umodel_focus(&mut rows, &mut links, selected_row);
     (rows, links, content_w, content_h, selected_row)
+}
+
+fn apply_umodel_focus(rows: &mut [URowVis], links: &mut [ULinkVis], selected_row: Option<usize>) {
+    let Some(selected) = selected_row else {
+        return;
+    };
+    let selected_kind = rows[selected].kind;
+    if rows[selected].parent_row.is_none()
+        && !selected_kind.is_relation()
+        && !selected_kind.is_member()
+    {
+        for row in rows {
+            row.dimmed = false;
+        }
+        for link in links {
+            link.focused = false;
+            link.dimmed = false;
+        }
+        return;
+    }
+    let mut focus_rows = HashSet::new();
+    let mut focus_links = HashSet::new();
+    focus_rows.insert(selected);
+    if selected_kind.is_relation() {
+        for (i, link) in links.iter().enumerate() {
+            let source_element = rows[link.source_row].parent_row;
+            let incident = link.source_row == selected
+                || source_element == Some(selected)
+                || link.target_row == selected;
+            if incident {
+                focus_links.insert(i);
+                focus_rows.insert(link.source_row);
+                focus_rows.insert(link.target_row);
+                if let Some(source_element) = source_element {
+                    focus_rows.insert(source_element);
+                }
+            }
+        }
+    } else {
+        // Highlight the selected element and its immediate child rows, plus
+        // relation links owned by those immediate children (hierarchy-based,
+        // independent of row kind).
+        let level_one: HashSet<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|&(i, row)| i != selected && row.parent_row == Some(selected))
+            .map(|(i, _)| i)
+            .collect();
+        focus_rows.extend(level_one.iter().copied());
+        for (i, link) in links.iter().enumerate() {
+            let owner_element = rows[link.source_row].parent_row;
+            if level_one.contains(&link.source_row)
+                || owner_element == Some(selected)
+                || owner_element.is_some_and(|owner| level_one.contains(&owner))
+            {
+                focus_links.insert(i);
+            }
+        }
+    }
+    for (i, link) in links.iter_mut().enumerate() {
+        link.focused = focus_links.contains(&i);
+        link.dimmed = !link.focused;
+    }
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.dimmed = !focus_rows.contains(&i);
+    }
 }
 
 fn u_model_inner(
@@ -945,12 +1299,18 @@ fn u_model_inner(
     });
     let mut inner = render_common::diagram_base(content_w, content_h, canvas_el);
     for r in rows {
+        let dim_opacity = if r.dimmed {
+            u_row_dim_opacity(r.kind)
+        } else {
+            1.0
+        };
         let name_color = if r.selected {
             selected_text_color()
         } else {
             text_color()
-        };
-        let meta_color = detail_color();
+        }
+        .opacity(dim_opacity);
+        let meta_color = detail_color().opacity(dim_opacity);
         let name = div()
             .text_size(px(FONT_SIZE))
             .text_color(name_color)
@@ -973,8 +1333,10 @@ fn u_model_inner(
                 ),
         );
     }
-    for r in rows {
+    for (row_index, r) in rows.iter().enumerate() {
         let key = r.key.clone();
+        let hover_key = r.key.clone();
+        let hover_token = row_index;
         let menu_kind = ElementMenuKind::from_urow(r.kind);
         inner = inner.child(
             row_hit_overlay(
@@ -987,6 +1349,39 @@ fn u_model_inner(
                     cx.stop_propagation();
                 }),
             )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.enter_hovered(hover_token, hover_key.clone(), cx);
+                } else {
+                    this.leave_hovered(hover_token, cx);
+                }
+            }))
+            .context_menu(move |menu, _, _| element_menu::build(menu, menu_kind)),
+        );
+    }
+    for (i, l) in links.iter().enumerate() {
+        let key = l.row_key.clone();
+        let hover_key = l.row_key.clone();
+        let hover_token = rows.len() + i;
+        let menu_kind = ElementMenuKind::from_urow(rows[l.source_row].kind);
+        inner = inner.child(
+            link_hit_box(
+                format!("render-ulink-{i}"),
+                l.x,
+                l.source_y,
+                l.target_y,
+                cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.select_key(key.clone(), cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.enter_hovered(hover_token, hover_key.clone(), cx);
+                } else {
+                    this.leave_hovered(hover_token, cx);
+                }
+            }))
             .context_menu(move |menu, _, _| element_menu::build(menu, menu_kind)),
         );
     }
@@ -1062,7 +1457,14 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let effective_selected = self.selected_key.clone().unwrap_or(selected_key);
+                let effective_selected = self
+                    .focus
+                    .effective_key(
+                        self.selected_key.as_deref().or(Some(selected_key.as_str())),
+                        self.focus_active,
+                    )
+                    .unwrap_or("")
+                    .to_string();
                 let (rows, links, dots, content_w, content_h, selected_row) =
                     q_layout_rows(&doc, &layout, &effective_selected, window);
                 let inner = q_model_inner(
@@ -1092,7 +1494,14 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let effective_selected = self.selected_key.clone().unwrap_or(selected_key);
+                let effective_selected = self
+                    .focus
+                    .effective_key(
+                        self.selected_key.as_deref().or(Some(selected_key.as_str())),
+                        self.focus_active,
+                    )
+                    .unwrap_or("")
+                    .to_string();
                 let (rows, links, content_w, content_h, selected_row) =
                     u_layout_rows(&layout, &effective_selected, window);
                 scroll.child(u_model_inner(

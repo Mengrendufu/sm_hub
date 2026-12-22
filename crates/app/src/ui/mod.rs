@@ -3,6 +3,7 @@ pub mod element_menu;
 pub mod inspector_pane;
 pub mod outline_pane;
 pub mod render_common;
+pub mod render_focus;
 pub mod render_pane;
 pub mod root_view;
 pub mod status_bar;

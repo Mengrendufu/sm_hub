@@ -6,6 +6,7 @@ pub enum UiAction {
     Undo,
     Redo,
     Save,
+    ClearFocus,
 }
 
 /// Input routing component: maps keyboard events to semantic UI actions.
@@ -18,6 +19,15 @@ impl InputRouter {
         }
 
         let modifiers = event.keystroke.modifiers;
+        let key: &str = &event.keystroke.key;
+        if key.eq_ignore_ascii_case("escape") {
+            return (!modifiers.control
+                && !modifiers.alt
+                && !modifiers.shift
+                && !modifiers.platform
+                && !modifiers.function)
+                .then_some(UiAction::ClearFocus);
+        }
         if !modifiers.control
             || modifiers.alt
             || modifiers.shift
@@ -27,7 +37,6 @@ impl InputRouter {
             return None;
         }
 
-        let key: &str = &event.keystroke.key;
         if key.eq_ignore_ascii_case("z") {
             Some(UiAction::Undo)
         } else if key.eq_ignore_ascii_case("y") {
@@ -68,9 +77,22 @@ mod tests {
             InputRouter::resolve_key(&key_event("ctrl-s", false)),
             Some(UiAction::Save)
         );
+        assert_eq!(
+            InputRouter::resolve_key(&key_event("escape", false)),
+            Some(UiAction::ClearFocus)
+        );
 
         assert_eq!(InputRouter::resolve_key(&key_event("ctrl-z", true)), None);
         assert_eq!(InputRouter::resolve_key(&key_event("ctrl-y", true)), None);
+        assert_eq!(InputRouter::resolve_key(&key_event("escape", true)), None);
+        assert_eq!(
+            InputRouter::resolve_key(&key_event("ctrl-escape", false)),
+            None
+        );
+        assert_eq!(
+            InputRouter::resolve_key(&key_event("shift-escape", false)),
+            None
+        );
         assert_eq!(
             InputRouter::resolve_key(&key_event("ctrl-shift-z", false)),
             None

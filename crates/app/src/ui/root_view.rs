@@ -236,8 +236,19 @@ impl Render for RootView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 if let Some(action) = InputRouter::resolve_key(event) {
-                    if action == UiAction::Save {
-                        let _ = this.session.update(cx, |session, cx| session.save(cx));
+                    match action {
+                        UiAction::Save => {
+                            let _ = this.session.update(cx, |session, cx| session.save(cx));
+                        }
+                        UiAction::ClearFocus => {
+                            this.window_space
+                                .update(cx, |space, cx| space.clear_render_selection(cx));
+                            this.outline
+                                .update(cx, |pane, cx| pane.set_selected(None, cx));
+                            this.inspector
+                                .update(cx, |pane, cx| pane.set_selected(None, cx));
+                        }
+                        UiAction::Undo | UiAction::Redo => {}
                     }
                     cx.stop_propagation();
                 }

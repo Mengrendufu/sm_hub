@@ -412,7 +412,7 @@ fn row_lead(kind: RowKind, has_choice: bool) -> f32 {
         RowKind::Branch => 14.0,
         RowKind::Tran if has_choice => 14.0,
         RowKind::Model | RowKind::Package | RowKind::Folder | RowKind::Class => 30.0,
-        RowKind::Statechart => 4.0,
+        RowKind::Statechart => 20.0,
         RowKind::Attribute | RowKind::Operation | RowKind::File => 16.0,
         _ => 0.0,
     }

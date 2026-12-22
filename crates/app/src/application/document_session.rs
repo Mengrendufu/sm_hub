@@ -1234,6 +1234,60 @@ mod tests {
     }
 
     #[test]
+    fn initial_render_key_is_for_umodel_and_empty_umodel_uses_document_key() {
+        let qpath = temp_path("qmodel");
+        fs::write(
+            &qpath,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo"><class name="Flow"/></package>
+</model>
+"#,
+        )
+        .unwrap();
+        let qsession = open_session(&qpath);
+        assert_eq!(qsession.initial_render_key(), None);
+
+        let upath = temp_path("umodel");
+        fs::write(
+            &upath,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App"/>
+</umodel>
+"#,
+        )
+        .unwrap();
+        let usession = open_session(&upath);
+        assert_eq!(
+            usession.initial_render_key(),
+            Some(usession.outline()[0].key.clone())
+        );
+
+        let empty_path = temp_path("umodel");
+        fs::write(
+            &empty_path,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<umodel format=\"umodel-1\"/>\n",
+        )
+        .unwrap();
+        let empty = open_session(&empty_path);
+        assert_eq!(empty.initial_render_key().as_deref(), Some("umodel"));
+        assert!(matches!(
+            empty.render_snapshot("umodel"),
+            Some(RenderSnapshot::UModelLayout { .. })
+        ));
+        assert_eq!(
+            empty.render_title("umodel").as_deref(),
+            Some("model.umodel")
+        );
+
+        fs::remove_dir_all(qpath.parent().unwrap()).unwrap();
+        fs::remove_dir_all(upath.parent().unwrap()).unwrap();
+        fs::remove_dir_all(empty_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn umodel_outline_includes_interface_members_and_meta() {
         let path = temp_path("umodel");
         fs::write(

@@ -132,6 +132,12 @@ impl WindowSpace {
         }
     }
 
+    pub fn clear_render_selection(&mut self, cx: &mut Context<Self>) {
+        for view in self.render_views.values() {
+            view.update(cx, |pane, cx| pane.clear_selection(cx));
+        }
+    }
+
     fn begin_drag(
         &mut self,
         id: WindowId,
