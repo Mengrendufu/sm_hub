@@ -1,16 +1,30 @@
+use std::rc::Rc;
+
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::*;
 use qmodel_core::layout::RowKind as QRowKind;
 use umodel_core::layout::RowKind as URowKind;
 
 use crate::application::document_session::OutlineKind;
 use crate::application::model_core::ModelFormat;
+use crate::application::model_editing::ElementAction;
 
 /// Semantic element type used only to choose the right-click menu draft.
 /// Menu entries are display-only until the model editing command layer lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementMenuAction {
+    Execute(ElementAction),
+    RenamePath,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementMenuKind {
+    QModelModel,
     QModelPackage,
+    QModelDirectory,
+    QModelFile,
     QModelClass,
+    QModelClassWithStatechart,
     QModelStatechart,
     QModelAttribute,
     QModelOperation,
@@ -35,15 +49,27 @@ pub enum ElementMenuKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementMenuEntry {
     Action(&'static str),
+    Command(&'static str, ElementMenuAction),
     Danger(&'static str),
+    DangerCommand(&'static str, ElementMenuAction),
     Disabled(&'static str),
     Separator,
 }
 
 impl ElementMenuKind {
-    pub fn from_outline(format: Option<ModelFormat>, kind: OutlineKind) -> Self {
+    pub fn from_outline(
+        format: Option<ModelFormat>,
+        kind: OutlineKind,
+        has_statechart: bool,
+    ) -> Self {
         match (format, kind) {
+            (Some(ModelFormat::QModel), OutlineKind::Model) => Self::QModelModel,
             (Some(ModelFormat::QModel), OutlineKind::Package) => Self::QModelPackage,
+            (Some(ModelFormat::QModel), OutlineKind::Directory) => Self::QModelDirectory,
+            (Some(ModelFormat::QModel), OutlineKind::File) => Self::QModelFile,
+            (Some(ModelFormat::QModel), OutlineKind::Class) if has_statechart => {
+                Self::QModelClassWithStatechart
+            }
             (Some(ModelFormat::QModel), OutlineKind::Class) => Self::QModelClass,
             (Some(ModelFormat::QModel), OutlineKind::Statechart) => Self::QModelStatechart,
             (Some(ModelFormat::QModel), OutlineKind::Attribute) => Self::QModelAttribute,
@@ -90,14 +116,26 @@ impl ElementMenuKind {
     }
 
     pub fn entries(self) -> &'static [ElementMenuEntry] {
-        use ElementMenuEntry::{Action, Danger, Disabled, Separator};
+        use ElementMenuAction::{Execute, RenamePath};
+        use ElementMenuEntry::{Action, Command, Danger, DangerCommand, Disabled, Separator};
 
         match self {
+            Self::QModelModel => &[
+                Command("New Package", Execute(ElementAction::AddPackage)),
+                Command("New Directory", Execute(ElementAction::AddDirectory)),
+                Command("New File", Execute(ElementAction::AddFile)),
+            ],
             Self::QModelPackage => &[
-                Action("New Package"),
+                Command("New Package", Execute(ElementAction::AddPackage)),
                 Action("New Class"),
+                Action("New Attribute"),
+                Action("New Operation"),
                 Separator,
                 Danger("Delete Package"),
+            ],
+            Self::QModelDirectory | Self::QModelFile => &[
+                Command("Rename", RenamePath),
+                DangerCommand("Delete", Execute(ElementAction::Delete)),
             ],
             Self::QModelClass => &[
                 Action("New Attribute"),
@@ -106,31 +144,35 @@ impl ElementMenuKind {
                 Separator,
                 Danger("Delete Class"),
             ],
-            Self::QModelStatechart => &[
-                Action("New State"),
-                Action("Edit Event Type"),
+            Self::QModelClassWithStatechart => &[
+                Action("New Attribute"),
+                Action("New Operation"),
+                Disabled("New Statechart"),
                 Separator,
-                Danger("Delete Statechart"),
+                Danger("Delete Class"),
             ],
-            Self::QModelAttribute => &[Action("Edit Attribute"), Danger("Delete")],
-            Self::QModelOperation => &[Action("Edit Operation"), Danger("Delete")],
+            Self::QModelStatechart => &[DangerCommand(
+                "Delete Statechart",
+                Execute(ElementAction::Delete),
+            )],
+            Self::QModelAttribute => &[DangerCommand("Delete", Execute(ElementAction::Delete))],
+            Self::QModelOperation => &[DangerCommand("Delete", Execute(ElementAction::Delete))],
             Self::QModelState => &[
                 Action("New Substate"),
+                Command("New Peer State", Execute(ElementAction::AddPeerState)),
                 Action("New Transition"),
                 Separator,
                 Danger("Delete State"),
             ],
-            Self::QModelEntry => &[Action("Edit Entry Action"), Danger("Delete Entry Action")],
-            Self::QModelExit => &[Action("Edit Exit Action"), Danger("Delete Exit Action")],
-            Self::QModelInitial => &[Action("Edit Initial Target"), Danger("Delete Initial")],
-            Self::QModelHistory => &[Action("Edit History Target"), Danger("Delete History")],
+            Self::QModelEntry | Self::QModelExit => &[],
+            Self::QModelInitial => &[DangerCommand("Delete", Execute(ElementAction::Delete))],
+            Self::QModelHistory => &[Danger("Delete History")],
             Self::QModelTransition => &[
-                Action("Edit Transition"),
                 Action("Add Choice Branch"),
                 Separator,
                 Danger("Delete Transition"),
             ],
-            Self::QModelBranch => &[Action("Edit Branch"), Danger("Delete Branch")],
+            Self::QModelBranch => &[Danger("Delete Branch")],
             Self::UModelPackage => &[
                 Action("New Package"),
                 Action("New Subsystem"),
@@ -166,16 +208,43 @@ impl ElementMenuKind {
     }
 }
 
-/// Applies the display-only draft entries for `kind` to a popup menu.
+/// Applies the menu entries for `kind` to a popup menu without executing commands.
 pub fn build(menu: PopupMenu, kind: ElementMenuKind) -> PopupMenu {
+    build_with(menu, kind, |_, _, _| {})
+}
+
+/// Applies the menu entries for `kind`; `handler` receives executed menu actions.
+pub fn build_with<F>(menu: PopupMenu, kind: ElementMenuKind, handler: F) -> PopupMenu
+where
+    F: Fn(ElementMenuAction, &mut Window, &mut App) + 'static,
+{
+    let handler: Rc<dyn Fn(ElementMenuAction, &mut Window, &mut App)> = Rc::new(handler);
     let mut menu = menu;
     for entry in kind.entries() {
         menu = match entry {
             ElementMenuEntry::Action(label) => {
                 menu.item(PopupMenuItem::new(*label).on_click(|_, _, _| {}))
             }
+            ElementMenuEntry::Command(label, action) => {
+                let handler = handler.clone();
+                let action = *action;
+                menu.item(PopupMenuItem::new(*label).on_click(move |_, window, cx| {
+                    handler(action, window, cx);
+                }))
+            }
             ElementMenuEntry::Danger(label) => {
                 menu.item(PopupMenuItem::new(*label).danger().on_click(|_, _, _| {}))
+            }
+            ElementMenuEntry::DangerCommand(label, action) => {
+                let handler = handler.clone();
+                let action = *action;
+                menu.item(
+                    PopupMenuItem::new(*label)
+                        .danger()
+                        .on_click(move |_, window, cx| {
+                            handler(action, window, cx);
+                        }),
+                )
             }
             ElementMenuEntry::Disabled(label) => {
                 menu.item(PopupMenuItem::new(*label).disabled(true))
@@ -184,4 +253,81 @@ pub fn build(menu: PopupMenu, kind: ElementMenuKind) -> PopupMenu {
         };
     }
     menu
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ElementMenuAction, ElementMenuEntry, ElementMenuKind};
+    use crate::application::model_editing::ElementAction;
+
+    #[test]
+    fn qmodel_context_entries_follow_requested_edit_rules() {
+        use ElementMenuEntry::{Command, DangerCommand, Disabled};
+
+        assert!(ElementMenuKind::QModelModel.entries().contains(&Command(
+            "New Directory",
+            ElementMenuAction::Execute(ElementAction::AddDirectory)
+        )));
+        assert_eq!(
+            ElementMenuKind::QModelAttribute.entries(),
+            &[DangerCommand(
+                "Delete",
+                ElementMenuAction::Execute(ElementAction::Delete)
+            )]
+        );
+        assert_eq!(
+            ElementMenuKind::QModelOperation.entries(),
+            &[DangerCommand(
+                "Delete",
+                ElementMenuAction::Execute(ElementAction::Delete)
+            )]
+        );
+        assert_eq!(
+            ElementMenuKind::QModelStatechart.entries(),
+            &[DangerCommand(
+                "Delete Statechart",
+                ElementMenuAction::Execute(ElementAction::Delete)
+            )]
+        );
+        assert_eq!(
+            ElementMenuKind::QModelInitial.entries(),
+            &[DangerCommand(
+                "Delete",
+                ElementMenuAction::Execute(ElementAction::Delete)
+            )]
+        );
+        assert!(
+            ElementMenuKind::QModelDirectory
+                .entries()
+                .contains(&Command("Rename", ElementMenuAction::RenamePath))
+        );
+        assert!(
+            ElementMenuKind::QModelDirectory
+                .entries()
+                .contains(&DangerCommand(
+                    "Delete",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ))
+        );
+        assert!(
+            ElementMenuKind::QModelClassWithStatechart
+                .entries()
+                .contains(&Disabled("New Statechart"))
+        );
+        assert!(ElementMenuKind::QModelEntry.entries().is_empty());
+        assert!(ElementMenuKind::QModelExit.entries().is_empty());
+        for kind in [
+            ElementMenuKind::QModelHistory,
+            ElementMenuKind::QModelTransition,
+            ElementMenuKind::QModelBranch,
+        ] {
+            assert!(
+                !kind
+                    .entries()
+                    .iter()
+                    .any(|entry| matches!(entry, ElementMenuEntry::Action(label) if label.starts_with("Edit "))),
+                "HSM inspector-edited fields must not appear as render menu actions"
+            );
+        }
+    }
 }

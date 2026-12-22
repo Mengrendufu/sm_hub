@@ -146,6 +146,34 @@ impl InspectorPane {
         }
     }
 
+    /// Apply any pending values from the visible Inspector editors before a
+    /// document save. This is needed when Ctrl-S is pressed while a field
+    /// still owns keyboard focus and has not emitted Enter or Blur yet.
+    pub fn commit_pending(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(key) = self.selected.clone() else {
+            return Ok(());
+        };
+        let Some(info) = self.session.read(cx).selection_info(&key) else {
+            return Ok(());
+        };
+        for editor in &self.editors {
+            let value = editor.control.value(cx);
+            let original = info
+                .edits
+                .iter()
+                .find(|edit| edit.target == editor.target)
+                .map(|edit| edit.value.as_str())
+                .unwrap_or("");
+            if value == original {
+                continue;
+            }
+            self.session.update(cx, |session, cx| {
+                session.apply_selection_edit(&key, editor.target, value, cx)
+            })?;
+        }
+        Ok(())
+    }
+
     fn sync_editors(
         &mut self,
         info: Option<&InspectorInfo>,

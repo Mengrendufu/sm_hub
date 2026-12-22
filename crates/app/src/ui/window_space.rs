@@ -521,7 +521,8 @@ impl Render for WindowSpace {
                     let view = if let Some(view) = self.render_views.get(&window.id) {
                         view.clone()
                     } else {
-                        let view = cx.new(|_| RenderPane::new());
+                        let session = self.session.clone();
+                        let view = cx.new(|_| RenderPane::new().with_session(session));
                         let sub = cx.subscribe(&view, |_this, _pane, event: &RenderEvent, cx| {
                             let RenderEvent::Select { key } = event;
                             cx.emit(WindowSpaceEvent::SelectRender { key: key.clone() });

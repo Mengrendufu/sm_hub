@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
@@ -10,12 +10,15 @@ use crate::application::model_core::{
     DiagnosticSeverity, ModelCore, ModelDiagnostic, ModelFormat, ParsedModel,
 };
 use crate::application::model_editing::{
-    InspectorEdit, ModelEditKind, ModelEditSpec, ModelEditing,
+    ElementAction, InspectorEdit, ModelEditKind, ModelEditSpec, ModelEditing,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutlineKind {
+    Model,
     Package,
+    Directory,
+    File,
     Subsystem,
     Component,
     Interface,
@@ -33,6 +36,7 @@ pub struct OutlineNode {
     pub label: String,
     pub meta: String,
     pub children: Vec<OutlineNode>,
+    pub has_statechart: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +90,8 @@ pub struct DocumentSession {
     outline: Vec<OutlineNode>,
     rendered: BTreeMap<String, String>,
     render_targets: BTreeMap<String, RenderTarget>,
+    undo_history: Vec<String>,
+    redo_history: Vec<String>,
 }
 
 impl DocumentSession {
@@ -105,6 +111,8 @@ impl DocumentSession {
             outline: Vec::new(),
             rendered: BTreeMap::new(),
             render_targets: BTreeMap::new(),
+            undo_history: Vec::new(),
+            redo_history: Vec::new(),
         }
     }
 
@@ -209,7 +217,187 @@ impl DocumentSession {
         };
         let text = ModelEditing::apply(format, &self.text, &spec)
             .map_err(|error| format!("model edit failed: {error}"))?;
-        self.set_text_inner(text);
+        self.apply_user_text(text);
+        Ok(())
+    }
+
+    pub fn apply_element_action(
+        &mut self,
+        key: &str,
+        action: ElementAction,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = self.apply_element_action_inner(key, action);
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
+        }
+        cx.notify();
+        result
+    }
+
+    fn apply_element_action_inner(
+        &mut self,
+        key: &str,
+        action: ElementAction,
+    ) -> Result<(), String> {
+        let format = self.format.ok_or_else(|| "no model open".to_string())?;
+        let node = self
+            .selection_node(key)
+            .ok_or_else(|| "selected element is no longer available".to_string())?;
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or_else(|| "model is not currently parsed".to_string())?;
+        let path = crate::application::model_editing::path_for_node(parsed, node)
+            .ok_or_else(|| "selected element path is unavailable".to_string())?;
+        let text = ModelEditing::apply_action(format, &self.text, &path, action)
+            .map_err(|error| format!("model action failed: {error}"))?;
+        self.apply_user_text(text);
+        Ok(())
+    }
+
+    pub fn move_selection(
+        &mut self,
+        key: &str,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = self.move_selection_inner(key, delta);
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
+        }
+        cx.notify();
+        result
+    }
+
+    fn move_selection_inner(&mut self, key: &str, delta: i32) -> Result<(), String> {
+        let format = self.format.ok_or_else(|| "no model open".to_string())?;
+        let node = self
+            .selection_node(key)
+            .ok_or_else(|| "selected element is no longer available".to_string())?;
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or_else(|| "model is not currently parsed".to_string())?;
+        let path = crate::application::model_editing::path_for_node(parsed, node)
+            .ok_or_else(|| "selected element path is unavailable".to_string())?;
+        let text = ModelEditing::move_sibling(format, &self.text, &path, delta)
+            .map_err(|error| format!("model move failed: {error}"))?;
+        self.apply_user_text(text);
+        Ok(())
+    }
+
+    pub fn can_move_selection(&self, key: &str) -> (bool, bool) {
+        let Some(format) = self.format else {
+            return (false, false);
+        };
+        let Some(node) = self.selection_node(key) else {
+            return (false, false);
+        };
+        let Some(parsed) = self.parsed.as_ref() else {
+            return (false, false);
+        };
+        let Some(path) = crate::application::model_editing::path_for_node(parsed, node) else {
+            return (false, false);
+        };
+        let up = ModelEditing::can_move_sibling(format, &self.text, &path, -1);
+        let down = ModelEditing::can_move_sibling(format, &self.text, &path, 1);
+        (up, down)
+    }
+
+    pub fn path_text_for_key(&self, key: &str) -> Option<String> {
+        let node = self.selection_node(key)?;
+        match self.parsed.as_ref()? {
+            ParsedModel::QModel(doc) if doc.nodes[node].tag == "file" => {
+                qxml::attr(doc, node, "path").map(str::to_string)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn rename_file_path(
+        &mut self,
+        key: &str,
+        new_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = self.rename_file_path_inner(key, new_path);
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
+        }
+        cx.notify();
+        result
+    }
+
+    fn rename_file_path_inner(&mut self, key: &str, new_path: &str) -> Result<(), String> {
+        let format = self.format.ok_or_else(|| "no model open".to_string())?;
+        let node = self
+            .selection_node(key)
+            .ok_or_else(|| "selected element is no longer available".to_string())?;
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or_else(|| "model is not currently parsed".to_string())?;
+        let path = crate::application::model_editing::path_for_node(parsed, node)
+            .ok_or_else(|| "selected element path is unavailable".to_string())?;
+        let text = ModelEditing::rename_file_path(format, &self.text, &path, new_path)
+            .map_err(|error| format!("file rename failed: {error}"))?;
+        self.apply_user_text(text);
+        Ok(())
+    }
+
+    pub fn reparent_file_path(
+        &mut self,
+        source_key: &str,
+        target_key: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = self.reparent_file_path_inner(source_key, target_key);
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
+        }
+        cx.notify();
+        result
+    }
+
+    fn reparent_file_path_inner(
+        &mut self,
+        source_key: &str,
+        target_key: &str,
+    ) -> Result<(), String> {
+        let format = self.format.ok_or_else(|| "no model open".to_string())?;
+        if format != ModelFormat::QModel {
+            return Err("file hierarchy move is only supported for qmodel".to_string());
+        }
+        let source_node = self
+            .selection_node(source_key)
+            .ok_or_else(|| "dragged element is no longer available".to_string())?;
+        let target_node = self
+            .selection_node(target_key)
+            .ok_or_else(|| "drop target is no longer available".to_string())?;
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or_else(|| "model is not currently parsed".to_string())?;
+        let ParsedModel::QModel(doc) = parsed else {
+            return Err("file hierarchy move is only supported for qmodel".to_string());
+        };
+        let source_path = crate::application::model_editing::path_for_node(parsed, source_node)
+            .ok_or_else(|| "dragged element path is unavailable".to_string())?;
+        let target_dir = if doc.nodes[target_node].tag == "model" {
+            String::new()
+        } else if doc.nodes[target_node].tag == "file"
+            && qxml::attr(doc, target_node, "path").is_some_and(|path| path.ends_with('/'))
+        {
+            qxml::attr(doc, target_node, "path")
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            return Err("drop target must be the model root or a directory".to_string());
+        };
+        let text = ModelEditing::reparent_file_path(format, &self.text, &source_path, &target_dir)
+            .map_err(|error| format!("file hierarchy move failed: {error}"))?;
+        self.apply_user_text(text);
         Ok(())
     }
 
@@ -351,6 +539,7 @@ impl DocumentSession {
             }
         }
 
+        self.clear_history();
         self.path = Some(path.to_path_buf());
         self.format = Some(format);
         self.disk_text = text.clone();
@@ -386,6 +575,7 @@ impl DocumentSession {
                     .to_string()
             }
         };
+        self.clear_history();
         self.path = Some(path);
         self.format = Some(format);
         self.disk_text = String::new();
@@ -400,9 +590,74 @@ impl DocumentSession {
     }
 
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.set_text_inner(text) {
+        if self.apply_user_text(text) {
             cx.notify();
         }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_history.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_history.is_empty()
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = self.undo_inner();
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = self.redo_inner();
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    fn undo_inner(&mut self) -> bool {
+        let Some(previous) = self.undo_history.pop() else {
+            return false;
+        };
+        if previous == self.text {
+            return false;
+        }
+        self.redo_history.push(self.text.clone());
+        self.set_text_inner(previous);
+        true
+    }
+
+    fn redo_inner(&mut self) -> bool {
+        let Some(next) = self.redo_history.pop() else {
+            return false;
+        };
+        if next == self.text {
+            return false;
+        }
+        self.undo_history.push(self.text.clone());
+        self.set_text_inner(next);
+        true
+    }
+
+    fn apply_user_text(&mut self, text: String) -> bool {
+        if self.text == text {
+            return false;
+        }
+        self.undo_history.push(self.text.clone());
+        if self.undo_history.len() > 128 {
+            self.undo_history.remove(0);
+        }
+        self.redo_history.clear();
+        self.set_text_inner(text)
+    }
+
+    fn clear_history(&mut self) {
+        self.undo_history.clear();
+        self.redo_history.clear();
     }
 
     fn set_text_inner(&mut self, text: String) -> bool {
@@ -518,6 +773,7 @@ impl DocumentSession {
             return true;
         };
         self.monitor.observe(&path, &bytes);
+        self.clear_history();
         self.disk_text = text.clone();
         self.text = text;
         self.dirty = false;
@@ -656,6 +912,120 @@ fn first_statechart_in(doc: &qxml::Doc, idx: usize) -> Option<(usize, usize)> {
     None
 }
 
+enum QFileEntry {
+    Other(OutlineNode),
+    Dir(String),
+    File(usize),
+}
+
+fn parent_q_dir(path: &str, dir_paths: &[String]) -> Option<String> {
+    dir_paths
+        .iter()
+        .filter(|dir| path.len() > dir.len() && path.starts_with(dir.as_str()))
+        .max_by_key(|dir| dir.len())
+        .cloned()
+}
+
+fn build_q_dir(
+    path: String,
+    dirs: &mut HashMap<String, OutlineNode>,
+    files: &[OutlineNode],
+    children: &mut HashMap<Option<String>, Vec<QFileEntry>>,
+) -> Option<OutlineNode> {
+    let mut node = dirs.remove(&path)?;
+    let mut out = Vec::new();
+    if let Some(items) = children.remove(&Some(path)) {
+        for item in items {
+            match item {
+                QFileEntry::Other(other) => out.push(other),
+                QFileEntry::Dir(next) => {
+                    if let Some(child) = build_q_dir(next, dirs, files, children) {
+                        out.push(child);
+                    }
+                }
+                QFileEntry::File(ix) => {
+                    if let Some(file) = files.get(ix) {
+                        out.push(file.clone());
+                    }
+                }
+            }
+        }
+    }
+    node.children = out;
+    Some(node)
+}
+
+/// qmodel stores file entries as model children; derive the visible
+/// directory/file hierarchy from their path prefixes, nesting files under
+/// explicit `<file path="dir/"/>` markers.
+fn nest_qmodel_file_children(root: &mut OutlineNode) {
+    let prefix = format!("{}/file:", root.key);
+    let mut dirs: HashMap<String, OutlineNode> = HashMap::new();
+    let mut files: Vec<OutlineNode> = Vec::new();
+    let mut entries: Vec<QFileEntry> = Vec::new();
+    for child in std::mem::take(&mut root.children) {
+        if let Some(path) = child.key.strip_prefix(&prefix) {
+            let path = path.to_string();
+            if path.ends_with('/') {
+                dirs.insert(path.clone(), child);
+                entries.push(QFileEntry::Dir(path));
+            } else {
+                let ix = files.len();
+                files.push(child);
+                entries.push(QFileEntry::File(ix));
+            }
+        } else {
+            entries.push(QFileEntry::Other(child));
+        }
+    }
+    let dir_paths: Vec<String> = dirs.keys().cloned().collect();
+    let mut child_items: HashMap<Option<String>, Vec<QFileEntry>> = HashMap::new();
+    let mut root_entries: Vec<QFileEntry> = Vec::new();
+    for entry in entries {
+        match &entry {
+            QFileEntry::Other(_) => root_entries.push(entry),
+            QFileEntry::Dir(path) => {
+                if let Some(parent) = parent_q_dir(path, &dir_paths) {
+                    child_items.entry(Some(parent)).or_default().push(entry);
+                } else {
+                    root_entries.push(entry);
+                }
+            }
+            QFileEntry::File(ix) => {
+                let Some(path) = files
+                    .get(*ix)
+                    .and_then(|file| file.key.strip_prefix(&prefix))
+                else {
+                    root_entries.push(entry);
+                    continue;
+                };
+                if let Some(parent) = parent_q_dir(path, &dir_paths) {
+                    child_items.entry(Some(parent)).or_default().push(entry);
+                } else {
+                    root_entries.push(entry);
+                }
+            }
+        }
+    }
+    let mut nested = Vec::new();
+    for entry in root_entries {
+        match entry {
+            QFileEntry::Other(node) => nested.push(node),
+            QFileEntry::Dir(path) => {
+                if let Some(node) = build_q_dir(path, &mut dirs, &files, &mut child_items) {
+                    nested.push(node);
+                }
+            }
+            QFileEntry::File(ix) => {
+                if let Some(node) = files.get(ix) {
+                    nested.push(node.clone());
+                }
+            }
+        }
+    }
+    root.children = nested;
+}
+
 fn qmodel_outline(
     doc: &qxml::Doc,
     rendered: &mut BTreeMap<String, String>,
@@ -692,8 +1062,16 @@ fn qmodel_outline(
         let node = &doc.nodes[idx];
         let tag = node.tag.as_str();
         let name = qxml::attr(doc, idx, "name").unwrap_or("");
+        let path = qxml::attr(doc, idx, "path").unwrap_or("");
+        let is_dir = tag == "file" && path.ends_with('/');
         let label = if tag == "statechart" {
             "SM".to_string()
+        } else if tag == "model" {
+            "model".to_string()
+        } else if is_dir {
+            path.to_string()
+        } else if tag == "file" {
+            path.rsplit('/').next().unwrap_or(path).to_string()
         } else if name.is_empty() {
             tag.to_string()
         } else {
@@ -704,6 +1082,12 @@ fn qmodel_outline(
                 .filter(|evt| !evt.is_empty())
                 .unwrap_or("statechart")
                 .to_string()
+        } else if tag == "model" {
+            "qmodel".to_string()
+        } else if is_dir {
+            "directory".to_string()
+        } else if tag == "file" {
+            "file".to_string()
         } else if matches!(tag, "attribute" | "operation") {
             qxml::attr(doc, idx, "type")
                 .filter(|ty| !ty.is_empty())
@@ -712,7 +1096,11 @@ fn qmodel_outline(
         } else {
             tag.to_string()
         };
-        let key_tail = if name.is_empty() {
+        let key_tail = if tag == "model" {
+            "root".to_string()
+        } else if tag == "file" {
+            path.to_string()
+        } else if name.is_empty() {
             idx.to_string()
         } else {
             name.to_string()
@@ -749,36 +1137,37 @@ fn qmodel_outline(
             .filter(|&child| {
                 matches!(
                     doc.nodes[child].tag.as_str(),
-                    "package" | "class" | "statechart" | "attribute" | "operation"
+                    "package" | "class" | "statechart" | "attribute" | "operation" | "file"
                 )
             })
             .map(|child| walk(doc, child, &key, rendered, targets))
             .collect();
         let kind = match tag {
+            "model" => OutlineKind::Model,
             "package" => OutlineKind::Package,
+            "file" if is_dir => OutlineKind::Directory,
+            "file" => OutlineKind::File,
             "class" => OutlineKind::Class,
             "statechart" => OutlineKind::Statechart,
             "attribute" => OutlineKind::Attribute,
             "operation" => OutlineKind::Operation,
             _ => OutlineKind::Unknown,
         };
+        let has_statechart = tag == "class" && !qxml::kids(doc, idx, "statechart").is_empty();
         OutlineNode {
             key,
             kind,
             label,
             meta,
             children,
+            has_statechart,
         }
     }
 
     let root = doc.root;
-    doc.nodes[root]
-        .children
-        .iter()
-        .copied()
-        .filter(|&child| matches!(doc.nodes[child].tag.as_str(), "package" | "class"))
-        .map(|child| walk(doc, child, "qmodel", rendered, targets))
-        .collect()
+    let mut outline = walk(doc, root, "qmodel", rendered, targets);
+    nest_qmodel_file_children(&mut outline);
+    vec![outline]
 }
 
 fn umodel_outline(
@@ -865,6 +1254,7 @@ fn umodel_outline(
             label,
             meta,
             children,
+            has_statechart: false,
         }
     }
 
@@ -900,6 +1290,25 @@ fn qmodel_inspector_info(doc: &qxml::Doc, node: usize) -> Option<InspectorInfo> 
             push_inspector_field(&mut fields, "Kind", "package");
             push_inspector_field(&mut fields, "Name", &name);
             format!("package {name}")
+        }
+        "model" => {
+            push_inspector_field(&mut fields, "Kind", "model");
+            if let Some(framework) = qxml::attr(doc, node, "framework") {
+                push_inspector_field(&mut fields, "Framework", framework);
+            }
+            if let Some(codegen) = qxml::attr(doc, node, "codegen") {
+                push_inspector_field(&mut fields, "Codegen", codegen);
+            }
+            "model".to_string()
+        }
+        "file" => {
+            push_inspector_field(&mut fields, "Kind", "file");
+            if let Some(path) = qxml::attr(doc, node, "path") {
+                push_inspector_field(&mut fields, "Path", path);
+                format!("file {path}")
+            } else {
+                "file".to_string()
+            }
         }
         "class" => {
             push_inspector_field(&mut fields, "Kind", "class");
@@ -941,7 +1350,7 @@ fn qmodel_inspector_info(doc: &qxml::Doc, node: usize) -> Option<InspectorInfo> 
             push_inspector_field(&mut fields, "Kind", "operation");
             push_inspector_field(&mut fields, "Name", &name);
             if let Some(ty) = qxml::attr(doc, node, "type") {
-                push_inspector_field(&mut fields, "Type", ty);
+                push_inspector_field(&mut fields, "Return type", ty);
             }
             if let Some(visibility) = qxml::attr(doc, node, "visibility") {
                 push_inspector_field(&mut fields, "Visibility", visibility);
@@ -1115,7 +1524,7 @@ mod tests {
 
     use super::{DocumentSession, OutlineNode, RenderSnapshot};
     use crate::application::file_monitor::FileStatus;
-    use crate::application::model_editing::ModelEditKind;
+    use crate::application::model_editing::{ElementAction, ModelEditKind};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -1165,11 +1574,15 @@ mod tests {
         assert!(!session.dirty());
         let outline = session.outline();
         assert_eq!(outline.len(), 1);
-        assert_eq!(outline[0].label, "Demo");
-        assert_eq!(outline[0].meta, "package");
-        let class = &outline[0].children[0];
+        assert_eq!(outline[0].label, "model");
+        assert_eq!(outline[0].meta, "qmodel");
+        let package = &outline[0].children[0];
+        assert_eq!(package.label, "Demo");
+        assert_eq!(package.meta, "package");
+        let class = &package.children[0];
         assert_eq!(class.label, "Flow");
         assert_eq!(class.meta, "class");
+        assert!(class.has_statechart);
         let sm = class
             .children
             .iter()
@@ -1177,7 +1590,7 @@ mod tests {
             .expect("statechart node");
         assert_eq!(sm.meta, "FlowEvt");
         let statechart_key = sm.key.clone();
-        let package_info = session.selection_info(&outline[0].key).unwrap();
+        let package_info = session.selection_info(&package.key).unwrap();
         assert_eq!(package_info.title, "package Demo");
         assert!(
             package_info
@@ -1197,10 +1610,7 @@ mod tests {
                 .fields
                 .contains(&("Event type".into(), "FlowEvt".into()))
         );
-        assert_eq!(
-            session.render_title(&outline[0].key).as_deref(),
-            Some("Flow")
-        );
+        assert_eq!(session.render_title(&package.key).as_deref(), Some("Flow"));
         assert_eq!(session.render_title(&class.key).as_deref(), Some("Flow"));
         assert_eq!(
             session.render_title(&statechart_key).as_deref(),
@@ -1484,7 +1894,7 @@ mod tests {
         assert_eq!(idle_info.title, "state idle");
         assert!(idle_info.fields.contains(&("Kind".into(), "state".into())));
         let qoutline = qsession.outline();
-        let statechart_key = qoutline[0].children[0]
+        let statechart_key = qoutline[0].children[0].children[0]
             .children
             .iter()
             .find(|node| node.label == "SM")
@@ -1546,7 +1956,7 @@ mod tests {
         fs::write(&path, original).unwrap();
         let mut session = open_session(&path);
         let outline = session.outline();
-        let attribute_key = outline[0].children[0].children[0].key.clone();
+        let attribute_key = outline[0].children[0].children[0].children[0].key.clone();
         let info = session.selection_info(&attribute_key).unwrap();
         let edits: Vec<_> = info
             .edits
@@ -1598,6 +2008,80 @@ mod tests {
                 .all(|diagnostic| diagnostic.severity
                     != crate::application::model_core::DiagnosticSeverity::Error)
         );
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn undo_redo_history_tracks_user_edits_save_keeps_it_and_reload_clears_it() {
+        let path = temp_path("qmodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<attribute name="mode" type="u8"/>
+</class>
+</package>
+</model>
+"#;
+        fs::write(&path, original).unwrap();
+        let mut session = open_session(&path);
+        let outline = session.outline();
+        let attribute_key = outline[0].children[0].children[0].children[0].key.clone();
+        assert!(!session.can_undo());
+        assert!(!session.can_redo());
+
+        session
+            .apply_selection_edit_inner(&attribute_key, ModelEditKind::Attribute("type"), "u16")
+            .unwrap();
+        assert!(session.can_undo());
+        assert!(!session.can_redo());
+        assert!(session.text().contains("type=\"u16\""));
+        assert!(session.dirty());
+
+        session
+            .apply_selection_edit_inner(
+                &attribute_key,
+                ModelEditKind::Block("doc"),
+                "Mode docs.",
+            )
+            .unwrap();
+        assert!(session.text().contains("Mode docs."));
+
+        assert!(session.undo_inner());
+        assert!(session.text().contains("type=\"u16\""));
+        assert!(!session.text().contains("Mode docs."));
+        assert!(session.can_redo());
+
+        assert!(session.undo_inner());
+        assert_eq!(session.text(), original);
+        assert!(!session.dirty());
+        assert!(session.can_redo());
+
+        assert!(session.redo_inner());
+        assert!(session.text().contains("type=\"u16\""));
+        session.save_inner().unwrap();
+        assert!(!session.dirty());
+        assert!(session.can_undo());
+
+        // A clean document reloads an external edit and clears history.
+        let external = session.text().replace("u16", "u64");
+        fs::write(&path, &external).unwrap();
+        assert!(session.poll_external_inner());
+        assert_eq!(session.text(), external);
+        assert!(!session.can_undo());
+        assert!(!session.can_redo());
+
+        // A new user edit clears redo.
+        session
+            .apply_selection_edit_inner(&attribute_key, ModelEditKind::Attribute("type"), "u32")
+            .unwrap();
+        assert!(session.undo_inner());
+        assert!(session.can_redo());
+        session
+            .apply_selection_edit_inner(&attribute_key, ModelEditKind::Attribute("type"), "u16")
+            .unwrap();
+        assert!(!session.can_redo());
 
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -1662,6 +2146,169 @@ mod tests {
                 .unwrap()
                 .contains("label=\"calls\"")
         );
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn qmodel_outline_actions_and_move_update_working_text() {
+        let path = temp_path("qmodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="First">
+<class name="Flow">
+<operation name="update" type="void"/>
+</class>
+</package>
+<package name="Second"/>
+</model>
+"#;
+        fs::write(&path, original).unwrap();
+        let mut session = open_session(&path);
+        let outline = session.outline();
+        assert_eq!(
+            outline[0].kind,
+            crate::application::document_session::OutlineKind::Model
+        );
+        let model_key = outline[0].key.clone();
+        session
+            .apply_element_action_inner(&model_key, ElementAction::AddFile)
+            .unwrap();
+        assert!(session.dirty());
+        assert!(session.text().contains("<file path=\"new_file.rs\"/>"));
+        assert!(
+            session.outline()[0]
+                .children
+                .iter()
+                .any(|node| node.kind == crate::application::document_session::OutlineKind::File)
+        );
+        session
+            .apply_element_action_inner(&model_key, ElementAction::AddPackage)
+            .unwrap();
+        assert!(session.text().contains("<package name=\"NewPackage\"/>"));
+        session
+            .apply_element_action_inner(&model_key, ElementAction::AddDirectory)
+            .unwrap();
+        assert!(session.text().contains("<file path=\"new_dir/\"/>"));
+        assert!(session.outline()[0].children.iter().any(|node| {
+            node.kind == crate::application::document_session::OutlineKind::Directory
+        }));
+        let directory_key = session.outline()[0]
+            .children
+            .iter()
+            .find(|node| node.kind == crate::application::document_session::OutlineKind::Directory)
+            .unwrap()
+            .key
+            .clone();
+        assert_eq!(
+            session.path_text_for_key(&directory_key).as_deref(),
+            Some("new_dir/")
+        );
+        session
+            .rename_file_path_inner(&directory_key, "new_dir.rs")
+            .unwrap();
+        assert!(session.text().contains("<file path=\"new_dir.rs\"/>"));
+        assert!(session.outline()[0].children.iter().any(|node| {
+            node.kind == crate::application::document_session::OutlineKind::File
+                && node.meta == "file"
+        }));
+
+        let outline = session.outline();
+        let package_key = outline[0].children[0].key.clone();
+        let operation_key = outline[0].children[0].children[0].children[0].key.clone();
+        let info = session.selection_info(&operation_key).unwrap();
+        assert!(info.edits.iter().any(|edit| edit.label == "Name"));
+        assert!(info.edits.iter().any(|edit| edit.label == "Return type"));
+        assert!(
+            info.edits
+                .iter()
+                .any(|edit| edit.target == ModelEditKind::Params)
+        );
+        session
+            .apply_selection_edit_inner(
+                &operation_key,
+                ModelEditKind::Params,
+                "mode: u8, count: u16",
+            )
+            .unwrap();
+        assert!(
+            session
+                .text()
+                .contains("<param name=\"mode\" type=\"u8\"/>")
+        );
+        assert!(
+            session
+                .text()
+                .contains("<param name=\"count\" type=\"u16\"/>")
+        );
+
+        assert_eq!(session.can_move_selection(&package_key), (false, true));
+        session.move_selection_inner(&package_key, 1).unwrap();
+        assert!(
+            session.text().find("name=\"Second\"").unwrap()
+                < session.text().find("name=\"First\"").unwrap()
+        );
+        assert!(session.dirty());
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn qmodel_outline_nests_files_under_directory_and_drag_reparents_path() {
+        let path = temp_path("qmodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<file path="docs/"/>
+<file path="main.rs"/>
+</model>
+"#;
+        fs::write(&path, original).unwrap();
+        let mut session = open_session(&path);
+        let model = session.outline()[0].clone();
+        let dir = model
+            .children
+            .iter()
+            .find(|node| node.kind == crate::application::document_session::OutlineKind::Directory)
+            .unwrap()
+            .clone();
+        let file = model
+            .children
+            .iter()
+            .find(|node| node.kind == crate::application::document_session::OutlineKind::File)
+            .unwrap()
+            .clone();
+        assert!(dir.children.is_empty());
+
+        session
+            .reparent_file_path_inner(&file.key, &dir.key)
+            .unwrap();
+        assert!(session.text().contains("<file path=\"docs/main.rs\"/>"));
+        assert!(!session.text().contains("<file path=\"main.rs\"/>"));
+        let outline = session.outline();
+        let model = &outline[0];
+        let dir = model
+            .children
+            .iter()
+            .find(|node| node.kind == crate::application::document_session::OutlineKind::Directory)
+            .unwrap();
+        assert_eq!(dir.children.len(), 1);
+        assert_eq!(
+            dir.children[0].kind,
+            crate::application::document_session::OutlineKind::File
+        );
+        assert_eq!(dir.children[0].label, "main.rs");
+
+        let file = dir.children[0].clone();
+        let model_key = model.key.clone();
+        session
+            .reparent_file_path_inner(&file.key, &model_key)
+            .unwrap();
+        assert!(session.text().contains("<file path=\"main.rs\"/>"));
+        let outline = session.outline();
+        assert!(outline[0]
+            .children
+            .iter()
+            .any(|node| node.kind == crate::application::document_session::OutlineKind::File));
 
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

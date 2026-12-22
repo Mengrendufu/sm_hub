@@ -12,6 +12,13 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
+            // Global model history owns Ctrl-Z/Ctrl-Y. Disable the focused
+            // text input's local undo bindings so they cannot consume the
+            // shortcuts before RootView handles them.
+            cx.bind_keys([
+                KeyBinding::new("ctrl-z", NoAction, Some("Input")),
+                KeyBinding::new("ctrl-y", NoAction, Some("Input")),
+            ]);
             style::install(cx);
             let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
             let options = WindowOptions {

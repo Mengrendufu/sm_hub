@@ -1,6 +1,7 @@
 pub mod action_bar;
 pub mod element_menu;
 pub mod inspector_pane;
+pub mod outline_drag;
 pub mod outline_pane;
 pub mod render_common;
 pub mod render_focus;

@@ -7,8 +7,8 @@ use qmodel_core::layout::{Layout as QLayout, PartStyle, RowKind as QRowKind};
 use qmodel_core::xml as qxml;
 use umodel_core::layout::{InterfaceRole, Layout as ULayout, RelKind, RowKind as URowKind};
 
-use crate::application::document_session::RenderSnapshot;
-use crate::ui::element_menu::{self, ElementMenuKind};
+use crate::application::document_session::{DocumentSession, RenderSnapshot};
+use crate::ui::element_menu::{self, ElementMenuAction, ElementMenuKind};
 use crate::ui::render_common::{
     self, DIM_ENTRY_EXIT, DIM_STRUCTURE, DIM_TRANSITION, FONT_SIZE, HISTORY_MARKER_RADIUS, INDENT,
     LANE_GAP, MARGIN, ROW, circle_paint, dependency_color, detail_color, dot_radius, focus_color,
@@ -65,6 +65,7 @@ pub enum RenderEvent {
 
 pub struct RenderPane {
     snapshot: Option<RenderSnapshot>,
+    session: Option<Entity<DocumentSession>>,
     selected_key: Option<String>,
     focus_active: bool,
     selection_cleared: bool,
@@ -78,12 +79,18 @@ impl RenderPane {
     pub fn new() -> Self {
         Self {
             snapshot: None,
+            session: None,
             selected_key: None,
             focus_active: true,
             selection_cleared: false,
             focus: RenderFocus::new(),
             folded: std::collections::HashSet::new(),
         }
+    }
+
+    pub fn with_session(mut self, session: Entity<DocumentSession>) -> Self {
+        self.session = Some(session);
+        self
     }
 
     pub fn set_snapshot(&mut self, snapshot: Option<RenderSnapshot>, cx: &mut Context<Self>) {
@@ -1041,6 +1048,7 @@ fn q_model_inner(
     content_w: f32,
     content_h: f32,
     selected_row: Option<usize>,
+    session: Option<Entity<DocumentSession>>,
     render_bg: Rgba,
     cx: &mut Context<RenderPane>,
 ) -> impl IntoElement {
@@ -1210,8 +1218,28 @@ fn q_model_inner(
                 }
             }));
         }
-        inner =
-            inner.child(hit.context_menu(move |menu, _, _| element_menu::build(menu, menu_kind)));
+        if matches!(
+            r.kind,
+            QRowKind::Statechart | QRowKind::Entry | QRowKind::Exit
+        ) {
+            inner = inner.child(hit);
+        } else {
+            let key = r.key.clone();
+            let session = session.clone();
+            inner = inner.child(hit.context_menu(move |menu, _, _| match session.clone() {
+                Some(session) => {
+                    let key = key.clone();
+                    element_menu::build_with(menu, menu_kind, move |action, _, cx| {
+                        if let ElementMenuAction::Execute(action) = action {
+                            session.update(cx, |session, cx| {
+                                let _ = session.apply_element_action(&key, action, cx);
+                            });
+                        }
+                    })
+                }
+                None => element_menu::build(menu, menu_kind),
+            }));
+        }
     }
     for (i, l) in links.iter().enumerate() {
         let key = l.row_key.clone();
@@ -1589,6 +1617,7 @@ impl Render for RenderPane {
                     content_w,
                     content_h,
                     selected_row,
+                    self.session.clone(),
                     render_bg,
                     cx,
                 );

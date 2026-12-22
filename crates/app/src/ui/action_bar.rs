@@ -7,9 +7,23 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionBarEvent {
+    Undo,
+    Redo,
+    MoveUp,
+    MoveDown,
+}
+
+impl EventEmitter<ActionBarEvent> for ActionBar {}
+
 /// Application action-bar component positioned below the custom title bar.
 pub struct ActionBar {
     language: Entity<SelectState<SearchableVec<&'static str>>>,
+    can_undo: bool,
+    can_redo: bool,
+    can_move_up: bool,
+    can_move_down: bool,
 }
 
 impl ActionBar {
@@ -22,7 +36,36 @@ impl ActionBar {
                 cx,
             )
         });
-        Self { language }
+        Self {
+            language,
+            can_undo: false,
+            can_redo: false,
+            can_move_up: false,
+            can_move_down: false,
+        }
+    }
+
+    pub fn set_history_state(&mut self, can_undo: bool, can_redo: bool, cx: &mut Context<Self>) {
+        if self.can_undo == can_undo && self.can_redo == can_redo {
+            return;
+        }
+        self.can_undo = can_undo;
+        self.can_redo = can_redo;
+        cx.notify();
+    }
+
+    pub fn set_move_state(
+        &mut self,
+        can_move_up: bool,
+        can_move_down: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_move_up == can_move_up && self.can_move_down == can_move_down {
+            return;
+        }
+        self.can_move_up = can_move_up;
+        self.can_move_down = can_move_down;
+        cx.notify();
     }
 }
 
@@ -39,7 +82,10 @@ impl Render for ActionBar {
                     .accessibility_label("Undo")
                     .ghost()
                     .with_size(Size::Small)
-                    .disabled(true),
+                    .disabled(!self.can_undo)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(ActionBarEvent::Undo);
+                    })),
             )
             .child(
                 Button::new("action-redo")
@@ -48,7 +94,38 @@ impl Render for ActionBar {
                     .accessibility_label("Redo")
                     .ghost()
                     .with_size(Size::Small)
-                    .disabled(true),
+                    .disabled(!self.can_redo)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(ActionBarEvent::Redo);
+                    })),
+            );
+
+        let move_group = h_flex()
+            .items_center()
+            .gap_0()
+            .child(
+                Button::new("action-move-up")
+                    .icon(IconName::ArrowUp)
+                    .tooltip("Move up")
+                    .accessibility_label("Move up")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .disabled(!self.can_move_up)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(ActionBarEvent::MoveUp);
+                    })),
+            )
+            .child(
+                Button::new("action-move-down")
+                    .icon(IconName::ArrowDown)
+                    .tooltip("Move down")
+                    .accessibility_label("Move down")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .disabled(!self.can_move_down)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(ActionBarEvent::MoveDown);
+                    })),
             );
 
         let codegen_group = h_flex()
@@ -80,6 +157,8 @@ impl Render for ActionBar {
             .border_b_1()
             .border_color(theme.border)
             .child(history_group)
+            .child(Separator::vertical().h(px(18.0)).mx(px(6.0)))
+            .child(move_group)
             .child(Separator::vertical().h(px(18.0)).mx(px(6.0)))
             .child(codegen_group)
     }

@@ -7,11 +7,13 @@ use gpui_kit::*;
 
 use crate::application::document_session::{DocumentSession, OutlineKind, OutlineNode};
 use crate::application::model_core::ModelFormat;
-use crate::ui::element_menu::{self, ElementMenuKind};
+use crate::ui::element_menu::{self, ElementMenuAction, ElementMenuKind};
+use crate::ui::outline_drag::{OutlineDrag, OutlineDragPayload, OutlineDragPreview};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutlineEvent {
     Open { key: String, kind: OutlineKind },
+    Rename { key: String },
 }
 
 pub struct OutlinePane {
@@ -19,6 +21,7 @@ pub struct OutlinePane {
     outline: Vec<OutlineNode>,
     selected: Option<String>,
     collapsed: HashSet<String>,
+    drag: OutlineDrag,
     _observe: Subscription,
 }
 
@@ -34,6 +37,7 @@ impl OutlinePane {
                     this.selected = None;
                 }
             }
+            this.drag.clear();
             cx.notify();
         });
         Self {
@@ -41,6 +45,7 @@ impl OutlinePane {
             outline,
             selected: None,
             collapsed: HashSet::new(),
+            drag: OutlineDrag::new(),
             _observe: observe,
         }
     }
@@ -91,7 +96,10 @@ fn outline_contains(nodes: &[OutlineNode], key: &str) -> bool {
 fn outline_icon(kind: OutlineKind) -> Option<(&'static str, Hsla)> {
     let h = |hex: u32| -> Hsla { rgb(hex).into() };
     match kind {
+        OutlineKind::Model => Some(("◆", h(0xd8c4a0))),
         OutlineKind::Package => Some(("▣", h(0xe0b878))),
+        OutlineKind::Directory => Some(("▤", h(0xe0b878))),
+        OutlineKind::File => Some(("▤", h(0xa8c4dc))),
         OutlineKind::Class => Some(("▢", h(0xa8c4dc))),
         OutlineKind::Attribute => Some(("◇", h(0xa8d0c4))),
         OutlineKind::Operation => Some(("ƒ", h(0xc4b4dc))),
@@ -104,6 +112,7 @@ fn outline_icon(kind: OutlineKind) -> Option<(&'static str, Hsla)> {
 }
 
 fn render_model_node(
+    session: Entity<DocumentSession>,
     node: &OutlineNode,
     depth: usize,
     selected: Option<&str>,
@@ -197,16 +206,105 @@ fn render_model_node(
                     });
                     cx.notify();
                 })),
-        )
-        .context_menu({
-            let menu_kind = ElementMenuKind::from_outline(format, node.kind);
-            move |menu, _, _| element_menu::build(menu, menu_kind)
-        });
+        );
+
+    let can_drag = format == Some(ModelFormat::QModel)
+        && OutlineDragPayload::draggable(node.kind);
+    let row = row.when(can_drag, |row| {
+        let payload = OutlineDragPayload {
+            key: node.key.clone(),
+            label: node.label.clone(),
+            kind: node.kind,
+        };
+        let pane = cx.entity().downgrade();
+        row.on_drag(payload, move |payload, _, _, cx| {
+            let payload = payload.clone();
+            let _ = pane.update(cx, |pane, cx| {
+                if pane.drag.begin(payload.clone()) {
+                    if pane.selected.as_deref() != Some(payload.key.as_str()) {
+                        pane.selected = Some(payload.key.clone());
+                        cx.emit(OutlineEvent::Open {
+                            key: payload.key.clone(),
+                            kind: payload.kind,
+                        });
+                    }
+                    cx.notify();
+                }
+            });
+            cx.new(|_| OutlineDragPreview::new(payload.label.clone()))
+        })
+    });
+
+    let can_accept_drop = format == Some(ModelFormat::QModel)
+        && matches!(node.kind, OutlineKind::Model | OutlineKind::Directory);
+    let target_key = node.key.clone();
+    let target_kind = node.kind;
+    let row = row.when(can_accept_drop, |row| {
+        let drop_target_key = target_key.clone();
+        let drop_target_kind = target_kind;
+        row.drag_over::<OutlineDragPayload>(move |style, payload, _, cx| {
+            if OutlineDragPayload::can_drop(payload.kind, drop_target_kind) {
+                style.bg(cx.theme().accent)
+            } else {
+                style
+            }
+        })
+        .on_drop(cx.listener(move |this, _: &OutlineDragPayload, _, cx| {
+            let source_not_target = this
+                .drag
+                .active()
+                .is_some_and(|payload| payload.key != drop_target_key);
+            let accepts = this.drag.accepts_drop(drop_target_kind) && source_not_target;
+            let Some(payload) = this.drag.finish() else {
+                cx.notify();
+                return;
+            };
+            if !accepts {
+                cx.notify();
+                return;
+            }
+            let source_key = payload.key;
+            let target_key = drop_target_key.clone();
+            let result = this.session.update(cx, |session, cx| {
+                session.reparent_file_path(&source_key, &target_key, cx)
+            });
+            if result.is_ok() {
+                this.selected = None;
+            }
+            cx.notify();
+        }))
+    });
+
+    let row = row.context_menu({
+        let menu_kind = ElementMenuKind::from_outline(format, node.kind, node.has_statechart);
+        let menu_key = node.key.clone();
+        let menu_session = session.clone();
+        let menu_pane = cx.entity().downgrade();
+        move |menu, _, _| {
+            let key = menu_key.clone();
+            let action_session = menu_session.clone();
+            let pane = menu_pane.clone();
+            element_menu::build_with(menu, menu_kind, move |action, _, cx| match action {
+                ElementMenuAction::Execute(action) => {
+                    action_session.update(cx, |session, cx| {
+                        let _ = session.apply_element_action(&key, action, cx);
+                    });
+                }
+                ElementMenuAction::RenamePath => {
+                    let key = key.clone();
+                    let _ = pane.update(cx, |_, cx| {
+                        cx.emit(OutlineEvent::Rename { key: key.clone() });
+                    });
+                }
+            })
+        }
+    });
 
     let mut col = v_flex().w_full().child(row);
     if has_children && !is_collapsed {
         for child in &node.children {
             col = col.child(render_model_node(
+                session.clone(),
                 child,
                 depth + 1,
                 selected,
@@ -241,6 +339,7 @@ impl Render for OutlinePane {
         let selected = self.selected.clone();
         let collapsed = self.collapsed.clone();
         let format = self.session.read(cx).format();
+        let session = self.session.clone();
 
         let mut scroll = v_flex()
             .id("outline-scroll")
@@ -252,6 +351,7 @@ impl Render for OutlinePane {
             .gap_1();
         for node in &outline {
             scroll = scroll.child(render_model_node(
+                session.clone(),
                 node,
                 0,
                 selected.as_deref(),

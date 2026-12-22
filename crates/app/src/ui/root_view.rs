@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use gpui_kit::base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _, Size, TitleBar, h_flex, h_resizable, resizable_panel,
     v_flex,
@@ -15,7 +16,7 @@ use crate::application::input_router::{InputRouter, UiAction};
 use crate::application::model_core::ModelFormat;
 use crate::application::window_manager::WindowManager;
 
-use super::action_bar::ActionBar;
+use super::action_bar::{ActionBar, ActionBarEvent};
 use super::inspector_pane::InspectorPane;
 use super::outline_pane::{OutlineEvent, OutlinePane};
 use super::status_bar::StatusBar;
@@ -68,9 +69,15 @@ pub struct RootView {
     window_space: Entity<WindowSpace>,
     inspector: Entity<InspectorPane>,
     status_bar: Entity<StatusBar>,
+    selected_key: Option<String>,
+    rename_input: Entity<InputState>,
+    rename_target: Option<String>,
     focus_handle: FocusHandle,
+    _session_sub: Subscription,
     _outline_sub: Subscription,
     _window_space_sub: Subscription,
+    _action_bar_sub: Subscription,
+    _rename_sub: Subscription,
 }
 
 impl RootView {
@@ -85,39 +92,66 @@ impl RootView {
             cx.new(|cx| WindowSpace::new(window_manager.clone(), session.clone(), window, cx));
         let inspector = cx.new(|cx| InspectorPane::new(session.clone(), cx));
         let status_bar = cx.new(|cx| StatusBar::new(session.clone(), cx));
+        let rename_input = cx.new(|cx| InputState::new(window, cx));
+        let session_sub = cx.observe(&session, |this, session, cx| {
+            let (can_undo, can_redo) = {
+                let session = session.read(cx);
+                (session.can_undo(), session.can_redo())
+            };
+            this.action_bar
+                .update(cx, |bar, cx| bar.set_history_state(can_undo, can_redo, cx));
+        });
         let outline_sub = cx.subscribe_in(
             &outline,
             window,
-            |this, _, event: &OutlineEvent, _window, cx| {
-                let OutlineEvent::Open { key, kind } = event;
-                let key = key.clone();
-                let kind = *kind;
-                let open_render = match this.session.read(cx).format() {
-                    Some(ModelFormat::QModel) => kind == OutlineKind::Statechart,
-                    _ => true,
-                };
-                this.inspector
-                    .update(cx, |pane, cx| pane.set_selected(Some(key.clone()), cx));
-                if !open_render {
-                    return;
-                }
-                let title = this
-                    .session
-                    .read(cx)
-                    .render_title(&key)
-                    .unwrap_or_else(|| "model".to_string());
-                let size_hint =
-                    if matches!(this.session.read(cx).format(), Some(ModelFormat::UModel)) {
-                        (520.0, 420.0)
-                    } else {
-                        (440.0, 320.0)
+            |this, _, event: &OutlineEvent, window, cx| match event {
+                OutlineEvent::Open { key, kind } => {
+                    let key = key.clone();
+                    let kind = *kind;
+                    let open_render = match this.session.read(cx).format() {
+                        Some(ModelFormat::QModel) => kind == OutlineKind::Statechart,
+                        _ => true,
                     };
-                this.window_manager.update(cx, |manager, cx| {
-                    manager.open_render(key, title, size_hint, cx);
-                });
-                this.window_space.update(cx, |space, cx| {
-                    space.reset_render_selection(cx);
-                });
+                    this.selected_key = Some(key.clone());
+                    this.update_move_state(cx);
+                    this.inspector
+                        .update(cx, |pane, cx| pane.set_selected(Some(key.clone()), cx));
+                    if !open_render {
+                        return;
+                    }
+                    let title = this
+                        .session
+                        .read(cx)
+                        .render_title(&key)
+                        .unwrap_or_else(|| "model".to_string());
+                    let size_hint =
+                        if matches!(this.session.read(cx).format(), Some(ModelFormat::UModel)) {
+                            (520.0, 420.0)
+                        } else {
+                            (440.0, 320.0)
+                        };
+                    this.window_manager.update(cx, |manager, cx| {
+                        manager.open_render(key, title, size_hint, cx);
+                    });
+                    this.window_space.update(cx, |space, cx| {
+                        space.reset_render_selection(cx);
+                    });
+                }
+                OutlineEvent::Rename { key } => {
+                    let key = key.clone();
+                    let current = this
+                        .session
+                        .read(cx)
+                        .path_text_for_key(&key)
+                        .unwrap_or_default();
+                    this.rename_input.update(cx, |state, cx| {
+                        state.set_value(current, window, cx);
+                    });
+                    let focus = this.rename_input.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                    this.rename_target = Some(key);
+                    cx.notify();
+                }
             },
         );
         let window_space_sub = cx.subscribe_in(
@@ -133,10 +167,43 @@ impl RootView {
                     .selection_info(&key)
                     .is_some()
                     .then(|| key.clone());
+                this.selected_key = Some(key.clone());
+                this.update_move_state(cx);
                 this.outline
                     .update(cx, |pane, cx| pane.set_selected(outline_key, cx));
                 this.inspector
                     .update(cx, |pane, cx| pane.set_selected(inspector_key, cx));
+            },
+        );
+        let action_bar_sub = cx.subscribe_in(
+            &action_bar,
+            window,
+            |this, _, event: &ActionBarEvent, window, cx| match event {
+                ActionBarEvent::Undo => this.perform_history(true, window, cx),
+                ActionBarEvent::Redo => this.perform_history(false, window, cx),
+                ActionBarEvent::MoveUp | ActionBarEvent::MoveDown => {
+                    let delta = match event {
+                        ActionBarEvent::MoveUp => -1,
+                        ActionBarEvent::MoveDown => 1,
+                        _ => return,
+                    };
+                    let Some(key) = this.selected_key.clone() else {
+                        return;
+                    };
+                    let session = this.session.clone();
+                    let _ = session.update(cx, |session, cx| session.move_selection(&key, delta, cx));
+                    this.update_move_state(cx);
+                }
+            },
+        );
+
+        let rename_sub = cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_rename(cx);
+                }
             },
         );
 
@@ -159,10 +226,83 @@ impl RootView {
             window_space,
             inspector,
             status_bar,
+            selected_key: None,
+            rename_input,
+            rename_target: None,
             focus_handle,
+            _session_sub: session_sub,
             _outline_sub: outline_sub,
             _window_space_sub: window_space_sub,
+            _action_bar_sub: action_bar_sub,
+            _rename_sub: rename_sub,
         }
+    }
+
+    fn perform_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let changed = session.update(cx, |session, cx| {
+            if undo {
+                session.undo(cx)
+            } else {
+                session.redo(cx)
+            }
+        });
+        if !changed {
+            return;
+        }
+        // Keep the current selection when it still exists after restoring the
+        // history snapshot so the focused Inspector editor stays usable for
+        // subsequent redo/undo; observers clear stale keys automatically.
+        let still_exists = self.selected_key.as_deref().is_some_and(|key| {
+            let session = self.session.read(cx);
+            session.selection_info(key).is_some()
+                || session.outline_key_for_render_key(key).is_some()
+        });
+        if !still_exists {
+            self.selected_key = None;
+            self.window_space
+                .update(cx, |space, cx| space.clear_render_selection(cx));
+            self.outline
+                .update(cx, |pane, cx| pane.set_selected(None, cx));
+            self.inspector
+                .update(cx, |pane, cx| pane.set_selected(None, cx));
+            window.focus(&self.focus_handle, cx);
+        }
+        self.update_move_state(cx);
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.rename_target.take() else {
+            return;
+        };
+        let value = self.rename_input.read(cx).value().to_string();
+        let session = self.session.clone();
+        let result = session.update(cx, |session, cx| session.rename_file_path(&key, &value, cx));
+        if result.is_ok() {
+            self.selected_key = None;
+            self.update_move_state(cx);
+            self.outline
+                .update(cx, |pane, cx| pane.set_selected(None, cx));
+            self.inspector
+                .update(cx, |pane, cx| pane.set_selected(None, cx));
+        }
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename_target = None;
+        cx.notify();
+    }
+
+    fn update_move_state(&mut self, cx: &mut Context<Self>) {
+        let (up, down) = self
+            .selected_key
+            .as_deref()
+            .map(|key| self.session.read(cx).can_move_selection(key))
+            .unwrap_or((false, false));
+        self.action_bar.update(cx, |bar, cx| {
+            bar.set_move_state(up, down, cx);
+        });
     }
 
     fn prompt_open(&mut self, cx: &mut Context<Self>) {
@@ -254,89 +394,174 @@ impl Render for RootView {
             .with_size(Size::Small)
             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.prompt_new(cx)));
 
-        v_flex()
-            .size_full()
-            .bg(theme.background)
-            .rounded_tl(radii.top_left)
-            .rounded_tr(radii.top_right)
-            .rounded_bl(radii.bottom_left)
-            .rounded_br(radii.bottom_right)
-            .text_color(theme.foreground)
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if let Some(action) = InputRouter::resolve_key(event) {
-                    match action {
-                        UiAction::Save => {
-                            let _ = this.session.update(cx, |session, cx| session.save(cx));
+        let mut root =
+            v_flex()
+                .relative()
+                .size_full()
+                .bg(theme.background)
+                .rounded_tl(radii.top_left)
+                .rounded_tr(radii.top_right)
+                .rounded_bl(radii.bottom_left)
+                .rounded_br(radii.bottom_right)
+                .text_color(theme.foreground)
+                .track_focus(&self.focus_handle)
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if let Some(action) = InputRouter::resolve_key(event) {
+                        match action {
+                            UiAction::Save => {
+                                // A focused Inspector input may still own an
+                                // uncommitted value; apply it before saving so
+                                // Ctrl-S never writes stale working text.
+                                let committed = this
+                                    .inspector
+                                    .update(cx, |pane, cx| pane.commit_pending(cx));
+                                match committed {
+                                    Ok(()) => {
+                                        let _ = this.session.update(cx, |session, cx| {
+                                            session.save(cx)
+                                        });
+                                    }
+                                    Err(error) => {
+                                        let _ = this.session.update(cx, |session, cx| {
+                                            session.set_error(error, cx)
+                                        });
+                                    }
+                                }
+                            }
+                            UiAction::ClearFocus => {
+                                this.selected_key = None;
+                                this.update_move_state(cx);
+                                this.window_space
+                                    .update(cx, |space, cx| space.clear_render_selection(cx));
+                                this.outline
+                                    .update(cx, |pane, cx| pane.set_selected(None, cx));
+                                this.inspector
+                                    .update(cx, |pane, cx| pane.set_selected(None, cx));
+                            }
+                            UiAction::Undo => this.perform_history(true, window, cx),
+                            UiAction::Redo => this.perform_history(false, window, cx),
                         }
-                        UiAction::ClearFocus => {
-                            this.window_space
-                                .update(cx, |space, cx| space.clear_render_selection(cx));
-                            this.outline
-                                .update(cx, |pane, cx| pane.set_selected(None, cx));
-                            this.inspector
-                                .update(cx, |pane, cx| pane.set_selected(None, cx));
-                        }
-                        UiAction::Undo | UiAction::Redo => {}
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
-                }
-            }))
-            .child(
-                TitleBar::new().child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h_full()
-                        .child(
-                            h_flex()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(64.0))
-                                .occlude()
-                                .items_center()
-                                .gap_1()
-                                .child(open)
-                                .child(new),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .pl(px(90.0))
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("smodel"),
-                        ),
-                ),
-            )
-            .child(self.action_bar.clone())
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .w_full()
-                    .bg(theme.muted)
-                    .child(
-                        h_resizable("workspace-main-split")
-                            .with_handle_appearance(dock_resize_handle_appearance())
+                }))
+                .child(
+                    TitleBar::new().child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h_full()
                             .child(
-                                resizable_panel().size(px(200.0)).fixed().child(
-                                    div().size_full().p(px(8.0)).child(self.outline.clone()),
-                                ),
+                                h_flex()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(64.0))
+                                    .occlude()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(open)
+                                    .child(new),
                             )
-                            .child(resizable_panel().child(self.window_space.clone()))
                             .child(
-                                resizable_panel().size(px(260.0)).fixed().child(
-                                    div().size_full().p(px(8.0)).child(self.inspector.clone()),
-                                ),
+                                h_flex()
+                                    .w_full()
+                                    .h_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .pl(px(90.0))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("smodel"),
                             ),
                     ),
-            )
-            .child(self.status_bar.clone())
+                )
+                .child(self.action_bar.clone())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .bg(theme.muted)
+                        .child(
+                            h_resizable("workspace-main-split")
+                                .with_handle_appearance(dock_resize_handle_appearance())
+                                .child(resizable_panel().size(px(200.0)).fixed().child(
+                                    div().size_full().p(px(8.0)).child(self.outline.clone()),
+                                ))
+                                .child(resizable_panel().child(self.window_space.clone()))
+                                .child(resizable_panel().size(px(260.0)).fixed().child(
+                                    div().size_full().p(px(8.0)).child(self.inspector.clone()),
+                                )),
+                        ),
+                )
+                .child(self.status_bar.clone());
+
+        let rename_open = self.rename_target.is_some();
+        if rename_open {
+            let rename_input = self.rename_input.clone();
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(gpui_kit::Rgba {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.35,
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        v_flex()
+                            .w(px(380.0))
+                            .gap_2()
+                            .p_3()
+                            .rounded(theme.radius_lg)
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Rename file or directory"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Trailing / means directory; remove or add it to switch between directory and file. Enter confirms."),
+                            )
+                            .child(Input::new(&rename_input).w_full())
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("rename-cancel")
+                                            .child("Cancel")
+                                            .ghost()
+                                            .with_size(Size::Small)
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.cancel_rename(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("rename-confirm")
+                                            .child("Rename")
+                                            .primary()
+                                            .with_size(Size::Small)
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.commit_rename(cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+        root
     }
 }
