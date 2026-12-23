@@ -3,7 +3,7 @@ use std::rc::Rc;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 
-use crate::application::document_session::OutlineKind;
+use crate::application::contracts::OutlineKind;
 use crate::application::model_core::ModelFormat;
 use crate::application::model_editing::ElementAction;
 use crate::application::model_layout::{QModelRowKind as QRowKind, UModelRowKind as URowKind};
@@ -260,11 +260,6 @@ impl ElementMenuKind {
             Self::Unknown => &[Disabled("No actions available")],
         }
     }
-}
-
-/// Applies the menu entries for `kind` to a popup menu without executing commands.
-pub fn build(menu: PopupMenu, kind: ElementMenuKind) -> PopupMenu {
-    build_with(menu, kind, |_, _, _| {})
 }
 
 /// Applies the menu entries for `kind`; `handler` receives executed menu actions.

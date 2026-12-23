@@ -1,14 +1,14 @@
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
 
-use crate::application::document_session::OutlineKind;
+use crate::application::contracts::{NodeId, OutlineKind};
 
 /// Transient drag payload for qmodel directory/file rows. This is an
 /// independent UI interaction layer: it records which outline row is being
-/// dragged while selection focus stays owned by `OutlinePane`.
+/// dragged while selection focus stays owned by `AppState`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutlineDragPayload {
-    pub key: String,
+    pub node: NodeId,
     pub label: String,
     pub kind: OutlineKind,
 }
@@ -96,12 +96,12 @@ impl Render for OutlineDragPreview {
 #[cfg(test)]
 mod tests {
     use super::{OutlineDrag, OutlineDragPayload};
-    use crate::application::document_session::OutlineKind;
+    use crate::application::contracts::{NodeId, OutlineKind};
 
-    fn payload(key: &str, kind: OutlineKind) -> OutlineDragPayload {
+    fn payload(node: u64, kind: OutlineKind) -> OutlineDragPayload {
         OutlineDragPayload {
-            key: key.to_string(),
-            label: key.to_string(),
+            node: NodeId(node),
+            label: format!("node-{node}"),
             kind,
         }
     }
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn drag_lifecycle_is_independent_from_selection_focus() {
         let mut drag = OutlineDrag::new();
-        let payload = payload("file:docs/", OutlineKind::Directory);
+        let payload = payload(1, OutlineKind::Directory);
         assert!(drag.begin(payload.clone()));
         assert_eq!(drag.active(), Some(&payload));
         assert!(drag.accepts_drop(OutlineKind::Directory));
@@ -123,9 +123,9 @@ mod tests {
     #[test]
     fn only_qmodel_directory_and_file_are_draggable() {
         let mut drag = OutlineDrag::new();
-        assert!(!drag.begin(payload("package", OutlineKind::Package)));
-        assert!(!drag.begin(payload("class", OutlineKind::Class)));
-        assert!(drag.begin(payload("file", OutlineKind::File)));
-        assert_eq!(drag.finish().unwrap().key, "file");
+        assert!(!drag.begin(payload(1, OutlineKind::Package)));
+        assert!(!drag.begin(payload(2, OutlineKind::Class)));
+        assert!(drag.begin(payload(3, OutlineKind::File)));
+        assert_eq!(drag.finish().unwrap().node, NodeId(3));
     }
 }

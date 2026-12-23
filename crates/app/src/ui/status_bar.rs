@@ -1,19 +1,19 @@
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::*;
 
-use crate::application::document_session::DocumentSession;
+use crate::ui::app_state::AppState;
 
 /// Bottom status strip: document path, format/dirty state, file status and errors.
 pub struct StatusBar {
-    session: Entity<DocumentSession>,
+    app: Entity<AppState>,
     _observe: Subscription,
 }
 
 impl StatusBar {
-    pub fn new(session: Entity<DocumentSession>, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&session, |_, _, cx| cx.notify());
+    pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe(&app, |_, _, cx| cx.notify());
         Self {
-            session,
+            app,
             _observe: observe,
         }
     }
@@ -22,7 +22,7 @@ impl StatusBar {
 impl Render for StatusBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let session = self.session.read(cx);
+        let projection = self.app.read(cx).display_projection();
         let mut bar = h_flex()
             .id("status-bar")
             .flex_none()
@@ -37,33 +37,38 @@ impl Render for StatusBar {
             .text_xs()
             .text_color(theme.muted_foreground);
 
-        if let Some(path) = session.path() {
+        if let Some(path) = projection.path.as_ref() {
             let path = path.display().to_string();
-            let format = session
-                .format()
+            let format = projection
+                .format
                 .map(|format| format.label().to_string())
                 .unwrap_or_default();
-            let state = if session.dirty() { "Modified" } else { "Saved" };
+            let state = if projection.dirty {
+                "Modified"
+            } else {
+                "Saved"
+            };
             bar = bar
                 .child(div().max_w(px(420.0)).truncate().child(path))
                 .child(div().flex_none().child(format!("{format} · {state}")))
                 .child(
-                    div()
-                        .flex_none()
-                        .child(format!("File: {}", session.file_status().label())),
+                    div().flex_none().child(format!(
+                        "File: {}",
+                        projection.file_status.label()
+                    )),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .child(format!("Diagnostics: {}", session.diagnostics().len())),
+                        .child(format!("Diagnostics: {}", projection.diagnostics.len())),
                 );
-            if let Some(error) = session.error() {
+            if let Some(error) = projection.error {
                 bar = bar.child(
                     div()
                         .min_w(px(0.0))
                         .truncate()
                         .text_color(theme.danger)
-                        .child(error.to_string()),
+                        .child(error),
                 );
             }
         } else {

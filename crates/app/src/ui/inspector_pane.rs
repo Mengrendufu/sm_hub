@@ -4,9 +4,9 @@ use gpui_kit::component::{ActiveTheme as _, IndexPath, Sizable as _, Size, h_fle
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::application::document_session::{DocumentSession, InspectorInfo};
+use crate::ui::app_state::AppState;
+use crate::application::contracts::{Command, FieldError, InspectorInfo, NodeId, PendingEdit};
 use crate::application::model_editing::{InspectorEdit, InspectorEditControl, ModelEditKind};
-use crate::ui::SelectionState;
 
 enum EditorControl {
     Single(Entity<InputState>),
@@ -61,62 +61,49 @@ struct FieldEditor {
 /// Right dock: properties of the selected model element, including editable
 /// fields provided by the backend model-editing layer.
 pub struct InspectorPane {
-    session: Entity<DocumentSession>,
-    selection: Entity<SelectionState>,
+    app: Entity<AppState>,
     editors: Vec<FieldEditor>,
-    editor_selection: Option<String>,
+    editor_selection: Option<NodeId>,
     editor_revision: u64,
-    field_error: Option<(ModelEditKind, String)>,
     _observe: Subscription,
-    _observe_selection: Subscription,
 }
 
 impl InspectorPane {
-    pub fn new(
-        session: Entity<DocumentSession>,
-        selection: Entity<SelectionState>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let observe = cx.observe(&session, |_, _, cx| cx.notify());
-        let observe_selection = cx.observe(&selection, |this, _selection, cx| {
-            this.editors.clear();
-            this.editor_selection = None;
-            this.field_error = None;
-            cx.notify();
-        });
+    pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe(&app, |_, _, cx| cx.notify());
         Self {
-            session,
-            selection,
+            app,
             editors: Vec::new(),
             editor_selection: None,
             editor_revision: 0,
-            field_error: None,
             _observe: observe,
-            _observe_selection: observe_selection,
         }
     }
 
     fn commit_field(
         &mut self,
-        selection_key: &str,
+        node: NodeId,
         target: ModelEditKind,
         value: String,
         cx: &mut Context<Self>,
     ) {
-        let result = self.session.update(cx, |session, cx| {
-            session.apply_selection_edit(selection_key, target, value, cx)
+        let _ = self.app.update(cx, |app, cx| {
+            app.dispatch(Command::CommitField { node, target, value }, cx)
         });
-        self.field_error = result.err().map(|error| (target, error));
         cx.notify();
     }
 
+    fn selection_is_current(&self, node: NodeId, cx: &Context<Self>) -> bool {
+        self.editor_selection == Some(node)
+            && self.app.read(cx).edit_projection().selected == Some(node)
+    }
+
     fn build_editor(
-        selection: &str,
+        node: NodeId,
         edit: &InspectorEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> FieldEditor {
-        let selection_key = selection.to_string();
         let target = edit.target;
         let label = edit.label.clone();
         let multiline = edit.multiline;
@@ -138,12 +125,10 @@ impl InspectorPane {
                     &state,
                     window,
                     move |this, _state, event: &SelectEvent<SearchableVec<String>>, _window, cx| {
-                        if let SelectEvent::Confirm(Some(value)) = event {
-                            let current =
-                                this.selection.read(cx).key() == Some(selection_key.as_str());
-                            if current {
-                                this.commit_field(&selection_key, target, value.clone(), cx);
-                            }
+                        if let SelectEvent::Confirm(Some(value)) = event
+                            && this.selection_is_current(node, cx)
+                        {
+                            this.commit_field(node, target, value.clone(), cx);
                         }
                     },
                 );
@@ -177,11 +162,11 @@ impl InspectorPane {
                         if !commit {
                             return;
                         }
-                        if this.selection.read(cx).key() != Some(selection_key.as_str()) {
+                        if !this.selection_is_current(node, cx) {
                             return;
                         }
                         let value = state.read(cx).value().to_string();
-                        this.commit_field(&selection_key, target, value, cx);
+                        this.commit_field(node, target, value, cx);
                     },
                 );
                 FieldEditor {
@@ -204,11 +189,11 @@ impl InspectorPane {
                         if !commit {
                             return;
                         }
-                        if this.selection.read(cx).key() != Some(selection_key.as_str()) {
+                        if !this.selection_is_current(node, cx) {
                             return;
                         }
                         let value = state.read(cx).value().to_string();
-                        this.commit_field(&selection_key, target, value, cx);
+                        this.commit_field(node, target, value, cx);
                     },
                 );
                 FieldEditor {
@@ -222,17 +207,17 @@ impl InspectorPane {
         }
     }
 
-    /// Apply any pending values from the visible Inspector editors before a
-    /// document save. This is needed when Ctrl-S is pressed while a field
-    /// still owns keyboard focus and has not emitted Enter or Blur yet.
-    pub fn commit_pending(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(key) = self.selection.read(cx).key().map(str::to_string) else {
-            return Ok(());
+    /// Collect uncommitted values from the visible Inspector editors so the
+    /// shell can pass them to Save/SaveAs (Ctrl-S) in one backend command.
+    pub fn pending_edits(&self, cx: &Context<Self>) -> Vec<PendingEdit> {
+        let projection = self.app.read(cx).edit_projection();
+        let (Some(node), Some(info)) = (projection.selected, projection.info.as_ref()) else {
+            return Vec::new();
         };
-        let Some(info) = self.session.read(cx).selection_info(&key) else {
-            return Ok(());
-        };
-        let mut failure: Option<(ModelEditKind, String)> = None;
+        if self.editor_selection != Some(node) {
+            return Vec::new();
+        }
+        let mut pending = Vec::new();
         for editor in &self.editors {
             let value = editor.control.value(cx);
             let original = info
@@ -241,40 +226,38 @@ impl InspectorPane {
                 .find(|edit| edit.target == editor.target)
                 .map(|edit| edit.value.as_str())
                 .unwrap_or("");
-            if value == original {
-                continue;
-            }
-            let result = self.session.update(cx, |session, cx| {
-                session.apply_selection_edit(&key, editor.target, value, cx)
-            });
-            if let Err(error) = result {
-                failure = Some((editor.target, error));
-                break;
+            if value != original {
+                pending.push(PendingEdit {
+                    node,
+                    target: editor.target,
+                    value,
+                });
             }
         }
-        self.field_error = failure;
-        if let Some((_, error)) = &self.field_error {
-            return Err(error.clone());
-        }
-        Ok(())
+        pending
     }
 
     fn sync_editors(
         &mut self,
+        selected: Option<NodeId>,
         info: Option<&InspectorInfo>,
         revision: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selection = self.selection.read(cx).key().map(str::to_string);
         let Some(info) = info else {
             self.editors.clear();
             self.editor_selection = None;
             self.editor_revision = revision;
-            self.field_error = None;
             return;
         };
-        let same_shape = self.editor_selection == selection
+        let Some(node) = selected else {
+            self.editors.clear();
+            self.editor_selection = None;
+            self.editor_revision = revision;
+            return;
+        };
+        let same_shape = self.editor_selection == Some(node)
             && self.editors.len() == info.edits.len()
             && self
                 .editors
@@ -287,22 +270,15 @@ impl InspectorPane {
                 });
         if !same_shape {
             self.editors.clear();
-            self.field_error = None;
-            let Some(selection) = selection else {
-                self.editor_selection = None;
-                self.editor_revision = revision;
-                return;
-            };
             for edit in &info.edits {
                 self.editors
-                    .push(Self::build_editor(&selection, edit, window, cx));
+                    .push(Self::build_editor(node, edit, window, cx));
             }
-            self.editor_selection = Some(selection);
+            self.editor_selection = Some(node);
             self.editor_revision = revision;
             return;
         }
         if self.editor_revision != revision {
-            self.field_error = None;
             for edit in &info.edits {
                 if let Some(editor) = self
                     .editors
@@ -460,7 +436,7 @@ fn render_editor(
 
 fn render_editor_group(
     editors: &[FieldEditor],
-    field_error: Option<&(ModelEditKind, String)>,
+    field_error: Option<&FieldError>,
     title: &'static str,
     document: bool,
     theme: &gpui_kit::component::Theme,
@@ -478,8 +454,8 @@ fn render_editor_group(
         .child(render_section_title(title, theme));
     for editor in selected {
         let error = field_error
-            .filter(|(target, _)| *target == editor.target)
-            .map(|(_, error)| error.as_str());
+            .filter(|error| error.target == editor.target)
+            .map(|error| error.message.as_str());
         section = section.child(render_editor(editor, error, theme));
     }
     Some(section)
@@ -527,7 +503,7 @@ fn render_metadata(fields: &[(String, String)], theme: &gpui_kit::component::The
 fn render_info(
     info: &InspectorInfo,
     editors: &[FieldEditor],
-    field_error: Option<&(ModelEditKind, String)>,
+    field_error: Option<&FieldError>,
     dirty: bool,
     theme: &gpui_kit::component::Theme,
 ) -> Div {
@@ -606,14 +582,14 @@ fn render_info(
 
 impl Render for InspectorPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let revision = self.session.read(cx).revision();
-        let has_document = self.session.read(cx).has_document();
-        let selected = self.selection.read(cx).key().map(str::to_string);
-        let info = selected
-            .as_deref()
-            .and_then(|key| self.session.read(cx).selection_info(key));
-        let dirty = self.session.read(cx).dirty();
-        self.sync_editors(info.as_ref(), revision, window, cx);
+        let projection = self.app.read(cx).edit_projection();
+        let has_document = projection.has_document;
+        let selected = projection.selected;
+        let info = projection.info;
+        let dirty = projection.dirty;
+        let revision = projection.revision;
+        let field_error = projection.field_error;
+        self.sync_editors(selected, info.as_ref(), revision, window, cx);
         let theme = cx.theme().clone();
 
         let scroll = v_flex()
@@ -630,7 +606,7 @@ impl Render for InspectorPane {
                 let content = render_info(
                     &info,
                     &self.editors,
-                    self.field_error.as_ref(),
+                    field_error.as_ref(),
                     dirty,
                     &theme,
                 );
@@ -666,7 +642,7 @@ impl Render for InspectorPane {
 #[cfg(test)]
 mod tests {
     use super::{editor_display_label, inspector_identity};
-    use crate::application::document_session::InspectorInfo;
+    use crate::application::contracts::InspectorInfo;
 
     #[test]
     fn inspector_identity_uses_kind_label() {

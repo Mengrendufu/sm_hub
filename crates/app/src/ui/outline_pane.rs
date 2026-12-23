@@ -5,77 +5,80 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::application::document_session::{DocumentSession, OutlineKind, OutlineNode};
+use crate::ui::app_state::AppState;
+use crate::application::contracts::{
+    Command, NodeId, OutlineKind, OutlineRow, SelectionOrigin,
+};
 use crate::application::model_core::ModelFormat;
 use crate::ui::element_menu::{self, ElementMenuAction, ElementMenuKind};
 use crate::ui::outline_drag::{OutlineDrag, OutlineDragPayload, OutlineDragPreview};
-use crate::ui::SelectionState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutlineEvent {
-    Open { key: String, kind: OutlineKind },
-    Rename { key: String },
-    ClearSelection,
+    Rename { node: NodeId },
 }
 
 pub struct OutlinePane {
-    session: Entity<DocumentSession>,
-    selection: Entity<SelectionState>,
-    outline: Vec<OutlineNode>,
-    collapsed: HashSet<String>,
+    app: Entity<AppState>,
+    collapsed: HashSet<NodeId>,
     drag: OutlineDrag,
     _observe: Subscription,
-    _observe_selection: Subscription,
 }
 
 impl EventEmitter<OutlineEvent> for OutlinePane {}
 
 impl OutlinePane {
-    pub fn new(
-        session: Entity<DocumentSession>,
-        selection: Entity<SelectionState>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let outline = session.read(cx).outline();
-        let observe = cx.observe(&session, |this, session, cx| {
-            this.outline = session.read(cx).outline();
-            this.drag.clear();
-            cx.notify();
-        });
-        let observe_selection = cx.observe(&selection, |this, selection, cx| {
-            let key = selection.read(cx).outline_key().map(str::to_string);
-            if let Some(key) = key {
-                reveal_key(&this.outline, &key, &mut Vec::new(), &mut this.collapsed);
+    pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe(&app, |this, app, cx| {
+            let display = app.read(cx).display_projection();
+            let selected = display.selection.outline.or(display.selection.selected);
+            if let Some(node) = selected {
+                reveal_node(
+                    &display.outline,
+                    node,
+                    &mut Vec::new(),
+                    &mut this.collapsed,
+                );
+            }
+            if this
+                .drag
+                .active()
+                .is_some_and(|payload| !contains_node(&display.outline, payload.node))
+            {
+                this.drag.clear();
             }
             cx.notify();
         });
         Self {
-            session,
-            selection,
-            outline,
+            app,
             collapsed: HashSet::new(),
             drag: OutlineDrag::new(),
             _observe: observe,
-            _observe_selection: observe_selection,
         }
     }
 }
 
-fn reveal_key(
-    nodes: &[OutlineNode],
-    key: &str,
-    ancestors: &mut Vec<String>,
-    collapsed: &mut HashSet<String>,
+fn contains_node(nodes: &[OutlineRow], node: NodeId) -> bool {
+    nodes
+        .iter()
+        .any(|row| row.id == node || contains_node(&row.children, node))
+}
+
+fn reveal_node(
+    nodes: &[OutlineRow],
+    node: NodeId,
+    ancestors: &mut Vec<NodeId>,
+    collapsed: &mut HashSet<NodeId>,
 ) -> bool {
-    for node in nodes {
-        if node.key == key {
+    for row in nodes {
+        if row.id == node {
             for ancestor in ancestors.iter() {
                 collapsed.remove(ancestor);
             }
             return true;
         }
-        ancestors.push(node.key.clone());
-        let found = reveal_key(&node.children, key, ancestors, collapsed);
+        ancestors.push(row.id);
+        let found = reveal_node(&row.children, node, ancestors, collapsed);
         ancestors.pop();
         if found {
             return true;
@@ -103,23 +106,25 @@ fn outline_icon(kind: OutlineKind) -> Option<(&'static str, Hsla)> {
 }
 
 fn render_model_node(
-    session: Entity<DocumentSession>,
-    node: &OutlineNode,
+    app: Entity<AppState>,
+    node: &OutlineRow,
     depth: usize,
-    selected: Option<&str>,
-    collapsed: &HashSet<String>,
+    selected: Option<NodeId>,
+    collapsed: &HashSet<NodeId>,
     format: Option<ModelFormat>,
     cx: &mut Context<OutlinePane>,
 ) -> AnyElement {
     let has_children = !node.children.is_empty();
-    let is_collapsed = collapsed.contains(&node.key);
-    let is_selected = selected == Some(node.key.as_str());
+    let is_collapsed = collapsed.contains(&node.id);
+    let is_selected = selected == Some(node.id);
     let indent = 2.0 + depth as f32 * 12.0;
 
-    let fold_key = node.key.clone();
+    let fold_node = node.id;
     let fold_slot = if has_children {
         div()
-            .id(ElementId::Name(format!("outline-fold-{}", node.key).into()))
+            .id(ElementId::Name(
+                format!("outline-fold-{}", node.id.0).into(),
+            ))
             .flex_none()
             .w(px(12.0))
             .cursor_pointer()
@@ -127,8 +132,8 @@ fn render_model_node(
             .text_color(cx.theme().muted_foreground)
             .child(if is_collapsed { "▸" } else { "▾" })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if !this.collapsed.remove(&fold_key) {
-                    this.collapsed.insert(fold_key.clone());
+                if !this.collapsed.remove(&fold_node) {
+                    this.collapsed.insert(fold_node);
                 }
                 cx.notify();
             }))
@@ -141,10 +146,12 @@ fn render_model_node(
         Some((icon, color)) => (icon, color),
         None => ("·", cx.theme().muted_foreground),
     };
-    let select_key = node.key.clone();
-    let select_kind = node.kind;
+    let click_node = node.id;
+    let click_app = app.clone();
     let row = h_flex()
-        .id(ElementId::Name(format!("outline-row-{}", node.key).into()))
+        .id(ElementId::Name(
+            format!("outline-row-{}", node.id.0).into(),
+        ))
         .w_full()
         .items_center()
         .gap_1()
@@ -158,7 +165,9 @@ fn render_model_node(
         .child(fold_slot)
         .child(
             h_flex()
-                .id(ElementId::Name(format!("outline-node-{}", node.key).into()))
+                .id(ElementId::Name(
+                    format!("outline-node-{}", node.id.0).into(),
+                ))
                 .flex_1()
                 .min_w(px(0.0))
                 .items_center()
@@ -190,9 +199,14 @@ fn render_model_node(
                     )
                 })
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    cx.emit(OutlineEvent::Open {
-                        key: select_key.clone(),
-                        kind: select_kind,
+                    let _ = click_app.update(cx, |app, cx| {
+                        app.dispatch(
+                            Command::SelectNode {
+                                node: click_node,
+                                origin: SelectionOrigin::Outline,
+                            },
+                            cx,
+                        )
                     });
                 })),
         );
@@ -200,7 +214,7 @@ fn render_model_node(
     let can_drag = format == Some(ModelFormat::QModel) && OutlineDragPayload::draggable(node.kind);
     let row = row.when(can_drag, |row| {
         let payload = OutlineDragPayload {
-            key: node.key.clone(),
+            node: node.id,
             label: node.label.clone(),
             kind: node.kind,
         };
@@ -209,12 +223,20 @@ fn render_model_node(
             let payload = payload.clone();
             let _ = pane.update(cx, |pane, cx| {
                 if pane.drag.begin(payload.clone()) {
-                    let differs =
-                        pane.selection.read(cx).outline_key() != Some(payload.key.as_str());
-                    if differs {
-                        cx.emit(OutlineEvent::Open {
-                            key: payload.key.clone(),
-                            kind: payload.kind,
+                    let selected = {
+                        let selection = pane.app.read(cx).display_projection().selection;
+                        selection.outline.or(selection.selected)
+                    };
+                    if selected != Some(payload.node) {
+                        let app = pane.app.clone();
+                        let _ = app.update(cx, |app, cx| {
+                            app.dispatch(
+                                Command::SelectNode {
+                                    node: payload.node,
+                                    origin: SelectionOrigin::Outline,
+                                },
+                                cx,
+                            )
                         });
                     }
                     cx.notify();
@@ -226,13 +248,11 @@ fn render_model_node(
 
     let can_accept_drop = format == Some(ModelFormat::QModel)
         && matches!(node.kind, OutlineKind::Model | OutlineKind::Directory);
-    let target_key = node.key.clone();
+    let target_node = node.id;
     let target_kind = node.kind;
     let row = row.when(can_accept_drop, |row| {
-        let drop_target_key = target_key.clone();
-        let drop_target_kind = target_kind;
         row.drag_over::<OutlineDragPayload>(move |style, payload, _, cx| {
-            if OutlineDragPayload::can_drop(payload.kind, drop_target_kind) {
+            if OutlineDragPayload::can_drop(payload.kind, target_kind) {
                 style.bg(cx.theme().accent)
             } else {
                 style
@@ -242,8 +262,8 @@ fn render_model_node(
             let source_not_target = this
                 .drag
                 .active()
-                .is_some_and(|payload| payload.key != drop_target_key);
-            let accepts = this.drag.accepts_drop(drop_target_kind) && source_not_target;
+                .is_some_and(|payload| payload.node != target_node);
+            let accepts = this.drag.accepts_drop(target_kind) && source_not_target;
             let Some(payload) = this.drag.finish() else {
                 cx.notify();
                 return;
@@ -252,41 +272,63 @@ fn render_model_node(
                 cx.notify();
                 return;
             }
-            let source_key = payload.key;
-            let target_key = drop_target_key.clone();
-            let result = this.session.update(cx, |session, cx| {
-                session.reparent_file_path(&source_key, &target_key, cx)
+            let source = payload.node;
+            let app = this.app.clone();
+            let _ = app.update(cx, |app, cx| {
+                app.dispatch(
+                    Command::ReparentFile {
+                        source,
+                        target: target_node,
+                    },
+                    cx,
+                )
             });
-            if result.is_ok() {
-                cx.emit(OutlineEvent::ClearSelection);
-            }
             cx.notify();
         }))
     });
 
     let row = row.context_menu({
         let menu_kind = ElementMenuKind::from_outline(format, node.kind, node.has_statechart);
-        let menu_key = node.key.clone();
-        let menu_session = session.clone();
+        let menu_node = node.id;
+        let menu_app = app.clone();
         let menu_pane = cx.entity().downgrade();
         move |menu, _, _| {
-            let key = menu_key.clone();
-            let action_session = menu_session.clone();
+            let node = menu_node;
+            let app = menu_app.clone();
             let pane = menu_pane.clone();
             element_menu::build_with(menu, menu_kind, move |action, _, cx| match action {
                 ElementMenuAction::Execute(action) => {
-                    action_session.update(cx, |session, cx| {
-                        let _ = session.apply_element_action(&key, action, cx);
+                    let _ = app.update(cx, |app, cx| {
+                        app.dispatch(Command::ApplyElementAction { node, action }, cx)
                     });
                 }
                 ElementMenuAction::RenamePath => {
-                    let key = key.clone();
                     let _ = pane.update(cx, |_, cx| {
-                        cx.emit(OutlineEvent::Rename { key: key.clone() });
+                        cx.emit(OutlineEvent::Rename { node });
                     });
                 }
-                ElementMenuAction::AddChoiceBranchIfElse
-                | ElementMenuAction::AddChoiceBranchElse => {}
+                ElementMenuAction::AddChoiceBranchIfElse => {
+                    let _ = app.update(cx, |app, cx| {
+                        app.dispatch(
+                            Command::AddChoiceBranch {
+                                node,
+                                else_branch: false,
+                            },
+                            cx,
+                        )
+                    });
+                }
+                ElementMenuAction::AddChoiceBranchElse => {
+                    let _ = app.update(cx, |app, cx| {
+                        app.dispatch(
+                            Command::AddChoiceBranch {
+                                node,
+                                else_branch: true,
+                            },
+                            cx,
+                        )
+                    });
+                }
             })
         }
     });
@@ -295,7 +337,7 @@ fn render_model_node(
     if has_children && !is_collapsed {
         for child in &node.children {
             col = col.child(render_model_node(
-                session.clone(),
+                app.clone(),
                 child,
                 depth + 1,
                 selected,
@@ -310,11 +352,11 @@ fn render_model_node(
 
 impl Render for OutlinePane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_document = self.session.read(cx).has_document();
+        let display = self.app.read(cx).display_projection();
         let sidebar = cx.theme().sidebar;
         let radius_lg = cx.theme().radius_lg;
         let muted_foreground = cx.theme().muted_foreground;
-        if !has_document {
+        if !display.has_document {
             return v_flex().size_full().bg(sidebar).rounded(radius_lg).child(
                 v_flex()
                     .flex_1()
@@ -326,12 +368,9 @@ impl Render for OutlinePane {
             );
         }
 
-        let outline = self.outline.clone();
-        let selected = self.selection.read(cx).outline_key().map(str::to_string);
-        let collapsed = self.collapsed.clone();
-        let format = self.session.read(cx).format();
-        let session = self.session.clone();
-
+        let selected = display.selection.outline.or(display.selection.selected);
+        let format = display.format;
+        let app = self.app.clone();
         let mut scroll = v_flex()
             .id("outline-scroll")
             .flex_1()
@@ -340,13 +379,13 @@ impl Render for OutlinePane {
             .overflow_y_scroll()
             .p_2()
             .gap_1();
-        for node in &outline {
+        for node in &display.outline {
             scroll = scroll.child(render_model_node(
-                session.clone(),
+                app.clone(),
                 node,
                 0,
-                selected.as_deref(),
-                &collapsed,
+                selected,
+                &self.collapsed,
                 format,
                 cx,
             ));

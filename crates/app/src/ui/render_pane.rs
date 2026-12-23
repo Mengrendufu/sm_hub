@@ -5,10 +5,13 @@ use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::*;
 use qmodel_core::xml as qxml;
 
-use crate::application::document_session::{DocumentSession, RenderSnapshot};
+use crate::ui::app_state::AppState;
+use crate::application::contracts::{
+    Command, NodeId, RenderProjection, SelectionOrigin, WindowId,
+};
 use crate::application::model_layout::{
-    InterfaceRole, ModelLayout, PartStyle, QModelLayout as QLayout, QModelPart,
-    QModelRowKind as QRowKind, RelKind, UModelLayout as ULayout, UModelRowKind as URowKind,
+    InterfaceRole, PartStyle, QModelLayout as QLayout, QModelPart, QModelRowKind as QRowKind,
+    RelKind, UModelLayout as ULayout, UModelRowKind as URowKind,
 };
 use crate::ui::element_menu::{self, ElementMenuAction, ElementMenuKind};
 use crate::ui::render_common::{
@@ -20,7 +23,6 @@ use crate::ui::render_common::{
     rect_fill, rect_stroke, row_hit_overlay, selected_text_color, state_rail_color, text_color,
 };
 use crate::ui::render_focus::RenderFocus;
-use crate::ui::SelectionState;
 
 fn dim_color_at(color: Rgba, dimmed: bool, opacity: f32) -> Rgba {
     if dimmed {
@@ -61,51 +63,31 @@ fn u_row_dim_opacity(kind: URowKind) -> f32 {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RenderEvent {
-    Select { key: String },
-    AddChoiceBranch { key: String, else_branch: bool },
-}
-
 pub struct RenderPane {
-    snapshot: Option<RenderSnapshot>,
-    session: Entity<DocumentSession>,
-    selection: Entity<SelectionState>,
+    app: Entity<AppState>,
+    window_id: WindowId,
     focus: RenderFocus,
-    folded: std::collections::HashSet<String>,
-    _observe_selection: Subscription,
+    folded: HashSet<NodeId>,
+    _observe_app: Subscription,
 }
-
-impl EventEmitter<RenderEvent> for RenderPane {}
 
 impl RenderPane {
-    pub fn new(
-        session: Entity<DocumentSession>,
-        selection: Entity<SelectionState>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let observe_selection = cx.observe(&selection, |this, _selection, cx| {
+    pub fn new(app: Entity<AppState>, window_id: WindowId, cx: &mut Context<Self>) -> Self {
+        let observe_app = cx.observe(&app, |this, _app, cx| {
             this.focus.clear_hover();
             cx.notify();
         });
         Self {
-            snapshot: None,
-            session,
-            selection,
+            app,
+            window_id,
             focus: RenderFocus::new(),
-            folded: std::collections::HashSet::new(),
-            _observe_selection: observe_selection,
+            folded: HashSet::new(),
+            _observe_app: observe_app,
         }
     }
 
-    pub fn set_snapshot(&mut self, snapshot: Option<RenderSnapshot>, cx: &mut Context<Self>) {
-        self.focus.clear_hover();
-        self.snapshot = snapshot;
-        cx.notify();
-    }
-
-    fn enter_hovered(&mut self, token: usize, key: String, cx: &mut Context<Self>) {
-        if self.focus.enter_hovered(token, key) {
+    fn enter_hovered(&mut self, token: usize, node: NodeId, cx: &mut Context<Self>) {
+        if self.focus.enter_hovered(token, node) {
             cx.notify();
         }
     }
@@ -116,24 +98,47 @@ impl RenderPane {
         }
     }
 
-    fn select_key(&mut self, key: String, cx: &mut Context<Self>) {
-        let hover_changed = self.focus.clear_hover();
-        if self.selection.read(cx).render_key() == Some(key.as_str()) {
-            if hover_changed {
-                cx.notify();
-            }
-            return;
-        }
-        cx.emit(RenderEvent::Select { key });
+    fn select_node(&mut self, node: NodeId, cx: &mut Context<Self>) {
+        self.focus.clear_hover();
+        let _ = self.app.update(cx, |app, cx| {
+            app.dispatch(
+                Command::SelectNode {
+                    node,
+                    origin: SelectionOrigin::Render,
+                },
+                cx,
+            )
+        });
         cx.notify();
     }
 
-    fn toggle_fold(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.folded.remove(key) {
-            self.folded.insert(key.to_string());
+    fn toggle_fold(&mut self, node: NodeId, cx: &mut Context<Self>) {
+        if !self.folded.remove(&node) {
+            self.folded.insert(node);
         }
         cx.notify();
     }
+}
+
+fn dispatch_menu_action(
+    app: &Entity<AppState>,
+    node: NodeId,
+    action: ElementMenuAction,
+    cx: &mut App,
+) {
+    let command = match action {
+        ElementMenuAction::Execute(action) => Command::ApplyElementAction { node, action },
+        ElementMenuAction::AddChoiceBranchIfElse => Command::AddChoiceBranch {
+            node,
+            else_branch: false,
+        },
+        ElementMenuAction::AddChoiceBranchElse => Command::AddChoiceBranch {
+            node,
+            else_branch: true,
+        },
+        ElementMenuAction::RenamePath => return,
+    };
+    let _ = app.update(cx, |app, cx| app.dispatch(command, cx));
 }
 
 fn part_font(style: PartStyle) -> (bool, bool) {
@@ -192,9 +197,9 @@ fn kind_color(kind: URowKind) -> Rgba {
 #[derive(Clone)]
 struct QRowVis {
     node: usize,
+    id: NodeId,
     y: f32,
     x: f32,
-    key: String,
     text_x: f32,
     label_end: f32,
     kind: QRowKind,
@@ -217,7 +222,6 @@ struct QRowVis {
 #[derive(Clone)]
 struct QLinkVis {
     row: usize,
-    row_key: String,
     x: f32,
     row_y: f32,
     target_y: f32,
@@ -450,9 +454,9 @@ fn paint_qmodel(
 
 #[derive(Clone)]
 struct URowVis {
+    id: NodeId,
     y: f32,
     x: f32,
-    key: String,
     text_x: f32,
     label_end: f32,
     kind: URowKind,
@@ -468,7 +472,6 @@ struct URowVis {
 
 #[derive(Clone)]
 struct ULinkVis {
-    row_key: String,
     source_row: usize,
     x: f32,
     start_x: f32,
@@ -714,9 +717,9 @@ fn paint_umodel(
 fn q_layout_rows(
     doc: &qxml::Doc,
     layout: &QLayout,
-    selected_key: &str,
-    selected_focus_key: Option<&str>,
-    hover_focus_key: Option<&str>,
+    node_ids: &[NodeId],
+    selected: Option<NodeId>,
+    hover_focus: Option<NodeId>,
     window: &Window,
 ) -> (
     Vec<QRowVis>,
@@ -739,8 +742,9 @@ fn q_layout_rows(
         }
         let label_end = text_x + w;
         label_ends.push(label_end);
-        let selected = r.key == selected_key;
-        if selected {
+        let id = node_ids[r.node];
+        let row_selected = selected == Some(id);
+        if row_selected {
             selected_row = Some(i);
         }
         let history_label = if r.kind == QRowKind::History {
@@ -764,9 +768,9 @@ fn q_layout_rows(
             .any(|&child| doc.nodes[child].tag == "else");
         rows.push(QRowVis {
             node: r.node,
+            id,
             y: MARGIN + 10.0 + i as f32 * ROW,
             x,
-            key: r.key.clone(),
             text_x,
             label_end,
             kind: r.kind,
@@ -779,7 +783,7 @@ fn q_layout_rows(
             choice_internal,
             else_available: choice_internal && has_choice_child && !has_else_child,
             unresolved: r.unresolved,
-            selected,
+            selected: row_selected,
             dimmed: false,
             orphan: r.orphan,
             history_label,
@@ -801,7 +805,6 @@ fn q_layout_rows(
         layout_link_to_vis[layout_link_idx] = Some(vis_idx);
         links.push(QLinkVis {
             row: l.row,
-            row_key: rows[l.row].key.clone(),
             x: lane0 + l.lane as f32 * LANE_GAP,
             row_y: rows[l.row].y,
             target_y: rows[l.target_row].y,
@@ -853,9 +856,9 @@ fn q_layout_rows(
         }
     }
     let selected_focus_row =
-        selected_focus_key.and_then(|key| rows.iter().position(|row| row.key == key));
+        selected.and_then(|node| rows.iter().position(|row| row.id == node));
     let hover_focus_row =
-        hover_focus_key.and_then(|key| rows.iter().position(|row| row.key == key));
+        hover_focus.and_then(|node| rows.iter().position(|row| row.id == node));
     apply_qmodel_focus(
         doc,
         &mut rows,
@@ -1023,14 +1026,13 @@ fn q_model_inner(
     content_w: f32,
     content_h: f32,
     selected_row: Option<usize>,
-    session: Option<Entity<DocumentSession>>,
+    app: Entity<AppState>,
     render_bg: Rgba,
     cx: &mut Context<RenderPane>,
 ) -> impl IntoElement {
     let rows_v = rows.to_vec();
     let links_v = links.to_vec();
     let dots_v = dots.to_vec();
-    let menu_pane = cx.entity().downgrade();
     let canvas_el = render_common::diagram_canvas(move |window, bounds| {
         paint_qmodel(
             window,
@@ -1170,25 +1172,26 @@ fn q_model_inner(
         );
     }
     for (row_index, r) in rows.iter().enumerate() {
-        let key = r.key.clone();
-        let hover_key = r.key.clone();
+        let node = r.id;
+        let hover_node = r.id;
         let hover_token = row_index;
         let hoverable = q_row_hoverable(r.kind);
         let menu_kind = q_row_menu_kind(r);
+        let hit_id = r.id.0.to_string();
         let mut hit = row_hit_overlay(
-            &r.key,
+            &hit_id,
             r.y,
             content_w,
             r.selected,
             cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                this.select_key(key.clone(), cx);
+                this.select_node(node, cx);
                 cx.stop_propagation();
             }),
         );
         if hoverable {
             hit = hit.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
-                    this.enter_hovered(hover_token, hover_key.clone(), cx);
+                    this.enter_hovered(hover_token, hover_node, cx);
                 } else {
                     this.leave_hovered(hover_token, cx);
                 }
@@ -1200,55 +1203,21 @@ fn q_model_inner(
         ) {
             inner = inner.child(hit);
         } else {
-            let key = r.key.clone();
-            let session = session.clone();
-            let pane = menu_pane.clone();
+            let menu_app = app.clone();
             inner = inner.child(hit.context_menu(move |menu, _, _| {
-                let key = key.clone();
-                let pane = pane.clone();
-                match session.clone() {
-                    Some(session) => {
-                        element_menu::build_with(menu, menu_kind, move |action, _, cx| match action
-                        {
-                            ElementMenuAction::Execute(action) => {
-                                session.update(cx, |session, cx| {
-                                    let _ = session.apply_element_action(&key, action, cx);
-                                });
-                            }
-                            ElementMenuAction::AddChoiceBranchIfElse => {
-                                let key = key.clone();
-                                let _ = pane.update(cx, |_, cx| {
-                                    cx.emit(RenderEvent::AddChoiceBranch {
-                                        key,
-                                        else_branch: false,
-                                    });
-                                });
-                            }
-                            ElementMenuAction::AddChoiceBranchElse => {
-                                let key = key.clone();
-                                let _ = pane.update(cx, |_, cx| {
-                                    cx.emit(RenderEvent::AddChoiceBranch {
-                                        key,
-                                        else_branch: true,
-                                    });
-                                });
-                            }
-                            ElementMenuAction::RenamePath => {}
-                        })
-                    }
-                    None => element_menu::build(menu, menu_kind),
-                }
+                let menu_app = menu_app.clone();
+                element_menu::build_with(menu, menu_kind, move |action, _, cx| {
+                    dispatch_menu_action(&menu_app, node, action, cx);
+                })
             }));
         }
     }
     for (i, l) in links.iter().enumerate() {
-        let key = l.row_key.clone();
-        let menu_key = l.row_key.clone();
-        let hover_key = l.row_key.clone();
+        let node = rows[l.row].id;
+        let hover_node = rows[l.row].id;
         let hover_token = rows.len() + i;
         let menu_kind = q_row_menu_kind(&rows[l.row]);
-        let menu_session = session.clone();
-        let menu_pane = menu_pane.clone();
+        let menu_app = app.clone();
         inner = inner.child(
             link_hit_box(
                 format!("render-qlink-{i}"),
@@ -1256,63 +1225,34 @@ fn q_model_inner(
                 l.row_y,
                 l.target_y,
                 cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.select_key(key.clone(), cx);
+                    this.select_node(node, cx);
                     cx.stop_propagation();
                 }),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
-                    this.enter_hovered(hover_token, hover_key.clone(), cx);
+                    this.enter_hovered(hover_token, hover_node, cx);
                 } else {
                     this.leave_hovered(hover_token, cx);
                 }
             }))
             .context_menu(move |menu, _, _| {
-                let key = menu_key.clone();
-                let pane = menu_pane.clone();
-                match menu_session.clone() {
-                    Some(session) => {
-                        element_menu::build_with(menu, menu_kind, move |action, _, cx| match action
-                        {
-                            ElementMenuAction::Execute(action) => {
-                                session.update(cx, |session, cx| {
-                                    let _ = session.apply_element_action(&key, action, cx);
-                                });
-                            }
-                            ElementMenuAction::AddChoiceBranchIfElse => {
-                                let key = key.clone();
-                                let _ = pane.update(cx, |_, cx| {
-                                    cx.emit(RenderEvent::AddChoiceBranch {
-                                        key,
-                                        else_branch: false,
-                                    });
-                                });
-                            }
-                            ElementMenuAction::AddChoiceBranchElse => {
-                                let key = key.clone();
-                                let _ = pane.update(cx, |_, cx| {
-                                    cx.emit(RenderEvent::AddChoiceBranch {
-                                        key,
-                                        else_branch: true,
-                                    });
-                                });
-                            }
-                            ElementMenuAction::RenamePath => {}
-                        })
-                    }
-                    None => element_menu::build(menu, menu_kind),
-                }
+                let menu_app = menu_app.clone();
+                element_menu::build_with(menu, menu_kind, move |action, _, cx| {
+                    dispatch_menu_action(&menu_app, node, action, cx);
+                })
             }),
         );
     }
     for r in rows.iter().filter(|r| r.can_fold) {
-        let key = r.key.clone();
+        let node = r.id;
+        let fold_id = r.id.0.to_string();
         inner = inner.child(fold_hit_overlay(
-            &r.key,
+            &fold_id,
             r.x,
             r.y,
             cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.toggle_fold(&key, cx);
+                this.toggle_fold(node, cx);
                 cx.stop_propagation();
             }),
         ));
@@ -1322,9 +1262,9 @@ fn q_model_inner(
 
 fn u_layout_rows(
     layout: &ULayout,
-    selected_key: &str,
-    selected_focus_key: Option<&str>,
-    hover_focus_key: Option<&str>,
+    node_ids: &[NodeId],
+    selected: Option<NodeId>,
+    hover_focus: Option<NodeId>,
     window: &Window,
 ) -> (Vec<URowVis>, Vec<ULinkVis>, f32, f32, Option<usize>) {
     let mut rows = Vec::new();
@@ -1340,14 +1280,15 @@ fn u_layout_rows(
         );
         let meta_w = measure_line(window, &r.meta, false, false);
         let label_end = text_x + label_w + 4.0 + meta_w;
-        let selected = r.key == selected_key;
-        if selected {
+        let id = node_ids[r.node];
+        let row_selected = selected == Some(id);
+        if row_selected {
             selected_row = Some(i);
         }
         rows.push(URowVis {
+            id,
             y: MARGIN + 10.0 + i as f32 * ROW,
             x,
-            key: r.key.clone(),
             text_x,
             label_end,
             kind: r.kind,
@@ -1355,7 +1296,7 @@ fn u_layout_rows(
             parent_row: r.parent_row,
             can_fold: r.can_fold,
             folded: r.folded,
-            selected,
+            selected: row_selected,
             dimmed: false,
             label: r.label.clone(),
             meta: r.meta.clone(),
@@ -1372,7 +1313,6 @@ fn u_layout_rows(
             continue;
         }
         links.push(ULinkVis {
-            row_key: rows[l.source_row].key.clone(),
             source_row: l.source_row,
             x: lane0 + l.lane as f32 * LANE_GAP,
             start_x: rows[l.source_row].label_end + 6.0,
@@ -1384,9 +1324,9 @@ fn u_layout_rows(
         });
     }
     let selected_focus_row =
-        selected_focus_key.and_then(|key| rows.iter().position(|row| row.key == key));
+        selected.and_then(|node| rows.iter().position(|row| row.id == node));
     let hover_focus_row =
-        hover_focus_key.and_then(|key| rows.iter().position(|row| row.key == key));
+        hover_focus.and_then(|node| rows.iter().position(|row| row.id == node));
     apply_umodel_focus(&mut rows, &mut links, selected_focus_row, hover_focus_row);
     (rows, links, content_w, content_h, selected_row)
 }
@@ -1461,6 +1401,7 @@ fn u_model_inner(
     content_w: f32,
     content_h: f32,
     selected_row: Option<usize>,
+    app: Entity<AppState>,
     render_bg: Rgba,
     cx: &mut Context<RenderPane>,
 ) -> impl IntoElement {
@@ -1514,36 +1455,44 @@ fn u_model_inner(
         );
     }
     for (row_index, r) in rows.iter().enumerate() {
-        let key = r.key.clone();
-        let hover_key = r.key.clone();
+        let node = r.id;
+        let hover_node = r.id;
         let hover_token = row_index;
         let menu_kind = ElementMenuKind::from_urow(r.kind);
+        let hit_id = r.id.0.to_string();
+        let menu_app = app.clone();
         inner = inner.child(
             row_hit_overlay(
-                &r.key,
+                &hit_id,
                 r.y,
                 content_w,
                 r.selected,
                 cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.select_key(key.clone(), cx);
+                    this.select_node(node, cx);
                     cx.stop_propagation();
                 }),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
-                    this.enter_hovered(hover_token, hover_key.clone(), cx);
+                    this.enter_hovered(hover_token, hover_node, cx);
                 } else {
                     this.leave_hovered(hover_token, cx);
                 }
             }))
-            .context_menu(move |menu, _, _| element_menu::build(menu, menu_kind)),
+            .context_menu(move |menu, _, _| {
+                let menu_app = menu_app.clone();
+                element_menu::build_with(menu, menu_kind, move |action, _, cx| {
+                    dispatch_menu_action(&menu_app, node, action, cx);
+                })
+            }),
         );
     }
     for (i, l) in links.iter().enumerate() {
-        let key = l.row_key.clone();
-        let hover_key = l.row_key.clone();
+        let node = rows[l.source_row].id;
+        let hover_node = rows[l.source_row].id;
         let hover_token = rows.len() + i;
         let menu_kind = ElementMenuKind::from_urow(rows[l.source_row].kind);
+        let menu_app = app.clone();
         inner = inner.child(
             link_hit_box(
                 format!("render-ulink-{i}"),
@@ -1551,28 +1500,34 @@ fn u_model_inner(
                 l.source_y,
                 l.target_y,
                 cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.select_key(key.clone(), cx);
+                    this.select_node(node, cx);
                     cx.stop_propagation();
                 }),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
-                    this.enter_hovered(hover_token, hover_key.clone(), cx);
+                    this.enter_hovered(hover_token, hover_node, cx);
                 } else {
                     this.leave_hovered(hover_token, cx);
                 }
             }))
-            .context_menu(move |menu, _, _| element_menu::build(menu, menu_kind)),
+            .context_menu(move |menu, _, _| {
+                let menu_app = menu_app.clone();
+                element_menu::build_with(menu, menu_kind, move |action, _, cx| {
+                    dispatch_menu_action(&menu_app, node, action, cx);
+                })
+            }),
         );
     }
     for r in rows.iter().filter(|r| r.can_fold) {
-        let key = r.key.clone();
+        let node = r.id;
+        let fold_id = r.id.0.to_string();
         inner = inner.child(fold_hit_overlay(
-            &r.key,
+            &fold_id,
             r.x,
             r.y,
             cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.toggle_fold(&key, cx);
+                this.toggle_fold(node, cx);
                 cx.stop_propagation();
             }),
         ));
@@ -1590,21 +1545,14 @@ impl Render for RenderPane {
             .overflow_scroll()
             .bg(theme.background);
 
-        let Some(snapshot) = self.snapshot.clone() else {
-            return scroll.child(
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Nothing to render"),
-            );
-        };
+        let projection = self
+            .app
+            .read(cx)
+            .render_projection(self.window_id, &self.folded);
+        let hover = self.focus.hovered_node();
 
-        match snapshot {
-            RenderSnapshot::Text { text } => scroll.child(
+        match projection {
+            RenderProjection::Text { text } => scroll.child(
                 div()
                     .size_full()
                     .p_3()
@@ -1613,15 +1561,14 @@ impl Render for RenderPane {
                     .font_family(theme.mono_font_family.clone())
                     .child(text),
             ),
-            RenderSnapshot::Statechart {
+            RenderProjection::Statechart {
                 doc,
-                class_node,
-                statechart_node,
+                node_ids,
+                selected,
                 fallback,
+                layout,
                 ..
             } => {
-                let layout =
-                    ModelLayout::statechart_layout(&doc, class_node, statechart_node, &self.folded);
                 if layout.rows.is_empty() {
                     return scroll.child(
                         div()
@@ -1631,15 +1578,12 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let selected = self.selection.read(cx).render_key().map(str::to_string);
-                let selected_key = selected.as_deref();
-                let hover_focus_key = self.focus.hovered_key();
                 let (rows, links, dots, content_w, content_h, selected_row) = q_layout_rows(
                     &doc,
                     &layout,
-                    selected_key.unwrap_or(""),
-                    selected_key,
-                    hover_focus_key,
+                    &node_ids,
+                    selected,
+                    hover,
                     window,
                 );
                 let inner = q_model_inner(
@@ -1649,14 +1593,19 @@ impl Render for RenderPane {
                     content_w,
                     content_h,
                     selected_row,
-                    Some(self.session.clone()),
+                    self.app.clone(),
                     render_bg,
                     cx,
                 );
                 scroll.child(inner)
             }
-            RenderSnapshot::UModelLayout { doc, fallback, .. } => {
-                let layout = ModelLayout::umodel_layout(&doc, &self.folded);
+            RenderProjection::UModelLayout {
+                node_ids,
+                selected,
+                fallback,
+                layout,
+                ..
+            } => {
                 if layout.rows.is_empty() {
                     return scroll.child(
                         div()
@@ -1666,14 +1615,11 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let selected = self.selection.read(cx).render_key().map(str::to_string);
-                let selected_key = selected.as_deref();
-                let hover_focus_key = self.focus.hovered_key();
                 let (rows, links, content_w, content_h, selected_row) = u_layout_rows(
                     &layout,
-                    selected_key.unwrap_or(""),
-                    selected_key,
-                    hover_focus_key,
+                    &node_ids,
+                    selected,
+                    hover,
                     window,
                 );
                 scroll.child(u_model_inner(
@@ -1682,6 +1628,7 @@ impl Render for RenderPane {
                     content_w,
                     content_h,
                     selected_row,
+                    self.app.clone(),
                     render_bg,
                     cx,
                 ))
@@ -1696,6 +1643,7 @@ mod tests {
         DotVis, QLinkVis, QRowVis, ULinkVis, URowVis, apply_qmodel_focus, q_focus_scope,
         q_row_menu_kind, u_focus_scope,
     };
+    use crate::application::contracts::NodeId;
     use crate::application::model_layout::{
         QModelRowKind as QRowKind, RelKind, UModelRowKind as URowKind,
     };
@@ -1705,9 +1653,9 @@ mod tests {
     fn q_row(node: usize, kind: QRowKind, tparent_row: Option<usize>) -> QRowVis {
         QRowVis {
             node,
+            id: NodeId(node as u64),
             y: 0.0,
             x: 0.0,
-            key: format!("n{node}"),
             text_x: 0.0,
             label_end: 0.0,
             kind,
@@ -1731,7 +1679,6 @@ mod tests {
     fn q_link(row: usize) -> QLinkVis {
         QLinkVis {
             row,
-            row_key: format!("n{row}"),
             x: 0.0,
             row_y: 0.0,
             target_y: 0.0,
@@ -2035,9 +1982,9 @@ mod tests {
 
     fn u_row(parent_row: Option<usize>, kind: URowKind) -> URowVis {
         URowVis {
+            id: NodeId(0),
             y: 0.0,
             x: 0.0,
-            key: String::new(),
             text_x: 0.0,
             label_end: 0.0,
             kind,
@@ -2054,7 +2001,6 @@ mod tests {
 
     fn u_link(source_row: usize) -> ULinkVis {
         ULinkVis {
-            row_key: String::new(),
             source_row,
             x: 0.0,
             start_x: 0.0,

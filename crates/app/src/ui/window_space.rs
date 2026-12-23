@@ -8,23 +8,12 @@ use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::application::document_session::DocumentSession;
-use crate::application::window_manager::{
-    FloatingBounds, RenderMode, WindowContent, WindowId, WindowManager,
-};
-use crate::ui::render_pane::{RenderEvent, RenderPane};
-use crate::ui::SelectionState;
+use crate::ui::app_state::AppState;
+use crate::application::contracts::{Command, FloatingBounds, RenderMode, WindowId};
+use crate::ui::render_pane::RenderPane;
 
 const MIN_WINDOW_W: f32 = 240.0;
 const MIN_WINDOW_H: f32 = 150.0;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WindowSpaceEvent {
-    SelectRender { key: String },
-    AddChoiceBranch { key: String, else_branch: bool },
-}
-
-impl EventEmitter<WindowSpaceEvent> for WindowSpace {}
 
 #[derive(Clone)]
 struct DragState {
@@ -50,61 +39,48 @@ struct ResizeState {
 }
 
 /// Central workspace canvas hosting multiple floating windows.
-/// Window collection, z-order, focus, and bounds belong to `WindowManager`;
+/// Window collection, z-order, focus, and bounds belong to `AppState`;
 /// only transient pointer gesture state lives here.
 pub struct WindowSpace {
-    manager: Entity<WindowManager>,
-    session: Entity<DocumentSession>,
-    selection: Entity<SelectionState>,
+    app: Entity<AppState>,
     editor: Entity<EditorState>,
     render_views: HashMap<WindowId, Entity<RenderPane>>,
-    render_versions: HashMap<WindowId, (u64, String)>,
-    render_subs: HashMap<WindowId, Subscription>,
     canvas_size: Rc<Cell<(f32, f32)>>,
     drag: Option<DragState>,
     resize: Option<ResizeState>,
-    last_session_revision: u64,
+    last_edit_revision: u64,
     _observe: Subscription,
-    _observe_session: Subscription,
     _editor_sub: Subscription,
 }
 
 impl WindowSpace {
     pub fn new(
-        manager: Entity<WindowManager>,
-        session: Entity<DocumentSession>,
-        selection: Entity<SelectionState>,
+        app: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe(&manager, |_, _, cx| cx.notify());
-        let observe_session = cx.observe(&session, |_, _, cx| cx.notify());
+        let observe = cx.observe(&app, |_, _, cx| cx.notify());
         let editor = cx.new(|cx| EditorState::new(window, cx).soft_wrap(false));
         let editor_sub = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let text = editor.read(cx).value().to_string();
-                this.session.update(cx, |session, cx| {
-                    session.set_text(text, cx);
+                this.app.update(cx, |app, cx| {
+                    let _ = app.dispatch(Command::SetSourceText(text), cx);
                 });
-                this.last_session_revision = this.session.read(cx).revision();
+                this.last_edit_revision = this.app.read(cx).edit_projection().revision;
                 cx.notify();
             }
         });
-        let last_session_revision = session.read(cx).revision();
+        let last_edit_revision = app.read(cx).edit_projection().revision;
         Self {
-            manager,
-            session,
-            selection,
+            app,
             editor,
             render_views: HashMap::new(),
-            render_versions: HashMap::new(),
-            render_subs: HashMap::new(),
             canvas_size: Rc::new(Cell::new((0.0, 0.0))),
             drag: None,
             resize: None,
-            last_session_revision,
+            last_edit_revision,
             _observe: observe,
-            _observe_session: observe_session,
             _editor_sub: editor_sub,
         }
     }
@@ -116,19 +92,21 @@ impl WindowSpace {
         if self.resize.as_ref().is_some_and(|resize| resize.id == id) {
             self.resize = None;
         }
-        self.manager
-            .update(cx, |manager, cx| manager.close_window(id, cx));
+        self.app.update(cx, |app, cx| {
+            let _ = app.dispatch(Command::CloseWindow(id), cx);
+        });
     }
 
     fn focus_window(&mut self, id: WindowId, cx: &mut Context<Self>) {
-        self.manager
-            .update(cx, |manager, cx| manager.focus_window(id, cx));
+        self.app.update(cx, |app, cx| {
+            let _ = app.dispatch(Command::FocusWindow(id), cx);
+        });
     }
 
     fn toggle_render_source(&mut self, id: WindowId, cx: &mut Context<Self>) {
-        self.focus_window(id, cx);
-        self.manager
-            .update(cx, |manager, cx| manager.toggle_render_source(id, cx));
+        self.app.update(cx, |app, cx| {
+            let _ = app.dispatch(Command::ToggleWindowMode(id), cx);
+        });
     }
 
     fn begin_drag(
@@ -193,8 +171,8 @@ impl WindowSpace {
                 y: (drag.start_bounds.y + dy).clamp(0.0, max_y),
                 ..drag.start_bounds
             };
-            self.manager.update(cx, |manager, cx| {
-                manager.set_window_bounds(drag.id, bounds, cx)
+            self.app.update(cx, |app, cx| {
+                let _ = app.dispatch(Command::SetWindowBounds(drag.id, bounds), cx);
             });
         } else if let Some(resize) = self.resize.clone() {
             let dw = f32::from(event.position.x - resize.start_pointer.x);
@@ -243,17 +221,14 @@ impl WindowSpace {
                 y = start.y;
             }
 
-            self.manager.update(cx, |manager, cx| {
-                manager.set_window_bounds(
-                    resize.id,
-                    FloatingBounds {
-                        x,
-                        y,
-                        width,
-                        height,
-                    },
-                    cx,
-                );
+            let bounds = FloatingBounds {
+                x,
+                y,
+                width,
+                height,
+            };
+            self.app.update(cx, |app, cx| {
+                let _ = app.dispatch(Command::SetWindowBounds(resize.id, bounds), cx);
             });
         }
     }
@@ -336,23 +311,19 @@ fn clamp_display_bounds(bounds: FloatingBounds, canvas_w: f32, canvas_h: f32) ->
 
 impl Render for WindowSpace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let session_revision = self.session.read(cx).revision();
-        if session_revision != self.last_session_revision {
-            let text = self.session.read(cx).text().to_string();
+        let edit = self.app.read(cx).edit_projection();
+        let has_document = edit.has_document;
+        if edit.revision != self.last_edit_revision {
+            self.last_edit_revision = edit.revision;
             self.editor
-                .update(cx, |state, cx| state.set_value(text, window, cx));
-            self.last_session_revision = session_revision;
+                .update(cx, |state, cx| state.set_value(edit.source_text, window, cx));
         }
-        let has_document = self.session.read(cx).has_document();
+        let shell = self.app.read(cx).shell_projection();
         let (canvas_w, canvas_h) = self.canvas_size.get();
-        let (windows, focused) = {
-            let manager = self.manager.read(cx);
-            (manager.windows().to_vec(), manager.focused_id())
-        };
+        let windows = shell.windows;
+        let focused = shell.focused_window;
         let active_ids: HashSet<WindowId> = windows.iter().map(|window| window.id).collect();
         self.render_views.retain(|id, _| active_ids.contains(id));
-        self.render_versions.retain(|id, _| active_ids.contains(id));
-        self.render_subs.retain(|id, _| active_ids.contains(id));
         let canvas_size = self.canvas_size.clone();
 
         let mut canvas = div()
@@ -440,19 +411,11 @@ impl Render for WindowSpace {
                         format!("win-source-toggle-{}", window.id).into(),
                     ))
                     .child("</>")
-                    .tooltip(
-                        if matches!(
-                            window.content,
-                            WindowContent::Render {
-                                mode: RenderMode::Source,
-                                ..
-                            }
-                        ) {
-                            "Diagram"
-                        } else {
-                            "Model source"
-                        },
-                    )
+                    .tooltip(if window.mode == RenderMode::Source {
+                        "Diagram"
+                    } else {
+                        "Model source"
+                    })
                     .accessibility_label("Toggle model source")
                     .ghost()
                     .with_size(Size::Small)
@@ -477,11 +440,8 @@ impl Render for WindowSpace {
                         })),
                 );
 
-            let body_content = match &window.content {
-                WindowContent::Render {
-                    key: _,
-                    mode: RenderMode::Source,
-                } => {
+            let body_content = match window.mode {
+                RenderMode::Source => {
                     if has_document {
                         div()
                             .flex_1()
@@ -507,43 +467,16 @@ impl Render for WindowSpace {
                             .into_any_element()
                     }
                 }
-                WindowContent::Render {
-                    key,
-                    mode: RenderMode::Diagram,
-                } => {
+                RenderMode::Diagram => {
                     let view = if let Some(view) = self.render_views.get(&window.id) {
                         view.clone()
                     } else {
-                        let session = self.session.clone();
-                        let selection = self.selection.clone();
-                        let view = cx.new(|cx| RenderPane::new(session, selection, cx));
-                        let sub =
-                            cx.subscribe(
-                                &view,
-                                |_this, _pane, event: &RenderEvent, cx| match event {
-                                    RenderEvent::Select { key } => {
-                                        cx.emit(WindowSpaceEvent::SelectRender {
-                                            key: key.clone(),
-                                        });
-                                    }
-                                    RenderEvent::AddChoiceBranch { key, else_branch } => {
-                                        cx.emit(WindowSpaceEvent::AddChoiceBranch {
-                                            key: key.clone(),
-                                            else_branch: *else_branch,
-                                        });
-                                    }
-                                },
-                            );
-                        self.render_views.insert(window.id, view.clone());
-                        self.render_subs.insert(window.id, sub);
+                        let app = self.app.clone();
+                        let window_id = window.id;
+                        let view = cx.new(|cx| RenderPane::new(app, window_id, cx));
+                        self.render_views.insert(window_id, view.clone());
                         view
                     };
-                    let version = (session_revision, key.clone());
-                    if self.render_versions.get(&window.id) != Some(&version) {
-                        let snapshot = self.session.read(cx).render_snapshot(key);
-                        view.update(cx, |pane, cx| pane.set_snapshot(snapshot, cx));
-                        self.render_versions.insert(window.id, version);
-                    }
                     div()
                         .flex_1()
                         .min_h(px(0.0))

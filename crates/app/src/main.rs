@@ -4,7 +4,7 @@ mod application;
 mod style;
 mod ui;
 
-use application::input_router::InputRouter;
+use ui::input_router::InputRouter;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 

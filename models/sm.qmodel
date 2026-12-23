@@ -1,2 +1,550 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<model format="qmodel-1" framework="qpc" codegen="Rust"/>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+
+<package name="PrivateHsm">
+
+<class name="DocumentLifecycleCtx">
+
+    <attribute name="phase" type="DocumentPhase" visibility="private"/>
+
+    <attribute name="effects" type="Vec&lt;DocumentEffect>" visibility="private"/>
+
+<statechart evt="DocumentLifecycleEvt">
+    <initial target="session"/>
+
+<state name="session">
+    <initial target="unloaded"/>
+    <tran trig="OPEN" target="loading">
+    <action><![CDATA[
+me.effects.push(DocumentEffect::LoadModel);
+    ]]></action>
+    </tran>
+    <tran trig="NEW" target="dirty">
+    <action><![CDATA[
+me.effects.push(DocumentEffect::CreateModel);
+    ]]></action>
+    </tran>
+    <tran trig="CLOSE" target="unloaded">
+    <action><![CDATA[
+me.effects.push(DocumentEffect::ClearDocument);
+    ]]></action>
+    </tran>
+</state>
+
+<state name="unloaded" super="session">
+    <entry><![CDATA[
+me.phase = DocumentPhase::Unloaded;
+    ]]></entry>
+</state>
+
+<state name="loading" super="session">
+    <entry><![CDATA[
+me.phase = DocumentPhase::Loading;
+    ]]></entry>
+    <tran trig="LOAD_OK" target="clean"/>
+    <tran trig="LOAD_FAILED" target="unloaded"/>
+</state>
+
+<state name="clean" super="session">
+    <entry><![CDATA[
+me.phase = DocumentPhase::Clean;
+    ]]></entry>
+    <tran trig="EDIT" target="dirty"/>
+    <tran trig="SAVE_SUCCEEDED"/>
+    <tran trig="EXTERNAL_CHANGED" target="reloading"/>
+</state>
+
+<state name="dirty" super="session">
+    <entry><![CDATA[
+me.phase = DocumentPhase::Dirty;
+    ]]></entry>
+    <tran trig="EDIT"/>
+    <tran trig="TEXT_CLEAN" target="clean"/>
+    <tran trig="SAVE_SUCCEEDED" target="clean"/>
+    <tran trig="EXTERNAL_CHANGED" target="conflict"/>
+</state>
+
+<state name="conflict" super="session">
+    <entry><![CDATA[
+me.phase = DocumentPhase::Conflict;
+    ]]></entry>
+    <tran trig="EDIT"/>
+    <tran trig="RELOAD_DISCARD" target="reloading"/>
+    <tran trig="EXTERNAL_CURRENT" target="dirty"/>
+    <tran trig="SAVE_SUCCEEDED" target="clean"/>
+</state>
+
+<state name="reloading" super="session">
+    <entry><![CDATA[
+me.phase = DocumentPhase::Reloading;
+me.effects.push(DocumentEffect::ReloadModel);
+    ]]></entry>
+    <tran trig="RELOAD_OK" target="clean"/>
+    <tran trig="RELOAD_FAILED" target="conflict"/>
+</state>
+</statechart>
+</class>
+
+<class name="SaveTransactionCtx">
+
+    <attribute name="phase" type="SavePhase" visibility="private"/>
+
+    <attribute name="effects" type="Vec&lt;SaveEffect>" visibility="private"/>
+
+<statechart evt="SaveTransactionEvt">
+    <initial target="idle"/>
+
+<state name="idle">
+    <entry><![CDATA[
+me.phase = SavePhase::Idle;
+    ]]></entry>
+    <tran trig="START" target="checking">
+    <action><![CDATA[
+me.effects.push(SaveEffect::CheckBaseline);
+    ]]></action>
+    </tran>
+</state>
+
+<state name="checking">
+    <entry><![CDATA[
+me.phase = SavePhase::CheckingExternal;
+    ]]></entry>
+    <tran trig="BASELINE_OK" target="writing">
+    <action><![CDATA[
+me.effects.push(SaveEffect::WriteFile);
+    ]]></action>
+    </tran>
+    <tran trig="CONFLICT" target="idle">
+    <action><![CDATA[
+me.effects.push(SaveEffect::Fail);
+    ]]></action>
+    </tran>
+</state>
+
+<state name="writing">
+    <entry><![CDATA[
+me.phase = SavePhase::Writing;
+    ]]></entry>
+    <tran trig="WRITE_OK" target="finalizing">
+    <action><![CDATA[
+me.effects.push(SaveEffect::CommitBaseline);
+    ]]></action>
+    </tran>
+    <tran trig="WRITE_FAILED" target="idle">
+    <action><![CDATA[
+me.effects.push(SaveEffect::Fail);
+    ]]></action>
+    </tran>
+</state>
+
+<state name="finalizing">
+    <entry><![CDATA[
+me.phase = SavePhase::Finalizing;
+    ]]></entry>
+    <tran trig="COMMIT_OK" target="idle">
+    <action><![CDATA[
+me.effects.push(SaveEffect::Saved);
+    ]]></action>
+    </tran>
+    <tran trig="COMMIT_FAILED" target="idle">
+    <action><![CDATA[
+me.effects.push(SaveEffect::Fail);
+    ]]></action>
+    </tran>
+</state>
+</statechart>
+</class>
+
+<class name="WindowSessionCtx">
+
+    <attribute name="phase" type="WindowPhase" visibility="private"/>
+
+    <attribute name="effects" type="Vec&lt;WindowEffect>" visibility="private"/>
+
+<statechart evt="WindowSessionEvt">
+    <initial target="diagram"/>
+
+<state name="diagram">
+    <entry><![CDATA[
+me.phase = WindowPhase::Diagram;
+    ]]></entry>
+    <tran trig="TOGGLE" target="source"/>
+    <tran trig="CLOSE" target="closing">
+    <action><![CDATA[
+me.effects.push(WindowEffect::Close);
+    ]]></action>
+    </tran>
+</state>
+
+<state name="source">
+    <entry><![CDATA[
+me.phase = WindowPhase::Source;
+    ]]></entry>
+    <tran trig="TOGGLE" target="diagram"/>
+    <tran trig="CLOSE" target="closing">
+    <action><![CDATA[
+me.effects.push(WindowEffect::Close);
+    ]]></action>
+    </tran>
+</state>
+
+<state name="closing">
+    <entry><![CDATA[
+me.phase = WindowPhase::Closing;
+    ]]></entry>
+    <tran trig="FINALIZE" target="closed"/>
+</state>
+
+<state name="closed">
+    <entry><![CDATA[
+me.phase = WindowPhase::Closed;
+    ]]></entry>
+</state>
+</statechart>
+</class>
+
+<class name="InputContextCtx">
+
+    <attribute name="phase" type="InputPhase" visibility="private"/>
+
+    <attribute name="effects" type="Vec&lt;InputEffect>" visibility="private"/>
+
+<statechart evt="InputContextEvt">
+    <initial target="active"/>
+
+<state name="active">
+    <initial target="normal"/>
+    <tran trig="SAVE">
+    <action><![CDATA[
+me.effects.push(InputEffect::Save);
+    ]]></action>
+    </tran>
+    <tran trig="UNDO">
+    <action><![CDATA[
+me.effects.push(InputEffect::Undo);
+    ]]></action>
+    </tran>
+    <tran trig="REDO">
+    <action><![CDATA[
+me.effects.push(InputEffect::Redo);
+    ]]></action>
+    </tran>
+</state>
+
+<state name="normal" super="active">
+    <entry><![CDATA[
+me.phase = InputPhase::Normal;
+    ]]></entry>
+    <tran trig="ESCAPE">
+    <action><![CDATA[
+me.effects.push(InputEffect::ClearSelection);
+    ]]></action>
+    </tran>
+    <tran trig="POPUP_OPEN" target="popup"/>
+    <tran trig="DROPDOWN_OPEN" target="dropdown"/>
+    <tran trig="MODAL_OPEN" target="modal"/>
+</state>
+
+<state name="popup" super="active">
+    <entry><![CDATA[
+me.phase = InputPhase::PopupOpen;
+    ]]></entry>
+    <tran trig="ESCAPE" target="normal">
+    <action><![CDATA[
+me.effects.push(InputEffect::CloseOverlay);
+    ]]></action>
+    </tran>
+    <tran trig="DISMISS" target="normal"/>
+</state>
+
+<state name="dropdown" super="active">
+    <entry><![CDATA[
+me.phase = InputPhase::DropdownOpen;
+    ]]></entry>
+    <tran trig="ESCAPE" target="normal">
+    <action><![CDATA[
+me.effects.push(InputEffect::CloseOverlay);
+    ]]></action>
+    </tran>
+    <tran trig="DISMISS" target="normal"/>
+</state>
+
+<state name="modal" super="active">
+    <entry><![CDATA[
+me.phase = InputPhase::Modal;
+    ]]></entry>
+    <tran trig="SAVE"/>
+    <tran trig="UNDO"/>
+    <tran trig="REDO"/>
+    <tran trig="ESCAPE" target="normal">
+    <action><![CDATA[
+me.effects.push(InputEffect::CloseOverlay);
+    ]]></action>
+    </tran>
+    <tran trig="DISMISS" target="normal"/>
+</state>
+</statechart>
+</class>
+</package>
+
+<file path="../crates/app/src/application/private_hsms/document_lifecycle.rs">
+    <text><![CDATA[
+#![allow(non_snake_case, non_upper_case_globals, non_camel_case_types, unused_variables, dead_code)]
+
+use rs_hsm_::{Hsm, HsmStateRet, HsmTrait, SM_HSM_TOP, SM_State, StateRef};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentPhase {
+    Unloaded,
+    Loading,
+    Clean,
+    Dirty,
+    Conflict,
+    Reloading,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocumentEffect {
+    LoadModel,
+    CreateModel,
+    ClearDocument,
+    ReloadModel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentLifecycleEvt {
+    OPEN_SIG,
+    NEW_SIG,
+    CLOSE_SIG,
+    LOAD_OK_SIG,
+    LOAD_FAILED_SIG,
+    EDIT_SIG,
+    TEXT_CLEAN_SIG,
+    SAVE_SUCCEEDED_SIG,
+    EXTERNAL_CHANGED_SIG,
+    EXTERNAL_CURRENT_SIG,
+    RELOAD_DISCARD_SIG,
+    RELOAD_OK_SIG,
+    RELOAD_FAILED_SIG,
+}
+
+$declare_ao${PrivateHsm::DocumentLifecycleCtx}
+
+$define_sm${PrivateHsm::DocumentLifecycleCtx}
+
+pub struct DocumentLifecycleHsm {
+    hsm: Hsm<DocumentLifecycleCtx>,
+    ctx: DocumentLifecycleCtx,
+}
+
+impl DocumentLifecycleHsm {
+    pub fn new() -> Self {
+        let mut ctx = DocumentLifecycleCtx {
+            phase: DocumentPhase::Unloaded,
+            effects: Vec::new(),
+        };
+        let hsm = Hsm::<DocumentLifecycleCtx>::init(&mut ctx);
+        Self { hsm, ctx }
+    }
+
+    pub fn dispatch(&mut self, evt: &DocumentLifecycleEvt) -> Vec<DocumentEffect> {
+        self.hsm.dispatch(&mut self.ctx, evt);
+        std::mem::take(&mut self.ctx.effects)
+    }
+
+    pub fn phase(&self) -> DocumentPhase {
+        self.ctx.phase
+    }
+}
+    ]]></text>
+</file>
+
+<file path="../crates/app/src/application/private_hsms/save_transaction.rs">
+    <text><![CDATA[
+#![allow(non_snake_case, non_upper_case_globals, non_camel_case_types, unused_variables, dead_code)]
+
+use rs_hsm_::{Hsm, HsmStateRet, HsmTrait, SM_HSM_TOP, SM_State, StateRef};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePhase {
+    Idle,
+    CheckingExternal,
+    Writing,
+    Finalizing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveEffect {
+    CheckBaseline,
+    WriteFile,
+    CommitBaseline,
+    Saved,
+    Fail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveTransactionEvt {
+    START_SIG,
+    BASELINE_OK_SIG,
+    CONFLICT_SIG,
+    WRITE_OK_SIG,
+    WRITE_FAILED_SIG,
+    COMMIT_OK_SIG,
+    COMMIT_FAILED_SIG,
+}
+
+$declare_ao${PrivateHsm::SaveTransactionCtx}
+
+$define_sm${PrivateHsm::SaveTransactionCtx}
+
+pub struct SaveTransactionHsm {
+    hsm: Hsm<SaveTransactionCtx>,
+    ctx: SaveTransactionCtx,
+}
+
+impl SaveTransactionHsm {
+    pub fn new() -> Self {
+        let mut ctx = SaveTransactionCtx {
+            phase: SavePhase::Idle,
+            effects: Vec::new(),
+        };
+        let hsm = Hsm::<SaveTransactionCtx>::init(&mut ctx);
+        Self { hsm, ctx }
+    }
+
+    pub fn dispatch(&mut self, evt: &SaveTransactionEvt) -> Vec<SaveEffect> {
+        self.hsm.dispatch(&mut self.ctx, evt);
+        std::mem::take(&mut self.ctx.effects)
+    }
+
+    pub fn phase(&self) -> SavePhase {
+        self.ctx.phase
+    }
+}
+    ]]></text>
+</file>
+
+<file path="../crates/app/src/application/private_hsms/window_session.rs">
+    <text><![CDATA[
+#![allow(non_snake_case, non_upper_case_globals, non_camel_case_types, unused_variables, dead_code)]
+
+use rs_hsm_::{Hsm, HsmStateRet, HsmTrait, SM_HSM_TOP, SM_State, StateRef};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowPhase {
+    Diagram,
+    Source,
+    Closing,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowEffect {
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSessionEvt {
+    TOGGLE_SIG,
+    CLOSE_SIG,
+    FINALIZE_SIG,
+}
+
+$declare_ao${PrivateHsm::WindowSessionCtx}
+
+$define_sm${PrivateHsm::WindowSessionCtx}
+
+pub struct WindowSessionHsm {
+    hsm: Hsm<WindowSessionCtx>,
+    ctx: WindowSessionCtx,
+}
+
+impl WindowSessionHsm {
+    pub fn new() -> Self {
+        let mut ctx = WindowSessionCtx {
+            phase: WindowPhase::Diagram,
+            effects: Vec::new(),
+        };
+        let hsm = Hsm::<WindowSessionCtx>::init(&mut ctx);
+        Self { hsm, ctx }
+    }
+
+    pub fn dispatch(&mut self, evt: &WindowSessionEvt) -> Vec<WindowEffect> {
+        self.hsm.dispatch(&mut self.ctx, evt);
+        std::mem::take(&mut self.ctx.effects)
+    }
+
+    pub fn phase(&self) -> WindowPhase {
+        self.ctx.phase
+    }
+}
+    ]]></text>
+</file>
+
+<file path="../crates/app/src/application/private_hsms/input_context.rs">
+    <text><![CDATA[
+#![allow(non_snake_case, non_upper_case_globals, non_camel_case_types, unused_variables, dead_code)]
+
+use rs_hsm_::{Hsm, HsmStateRet, HsmTrait, SM_HSM_TOP, SM_State, StateRef};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputPhase {
+    Normal,
+    PopupOpen,
+    DropdownOpen,
+    Modal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEffect {
+    Save,
+    Undo,
+    Redo,
+    ClearSelection,
+    CloseOverlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputContextEvt {
+    SAVE_SIG,
+    UNDO_SIG,
+    REDO_SIG,
+    ESCAPE_SIG,
+    POPUP_OPEN_SIG,
+    DROPDOWN_OPEN_SIG,
+    MODAL_OPEN_SIG,
+    DISMISS_SIG,
+}
+
+$declare_ao${PrivateHsm::InputContextCtx}
+
+$define_sm${PrivateHsm::InputContextCtx}
+
+pub struct InputContextHsm {
+    hsm: Hsm<InputContextCtx>,
+    ctx: InputContextCtx,
+}
+
+impl InputContextHsm {
+    pub fn new() -> Self {
+        let mut ctx = InputContextCtx {
+            phase: InputPhase::Normal,
+            effects: Vec::new(),
+        };
+        let hsm = Hsm::<InputContextCtx>::init(&mut ctx);
+        Self { hsm, ctx }
+    }
+
+    pub fn dispatch(&mut self, evt: &InputContextEvt) -> Vec<InputEffect> {
+        self.hsm.dispatch(&mut self.ctx, evt);
+        std::mem::take(&mut self.ctx.effects)
+    }
+
+    pub fn phase(&self) -> InputPhase {
+        self.ctx.phase
+    }
+}
+    ]]></text>
+</file>
+
+</model>

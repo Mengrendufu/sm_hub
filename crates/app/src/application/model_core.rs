@@ -49,6 +49,7 @@ impl ParsedModel {
         }
     }
 
+    #[allow(dead_code)]
     pub fn canonical_text(&self) -> String {
         match self {
             Self::QModel(doc) => qxml::write(doc),
@@ -110,6 +111,7 @@ impl ModelCore {
         }
     }
 
+    #[allow(dead_code)]
     pub fn canonicalize(format: ModelFormat, text: &str) -> Result<String, ModelParseError> {
         Self::parse(format, text).map(|model| model.canonical_text())
     }
