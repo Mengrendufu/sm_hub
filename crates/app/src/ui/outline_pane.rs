@@ -208,8 +208,7 @@ fn render_model_node(
                 })),
         );
 
-    let can_drag = format == Some(ModelFormat::QModel)
-        && OutlineDragPayload::draggable(node.kind);
+    let can_drag = format == Some(ModelFormat::QModel) && OutlineDragPayload::draggable(node.kind);
     let row = row.when(can_drag, |row| {
         let payload = OutlineDragPayload {
             key: node.key.clone(),
@@ -296,6 +295,8 @@ fn render_model_node(
                         cx.emit(OutlineEvent::Rename { key: key.clone() });
                     });
                 }
+                ElementMenuAction::AddChoiceBranchIfElse
+                | ElementMenuAction::AddChoiceBranchElse => {}
             })
         }
     });

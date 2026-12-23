@@ -221,6 +221,37 @@ impl DocumentSession {
         Ok(())
     }
 
+    pub fn add_branch(
+        &mut self,
+        key: &str,
+        guard: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = self.add_branch_inner(key, guard);
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
+        }
+        cx.notify();
+        result
+    }
+
+    fn add_branch_inner(&mut self, key: &str, guard: Option<&str>) -> Result<(), String> {
+        let format = self.format.ok_or_else(|| "no model open".to_string())?;
+        let node = self
+            .selection_node(key)
+            .ok_or_else(|| "selected element is no longer available".to_string())?;
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or_else(|| "model is not currently parsed".to_string())?;
+        let path = crate::application::model_editing::path_for_node(parsed, node)
+            .ok_or_else(|| "selected element path is unavailable".to_string())?;
+        let text = ModelEditing::add_branch(format, &self.text, &path, guard)
+            .map_err(|error| format!("model branch edit failed: {error}"))?;
+        self.apply_user_text(text);
+        Ok(())
+    }
+
     pub fn apply_element_action(
         &mut self,
         key: &str,
@@ -688,6 +719,64 @@ impl DocumentSession {
         let result = self.save_inner();
         cx.notify();
         result
+    }
+
+    pub fn save_as(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
+        let result = self.save_as_inner(path);
+        if let Err(error) = &result {
+            self.error = Some(error.clone());
+        }
+        cx.notify();
+        result
+    }
+
+    fn save_as_inner(&mut self, path: PathBuf) -> Result<(), String> {
+        let Some(current_path) = self.path.clone() else {
+            let message = "no open document to save as".to_string();
+            self.error = Some(message.clone());
+            return Err(message);
+        };
+        let Some(format) = self.format else {
+            let message = "document has no model format".to_string();
+            self.error = Some(message.clone());
+            return Err(message);
+        };
+        let target_format = match format_for_path(&path) {
+            Ok(target_format) => target_format,
+            Err(error) => {
+                self.error = Some(error.clone());
+                return Err(error);
+            }
+        };
+        if target_format != format {
+            let expected_extension = match format {
+                ModelFormat::QModel => "qmodel",
+                ModelFormat::UModel => "umodel",
+            };
+            let message = format!(
+                "save as target {} does not match open model format (.{expected_extension})",
+                path.display()
+            );
+            self.error = Some(message.clone());
+            return Err(message);
+        }
+        if path == current_path {
+            return self.save_inner();
+        }
+
+        if let Err(error) = std::fs::write(&path, self.text.as_bytes()) {
+            let message = format!("save as failed: {error}");
+            self.error = Some(message.clone());
+            return Err(message);
+        }
+        self.monitor.forget(&current_path);
+        self.path = Some(path.clone());
+        self.disk_text = self.text.clone();
+        self.dirty = false;
+        self.file_status = FileStatus::Current;
+        self.monitor.observe(&path, self.text.as_bytes());
+        self.error = first_error(&self.diagnostics);
+        Ok(())
     }
 
     fn save_inner(&mut self) -> Result<(), String> {
@@ -2040,11 +2129,7 @@ mod tests {
         assert!(session.dirty());
 
         session
-            .apply_selection_edit_inner(
-                &attribute_key,
-                ModelEditKind::Block("doc"),
-                "Mode docs.",
-            )
+            .apply_selection_edit_inner(&attribute_key, ModelEditKind::Block("doc"), "Mode docs.")
             .unwrap();
         assert!(session.text().contains("Mode docs."));
 
@@ -2305,10 +2390,12 @@ mod tests {
             .unwrap();
         assert!(session.text().contains("<file path=\"main.rs\"/>"));
         let outline = session.outline();
-        assert!(outline[0]
-            .children
-            .iter()
-            .any(|node| node.kind == crate::application::document_session::OutlineKind::File));
+        assert!(
+            outline[0]
+                .children
+                .iter()
+                .any(|node| node.kind == crate::application::document_session::OutlineKind::File)
+        );
 
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -2329,5 +2416,88 @@ mod tests {
         assert!(!session.dirty());
 
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn save_as_writes_new_qmodel_and_updates_session_state() {
+        let old_path = temp_path("qmodel");
+        let new_path = old_path.with_file_name("renamed.qmodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<attribute name="mode" type="u8"/>
+</class>
+</package>
+</model>
+"#;
+        fs::write(&old_path, original).unwrap();
+        let mut session = open_session(&old_path);
+        let attribute_key = session.outline()[0].children[0].children[0].children[0]
+            .key
+            .clone();
+        session
+            .apply_selection_edit_inner(&attribute_key, ModelEditKind::Attribute("type"), "u16")
+            .unwrap();
+        assert!(session.dirty());
+        assert!(session.can_undo());
+        let expected = session.text().to_string();
+        let revision = session.revision();
+
+        session.save_as_inner(new_path.clone()).unwrap();
+
+        assert_eq!(session.path(), Some(new_path.as_path()));
+        assert_eq!(session.text(), expected);
+        assert_eq!(fs::read_to_string(&new_path).unwrap(), expected);
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), original);
+        assert!(!session.dirty());
+        assert_eq!(session.file_status(), FileStatus::Current);
+        assert_eq!(
+            session.monitor.check(&new_path).unwrap(),
+            FileStatus::Current
+        );
+        assert_eq!(
+            session.monitor.check(&old_path).unwrap(),
+            FileStatus::Untracked
+        );
+        assert!(session.can_undo());
+        assert_eq!(session.revision(), revision);
+
+        fs::remove_dir_all(old_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn save_as_rejects_mismatched_extension_without_writing_target() {
+        let old_path = temp_path("qmodel");
+        let target_path = old_path.with_file_name("renamed.umodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo"/>
+</model>
+"#;
+        fs::write(&old_path, original).unwrap();
+        let mut session = open_session(&old_path);
+        assert!(session.set_text_inner(original.replace("Demo", "Changed")));
+        let expected = session.text().to_string();
+        let revision = session.revision();
+
+        let result = session.save_as_inner(target_path.clone());
+
+        assert!(result.is_err());
+        assert!(
+            session
+                .error()
+                .is_some_and(|error| error.contains("does not match open model format")),
+            "{:?}",
+            session.error()
+        );
+        assert!(!target_path.exists());
+        assert_eq!(session.path(), Some(old_path.as_path()));
+        assert_eq!(session.text(), expected);
+        assert!(session.dirty());
+        assert_eq!(session.revision(), revision);
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), original);
+
+        fs::remove_dir_all(old_path.parent().unwrap()).unwrap();
     }
 }

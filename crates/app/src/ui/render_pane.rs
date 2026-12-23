@@ -61,6 +61,7 @@ fn u_row_dim_opacity(kind: URowKind) -> f32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderEvent {
     Select { key: String },
+    AddChoiceBranch { key: String, else_branch: bool },
 }
 
 pub struct RenderPane {
@@ -257,6 +258,8 @@ struct QRowVis {
     parent_row: Option<usize>,
     tparent_row: Option<usize>,
     internal: bool,
+    choice_internal: bool,
+    else_available: bool,
     unresolved: bool,
     selected: bool,
     dimmed: bool,
@@ -804,6 +807,16 @@ fn q_layout_rows(
         } else {
             None
         };
+        let is_choice_row = matches!(r.kind, QRowKind::Tran | QRowKind::Branch);
+        let choice_internal = is_choice_row && qxml::attr(doc, r.node, "target").is_none();
+        let has_choice_child = doc.nodes[r.node]
+            .children
+            .iter()
+            .any(|&child| doc.nodes[child].tag == "choice");
+        let has_else_child = doc.nodes[r.node]
+            .children
+            .iter()
+            .any(|&child| doc.nodes[child].tag == "else");
         rows.push(QRowVis {
             node: r.node,
             y: MARGIN + 10.0 + i as f32 * ROW,
@@ -818,6 +831,8 @@ fn q_layout_rows(
             parent_row: r.parent_row,
             tparent_row: r.tparent_row,
             internal: r.internal,
+            choice_internal,
+            else_available: choice_internal && has_choice_child && !has_else_child,
             unresolved: r.unresolved,
             selected,
             dimmed: false,
@@ -1021,6 +1036,20 @@ fn apply_qmodel_focus(
     }
 }
 
+fn q_row_menu_kind(row: &QRowVis) -> ElementMenuKind {
+    match row.kind {
+        QRowKind::Tran if row.choice_internal => ElementMenuKind::QModelTransition {
+            else_enabled: row.else_available,
+        },
+        QRowKind::Tran => ElementMenuKind::QModelTransitionExternal,
+        QRowKind::Branch if row.choice_internal => ElementMenuKind::QModelBranch {
+            else_enabled: row.else_available,
+        },
+        QRowKind::Branch => ElementMenuKind::QModelBranchExternal,
+        kind => ElementMenuKind::from_qrow(kind),
+    }
+}
+
 fn link_hit_box(
     id: String,
     x: f32,
@@ -1055,6 +1084,7 @@ fn q_model_inner(
     let rows_v = rows.to_vec();
     let links_v = links.to_vec();
     let dots_v = dots.to_vec();
+    let menu_pane = cx.entity().downgrade();
     let canvas_el = render_common::diagram_canvas(move |window, bounds| {
         paint_qmodel(
             window,
@@ -1198,7 +1228,7 @@ fn q_model_inner(
         let hover_key = r.key.clone();
         let hover_token = row_index;
         let hoverable = q_row_hoverable(r.kind);
-        let menu_kind = ElementMenuKind::from_qrow(r.kind);
+        let menu_kind = q_row_menu_kind(r);
         let mut hit = row_hit_overlay(
             &r.key,
             r.y,
@@ -1226,26 +1256,53 @@ fn q_model_inner(
         } else {
             let key = r.key.clone();
             let session = session.clone();
-            inner = inner.child(hit.context_menu(move |menu, _, _| match session.clone() {
-                Some(session) => {
-                    let key = key.clone();
-                    element_menu::build_with(menu, menu_kind, move |action, _, cx| {
-                        if let ElementMenuAction::Execute(action) = action {
-                            session.update(cx, |session, cx| {
-                                let _ = session.apply_element_action(&key, action, cx);
-                            });
-                        }
-                    })
+            let pane = menu_pane.clone();
+            inner = inner.child(hit.context_menu(move |menu, _, _| {
+                let key = key.clone();
+                let pane = pane.clone();
+                match session.clone() {
+                    Some(session) => {
+                        element_menu::build_with(menu, menu_kind, move |action, _, cx| match action
+                        {
+                            ElementMenuAction::Execute(action) => {
+                                session.update(cx, |session, cx| {
+                                    let _ = session.apply_element_action(&key, action, cx);
+                                });
+                            }
+                            ElementMenuAction::AddChoiceBranchIfElse => {
+                                let key = key.clone();
+                                let _ = pane.update(cx, |_, cx| {
+                                    cx.emit(RenderEvent::AddChoiceBranch {
+                                        key,
+                                        else_branch: false,
+                                    });
+                                });
+                            }
+                            ElementMenuAction::AddChoiceBranchElse => {
+                                let key = key.clone();
+                                let _ = pane.update(cx, |_, cx| {
+                                    cx.emit(RenderEvent::AddChoiceBranch {
+                                        key,
+                                        else_branch: true,
+                                    });
+                                });
+                            }
+                            ElementMenuAction::RenamePath => {}
+                        })
+                    }
+                    None => element_menu::build(menu, menu_kind),
                 }
-                None => element_menu::build(menu, menu_kind),
             }));
         }
     }
     for (i, l) in links.iter().enumerate() {
         let key = l.row_key.clone();
+        let menu_key = l.row_key.clone();
         let hover_key = l.row_key.clone();
         let hover_token = rows.len() + i;
-        let menu_kind = ElementMenuKind::from_qrow(rows[l.row].kind);
+        let menu_kind = q_row_menu_kind(&rows[l.row]);
+        let menu_session = session.clone();
+        let menu_pane = menu_pane.clone();
         inner = inner.child(
             link_hit_box(
                 format!("render-qlink-{i}"),
@@ -1264,7 +1321,42 @@ fn q_model_inner(
                     this.leave_hovered(hover_token, cx);
                 }
             }))
-            .context_menu(move |menu, _, _| element_menu::build(menu, menu_kind)),
+            .context_menu(move |menu, _, _| {
+                let key = menu_key.clone();
+                let pane = menu_pane.clone();
+                match menu_session.clone() {
+                    Some(session) => {
+                        element_menu::build_with(menu, menu_kind, move |action, _, cx| match action
+                        {
+                            ElementMenuAction::Execute(action) => {
+                                session.update(cx, |session, cx| {
+                                    let _ = session.apply_element_action(&key, action, cx);
+                                });
+                            }
+                            ElementMenuAction::AddChoiceBranchIfElse => {
+                                let key = key.clone();
+                                let _ = pane.update(cx, |_, cx| {
+                                    cx.emit(RenderEvent::AddChoiceBranch {
+                                        key,
+                                        else_branch: false,
+                                    });
+                                });
+                            }
+                            ElementMenuAction::AddChoiceBranchElse => {
+                                let key = key.clone();
+                                let _ = pane.update(cx, |_, cx| {
+                                    cx.emit(RenderEvent::AddChoiceBranch {
+                                        key,
+                                        else_branch: true,
+                                    });
+                                });
+                            }
+                            ElementMenuAction::RenamePath => {}
+                        })
+                    }
+                    None => element_menu::build(menu, menu_kind),
+                }
+            }),
         );
     }
     for r in rows.iter().filter(|r| r.can_fold) {
@@ -1666,8 +1758,9 @@ impl Render for RenderPane {
 mod tests {
     use super::{
         QLinkVis, QRowVis, RenderPane, ULinkVis, URowVis, apply_qmodel_focus, q_focus_scope,
-        u_focus_scope,
+        q_row_menu_kind, u_focus_scope,
     };
+    use crate::ui::element_menu::ElementMenuKind;
     use qmodel_core::layout::RowKind as QRowKind;
     use qmodel_core::xml as qxml;
     use umodel_core::layout::{RelKind, RowKind as URowKind};
@@ -1687,6 +1780,8 @@ mod tests {
             parent_row: None,
             tparent_row,
             internal: false,
+            choice_internal: false,
+            else_available: false,
             unresolved: false,
             selected: false,
             dimmed: false,
@@ -1725,6 +1820,45 @@ mod tests {
             .iter()
             .position(|n| n.tag == tag && n.attrs.iter().any(|(k, v)| k == "name" && v == name))
             .unwrap()
+    }
+
+    #[test]
+    fn transition_and_branch_menu_requires_internal_target() {
+        let mut tran = q_row(0, QRowKind::Tran, None);
+        assert_eq!(
+            q_row_menu_kind(&tran),
+            ElementMenuKind::QModelTransitionExternal
+        );
+        tran.choice_internal = true;
+        assert_eq!(
+            q_row_menu_kind(&tran),
+            ElementMenuKind::QModelTransition {
+                else_enabled: false
+            }
+        );
+        tran.else_available = true;
+        assert_eq!(
+            q_row_menu_kind(&tran),
+            ElementMenuKind::QModelTransition { else_enabled: true }
+        );
+
+        let mut branch = q_row(1, QRowKind::Branch, None);
+        assert_eq!(
+            q_row_menu_kind(&branch),
+            ElementMenuKind::QModelBranchExternal
+        );
+        branch.choice_internal = true;
+        assert_eq!(
+            q_row_menu_kind(&branch),
+            ElementMenuKind::QModelBranch {
+                else_enabled: false
+            }
+        );
+        branch.else_available = true;
+        assert_eq!(
+            q_row_menu_kind(&branch),
+            ElementMenuKind::QModelBranch { else_enabled: true }
+        );
     }
 
     #[test]

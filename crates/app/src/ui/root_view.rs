@@ -1,12 +1,14 @@
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, Size, TitleBar, h_flex, h_resizable, resizable_panel,
-    v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, Size, TitleBar, h_flex,
+    h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::*;
 
@@ -60,6 +62,16 @@ fn dock_resize_handle_appearance() -> ResizeHandleRenderer {
     )
 }
 
+fn spawn_model_process(path: &Path) -> Result<(), String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("current executable unavailable: {error}"))?;
+    std::process::Command::new(executable)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("cannot start new process: {error}"))
+}
+
 /// Root window component: owns the title bar, action bar, fixed docks, document session, and window space.
 pub struct RootView {
     action_bar: Entity<ActionBar>,
@@ -70,6 +82,7 @@ pub struct RootView {
     inspector: Entity<InspectorPane>,
     status_bar: Entity<StatusBar>,
     selected_key: Option<String>,
+    has_document: bool,
     rename_input: Entity<InputState>,
     rename_target: Option<String>,
     focus_handle: FocusHandle,
@@ -94,12 +107,21 @@ impl RootView {
         let status_bar = cx.new(|cx| StatusBar::new(session.clone(), cx));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let session_sub = cx.observe(&session, |this, session, cx| {
-            let (can_undo, can_redo) = {
+            let (can_undo, can_redo, has_document) = {
                 let session = session.read(cx);
-                (session.can_undo(), session.can_redo())
+                (
+                    session.can_undo(),
+                    session.can_redo(),
+                    session.has_document(),
+                )
             };
+            let document_presence_changed = this.has_document != has_document;
+            this.has_document = has_document;
             this.action_bar
                 .update(cx, |bar, cx| bar.set_history_state(can_undo, can_redo, cx));
+            if document_presence_changed {
+                cx.notify();
+            }
         });
         let outline_sub = cx.subscribe_in(
             &outline,
@@ -157,22 +179,32 @@ impl RootView {
         let window_space_sub = cx.subscribe_in(
             &window_space,
             window,
-            |this, _, event: &WindowSpaceEvent, _window, cx| {
-                let WindowSpaceEvent::SelectRender { key } = event;
-                let key = key.clone();
-                let outline_key = this.session.read(cx).outline_key_for_render_key(&key);
-                let inspector_key = this
-                    .session
-                    .read(cx)
-                    .selection_info(&key)
-                    .is_some()
-                    .then(|| key.clone());
-                this.selected_key = Some(key.clone());
-                this.update_move_state(cx);
-                this.outline
-                    .update(cx, |pane, cx| pane.set_selected(outline_key, cx));
-                this.inspector
-                    .update(cx, |pane, cx| pane.set_selected(inspector_key, cx));
+            |this, _, event: &WindowSpaceEvent, _window, cx| match event {
+                WindowSpaceEvent::SelectRender { key } => {
+                    let key = key.clone();
+                    let outline_key = this.session.read(cx).outline_key_for_render_key(&key);
+                    let inspector_key = this
+                        .session
+                        .read(cx)
+                        .selection_info(&key)
+                        .is_some()
+                        .then(|| key.clone());
+                    this.selected_key = Some(key.clone());
+                    this.update_move_state(cx);
+                    this.outline
+                        .update(cx, |pane, cx| pane.set_selected(outline_key, cx));
+                    this.inspector
+                        .update(cx, |pane, cx| pane.set_selected(inspector_key, cx));
+                }
+                WindowSpaceEvent::AddChoiceBranch { key, else_branch } => {
+                    let key = key.clone();
+                    let else_branch = *else_branch;
+                    let session = this.session.clone();
+                    let _ = session.update(cx, |session, cx| {
+                        let guard = if else_branch { None } else { Some("") };
+                        session.add_branch(&key, guard, cx)
+                    });
+                }
             },
         );
         let action_bar_sub = cx.subscribe_in(
@@ -191,7 +223,8 @@ impl RootView {
                         return;
                     };
                     let session = this.session.clone();
-                    let _ = session.update(cx, |session, cx| session.move_selection(&key, delta, cx));
+                    let _ =
+                        session.update(cx, |session, cx| session.move_selection(&key, delta, cx));
                     this.update_move_state(cx);
                 }
             },
@@ -206,7 +239,6 @@ impl RootView {
                 }
             },
         );
-
         let poll_session = session.clone();
         cx.spawn(async move |_this, cx| {
             loop {
@@ -227,6 +259,7 @@ impl RootView {
             inspector,
             status_bar,
             selected_key: None,
+            has_document: false,
             rename_input,
             rename_target: None,
             focus_handle,
@@ -305,37 +338,117 @@ impl RootView {
         });
     }
 
+    pub fn open_startup_model(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let _ = self.open_in_current_process(path, cx);
+    }
+
+    fn open_in_current_process(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let opened = self
+            .session
+            .update(cx, |session, cx| session.open(path, cx));
+        if opened.is_err() {
+            return opened;
+        }
+
+        let (initial, size_hint) = {
+            let session = self.session.read(cx);
+            let initial = session.initial_render_key().map(|key| {
+                let title = session
+                    .render_title(&key)
+                    .unwrap_or_else(|| "model".to_string());
+                (key, title)
+            });
+            let size_hint = if matches!(session.format(), Some(ModelFormat::UModel)) {
+                (520.0, 420.0)
+            } else {
+                (440.0, 320.0)
+            };
+            (initial, size_hint)
+        };
+
+        let _ = self
+            .window_manager
+            .update(cx, |manager, cx| manager.clear_windows(cx));
+        if let Some((key, title)) = initial {
+            let _ = self.window_manager.update(cx, |manager, cx| {
+                manager.open_render(key, title, size_hint, cx);
+            });
+        }
+        Ok(())
+    }
+
     fn prompt_open(&mut self, cx: &mut Context<Self>) {
         let result = FilesOps::open_model(cx);
         let session = self.session.clone();
-        let manager = self.window_manager.clone();
-        cx.spawn(async move |_this, cx| match result.await {
+        cx.spawn(async move |this, cx| match result.await {
             Ok(Some(path)) => {
-                let (opened, initial) = session.update(cx, |session, cx| {
-                    let opened = session.open(path, cx);
-                    let initial = opened.as_ref().ok().and_then(|_| {
-                        session.initial_render_key().map(|key| {
-                            let title = session
-                                .render_title(&key)
-                                .unwrap_or_else(|| "model".to_string());
-                            (key, title)
-                        })
-                    });
-                    (opened, initial)
-                });
-                if opened.is_ok() {
-                    let _ = manager.update(cx, |manager, cx| manager.clear_windows(cx));
-                    if let Some((key, title)) = initial {
-                        let _ = manager.update(cx, |manager, cx| {
-                            manager.open_render(key, title, (520.0, 420.0), cx);
+                let has_document = session.read_with(cx, |session, _| session.has_document());
+                if has_document {
+                    if let Err(error) = spawn_model_process(&path) {
+                        let _ = session.update(cx, |session, cx| {
+                            session.set_error(format!("Open error: {error}"), cx)
                         });
                     }
+                } else {
+                    let _ = this.update(cx, |root, cx| {
+                        let _ = root.open_in_current_process(path, cx);
+                    });
                 }
             }
             Ok(None) => {}
             Err(error) => {
                 let _ = session.update(cx, |session, cx| {
                     session.set_error(format!("Open error: {error}"), cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_save_as(&mut self, cx: &mut Context<Self>) {
+        if !self.session.read(cx).has_document() {
+            return;
+        }
+        if let Err(error) = self
+            .inspector
+            .update(cx, |pane, cx| pane.commit_pending(cx))
+        {
+            let _ = self
+                .session
+                .update(cx, |session, cx| session.set_error(error, cx));
+            return;
+        }
+
+        let (format, directory, suggested_name) = {
+            let session = self.session.read(cx);
+            let Some(format) = session.format() else {
+                return;
+            };
+            let path = session.path();
+            let directory = path.and_then(Path::parent).map(Path::to_path_buf);
+            let suggested_name = path
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("new_model.{}", format.label()));
+            (format, directory, suggested_name)
+        };
+
+        let result = FilesOps::save_model_as(cx, directory, suggested_name, format);
+        let session = self.session.clone();
+        cx.spawn(async move |_this, cx| match result.await {
+            Ok(Some(path)) => {
+                let _ = session.update(cx, |session, cx| {
+                    let _ = session.save_as(path, cx);
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = session.update(cx, |session, cx| {
+                    session.set_error(format!("Save As error: {error}"), cx)
                 });
             }
         })
@@ -393,6 +506,14 @@ impl Render for RootView {
             .ghost()
             .with_size(Size::Small)
             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.prompt_new(cx)));
+        let save_as = Button::new("titlebar-save-as")
+            .icon(AssetIconName::Save)
+            .tooltip("Save As")
+            .accessibility_label("Save As")
+            .ghost()
+            .with_size(Size::Small)
+            .disabled(!self.has_document)
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.prompt_save_as(cx)));
 
         let mut root =
             v_flex()
@@ -417,14 +538,13 @@ impl Render for RootView {
                                     .update(cx, |pane, cx| pane.commit_pending(cx));
                                 match committed {
                                     Ok(()) => {
-                                        let _ = this.session.update(cx, |session, cx| {
-                                            session.save(cx)
-                                        });
+                                        let _ =
+                                            this.session.update(cx, |session, cx| session.save(cx));
                                     }
                                     Err(error) => {
-                                        let _ = this.session.update(cx, |session, cx| {
-                                            session.set_error(error, cx)
-                                        });
+                                        let _ = this
+                                            .session
+                                            .update(cx, |session, cx| session.set_error(error, cx));
                                     }
                                 }
                             }
@@ -456,12 +576,13 @@ impl Render for RootView {
                                     .left_0()
                                     .top_0()
                                     .bottom_0()
-                                    .w(px(64.0))
+                                    .w(px(92.0))
                                     .occlude()
                                     .items_center()
                                     .gap_1()
                                     .child(open)
-                                    .child(new),
+                                    .child(new)
+                                    .child(save_as),
                             )
                             .child(
                                 h_flex()
@@ -469,7 +590,7 @@ impl Render for RootView {
                                     .h_full()
                                     .items_center()
                                     .justify_center()
-                                    .pl(px(90.0))
+                                    .pl(px(118.0))
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("smodel"),

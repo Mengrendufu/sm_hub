@@ -14,6 +14,14 @@ pub enum ModelEditKind {
     Attribute(&'static str),
     Block(&'static str),
     Params,
+    Target,
+    History,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectorEditControl {
+    Text,
+    Select(Vec<String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +39,7 @@ pub struct InspectorEdit {
     pub target: ModelEditKind,
     pub value: String,
     pub multiline: bool,
+    pub control: InspectorEditControl,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +47,14 @@ pub struct ModelEditSpec {
     pub path: Vec<usize>,
     pub target: ModelEditKind,
     pub value: String,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub target_internal: bool,
+    pub has_choice: bool,
+    pub has_else: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +74,32 @@ fn edit_error(message: impl Into<String>) -> ModelEditError {
     ModelEditError {
         message: message.into(),
     }
+}
+
+/// Branch controls for a selected qmodel transition/choice/else node.
+#[cfg(test)]
+pub fn branch_info(parsed: &ParsedModel, node: usize) -> Option<BranchInfo> {
+    let ParsedModel::QModel(doc) = parsed else {
+        return None;
+    };
+    let n = doc.nodes.get(node)?;
+    if !matches!(n.tag.as_str(), "tran" | "choice" | "else") {
+        return None;
+    }
+    let target_internal = qxml::attr(doc, node, "target").is_none();
+    let has_choice = n
+        .children
+        .iter()
+        .any(|&child| doc.nodes[child].tag == "choice");
+    let has_else = n
+        .children
+        .iter()
+        .any(|&child| doc.nodes[child].tag == "else");
+    Some(BranchInfo {
+        target_internal,
+        has_choice,
+        has_else,
+    })
 }
 
 /// Returns the child-index path from the document root to `node`. The path is
@@ -120,6 +163,7 @@ fn qmodel_attr(doc: &qxml::Doc, node: usize, attr: &str, label: &str) -> Inspect
         target: ModelEditKind::Attribute(static_attr_name(attr)),
         value: qxml::attr(doc, node, attr).unwrap_or("").to_string(),
         multiline: false,
+        control: InspectorEditControl::Text,
     }
 }
 
@@ -129,6 +173,22 @@ fn qmodel_block(doc: &qxml::Doc, node: usize, tag: &str, label: &str) -> Inspect
         target: ModelEditKind::Block(static_block_name(tag)),
         value: qxml::block_text(doc, node, tag).unwrap_or_default(),
         multiline: true,
+        control: InspectorEditControl::Text,
+    }
+}
+
+fn qmodel_select(
+    label: &str,
+    target: ModelEditKind,
+    value: String,
+    options: Vec<String>,
+) -> InspectorEdit {
+    InspectorEdit {
+        label: label.to_string(),
+        target,
+        value,
+        multiline: false,
+        control: InspectorEditControl::Select(options),
     }
 }
 
@@ -155,7 +215,137 @@ fn qmodel_params_edit(doc: &qxml::Doc, node: usize) -> InspectorEdit {
         target: ModelEditKind::Params,
         value,
         multiline: false,
+        control: InspectorEditControl::Text,
     }
+}
+
+fn qmodel_ancestor_statechart(doc: &qxml::Doc, node: usize) -> Option<usize> {
+    let mut current = Some(node);
+    while let Some(idx) = current {
+        if doc.nodes[idx].tag == "statechart" {
+            return Some(idx);
+        }
+        current = doc.nodes[idx].parent;
+    }
+    None
+}
+
+fn qmodel_owner_state(doc: &qxml::Doc, node: usize) -> Option<usize> {
+    let mut current = doc.nodes[node].parent;
+    while let Some(idx) = current {
+        if doc.nodes[idx].tag == "state" {
+            return Some(idx);
+        }
+        current = doc.nodes[idx].parent;
+    }
+    None
+}
+
+fn qmodel_state_names(doc: &qxml::Doc, statechart: usize) -> Vec<String> {
+    qxml::kids(doc, statechart, "state")
+        .into_iter()
+        .filter_map(|state| qxml::attr(doc, state, "name").map(str::to_string))
+        .collect()
+}
+
+fn qmodel_state_descendants(doc: &qxml::Doc, statechart: usize, root_state: usize) -> Vec<String> {
+    let Some(root_name) = qxml::attr(doc, root_state, "name") else {
+        return Vec::new();
+    };
+    let states = qxml::kids(doc, statechart, "state");
+    let mut out = Vec::new();
+    for state in states.iter().copied() {
+        let Some(name) = qxml::attr(doc, state, "name") else {
+            continue;
+        };
+        let mut current = qxml::attr(doc, state, "super").map(str::to_string);
+        let mut seen = HashSet::new();
+        for _ in 0..states.len() + 2 {
+            let Some(parent) = current else {
+                break;
+            };
+            if parent == root_name {
+                out.push(name.to_string());
+                break;
+            }
+            if !seen.insert(parent.clone()) {
+                break;
+            }
+            current = states
+                .iter()
+                .copied()
+                .find(|candidate| qxml::attr(doc, *candidate, "name") == Some(parent.as_str()))
+                .and_then(|candidate| qxml::attr(doc, candidate, "super").map(str::to_string));
+        }
+    }
+    out
+}
+
+fn qmodel_target_options(doc: &qxml::Doc, node: usize) -> Vec<String> {
+    let Some(statechart) = qmodel_ancestor_statechart(doc, node) else {
+        return Vec::new();
+    };
+    match doc.nodes[node].tag.as_str() {
+        "tran" | "choice" | "else" => {
+            let mut options = vec!["INTERNAL".to_string()];
+            for state in qxml::kids(doc, statechart, "state") {
+                let Some(name) = qxml::attr(doc, state, "name") else {
+                    continue;
+                };
+                if !qxml::kids(doc, state, "history").is_empty() {
+                    options.push(format!("{name} (via history)"));
+                }
+                options.push(name.to_string());
+            }
+            options
+        }
+        "initial" | "history" => match qmodel_owner_state(doc, node) {
+            Some(owner) => qmodel_state_descendants(doc, statechart, owner),
+            None => qmodel_state_names(doc, statechart),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn qmodel_super_options(doc: &qxml::Doc, node: usize) -> Vec<String> {
+    let Some(statechart) = qmodel_ancestor_statechart(doc, node) else {
+        return vec!["(top-level)".to_string()];
+    };
+    let descendants = qmodel_state_descendants(doc, statechart, node);
+    let mut options = vec!["(top-level)".to_string()];
+    for state in qxml::kids(doc, statechart, "state") {
+        if state == node {
+            continue;
+        }
+        let Some(name) = qxml::attr(doc, state, "name") else {
+            continue;
+        };
+        if !descendants.iter().any(|descendant| descendant == name) {
+            options.push(name.to_string());
+        }
+    }
+    options
+}
+
+fn qmodel_target_edit(doc: &qxml::Doc, node: usize, label: &str) -> InspectorEdit {
+    let tag = doc.nodes[node].tag.as_str();
+    let allow_internal = matches!(tag, "tran" | "choice" | "else");
+    let target = qxml::attr(doc, node, "target");
+    let via_history = qxml::attr(doc, node, "via") == Some("history");
+    let value = match target {
+        None if allow_internal => "INTERNAL".to_string(),
+        None => String::new(),
+        Some(target) if via_history && allow_internal => {
+            format!("{target} (via history)")
+        }
+        Some(target) => target.to_string(),
+    };
+    qmodel_select(
+        label,
+        ModelEditKind::Target,
+        value,
+        qmodel_target_options(doc, node),
+    )
 }
 
 fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
@@ -186,23 +376,86 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
             qmodel_block(doc, node, "doc", "Doc"),
             qmodel_block(doc, node, "code", "Code"),
         ],
-        "state" => vec![
-            qmodel_block(doc, node, "entry", "Entry"),
-            qmodel_block(doc, node, "exit", "Exit"),
-            qmodel_block(doc, node, "doc", "Doc"),
+        "state" => {
+            let history = qxml::kids(doc, node, "history").into_iter().next();
+            let history_edit = if let Some(history) = history {
+                qmodel_select(
+                    "History",
+                    ModelEditKind::History,
+                    qxml::attr(doc, history, "type")
+                        .unwrap_or("shallow")
+                        .to_string(),
+                    vec!["shallow".to_string(), "deep".to_string()],
+                )
+            } else {
+                qmodel_select(
+                    "History",
+                    ModelEditKind::History,
+                    String::new(),
+                    vec!["Add shallow".to_string(), "Add deep".to_string()],
+                )
+            };
+            vec![
+                qmodel_select(
+                    "Super",
+                    ModelEditKind::Attribute("super"),
+                    qxml::attr(doc, node, "super")
+                        .unwrap_or("(top-level)")
+                        .to_string(),
+                    qmodel_super_options(doc, node),
+                ),
+                qmodel_block(doc, node, "prologue", "Prologue"),
+                qmodel_block(doc, node, "entry", "Entry"),
+                qmodel_block(doc, node, "exit", "Exit"),
+                history_edit,
+                qmodel_block(doc, node, "doc", "Doc"),
+            ]
+        }
+        "initial" => vec![
+            qmodel_target_edit(doc, node, "Target"),
+            qmodel_block(doc, node, "action", "Action"),
         ],
-        "initial" => vec![qmodel_block(doc, node, "action", "Action")],
         "history" => vec![
-            qmodel_attr(doc, node, "type", "History type"),
+            qmodel_select(
+                "History type",
+                ModelEditKind::Attribute("type"),
+                qxml::attr(doc, node, "type")
+                    .unwrap_or("shallow")
+                    .to_string(),
+                vec!["shallow".to_string(), "deep".to_string()],
+            ),
+            qmodel_target_edit(doc, node, "Target"),
             qmodel_block(doc, node, "action", "Action"),
         ],
-        "tran" => vec![
-            qmodel_block(doc, node, "guard", "Guard"),
-            qmodel_block(doc, node, "action", "Action"),
-            qmodel_block(doc, node, "doc", "Doc"),
-        ],
-        "choice" => vec![qmodel_block(doc, node, "guard", "Guard")],
-        "else" => vec![qmodel_block(doc, node, "action", "Action")],
+        "tran" => {
+            let nested_branches = n
+                .children
+                .iter()
+                .any(|&child| matches!(doc.nodes[child].tag.as_str(), "choice" | "else"));
+            let mut edits = Vec::new();
+            if !nested_branches {
+                edits.push(qmodel_target_edit(doc, node, "Target"));
+            }
+            edits.push(qmodel_block(doc, node, "action", "Action"));
+            edits.push(qmodel_block(doc, node, "doc", "Doc"));
+            edits
+        }
+        "choice" | "else" => {
+            let nested_branches = n
+                .children
+                .iter()
+                .any(|&child| matches!(doc.nodes[child].tag.as_str(), "choice" | "else"));
+            let mut edits = Vec::new();
+            if !nested_branches {
+                edits.push(qmodel_target_edit(doc, node, "Target"));
+            }
+            if n.tag == "choice" {
+                edits.push(qmodel_block(doc, node, "guard", "Guard"));
+            } else {
+                edits.push(qmodel_block(doc, node, "action", "Action"));
+            }
+            edits
+        }
         _ => Vec::new(),
     }
 }
@@ -213,6 +466,7 @@ fn umodel_attr(doc: &uxml::Doc, node: usize, attr: &str, label: &str) -> Inspect
         target: ModelEditKind::Attribute(static_attr_name(attr)),
         value: uxml::attr(doc, node, attr).unwrap_or("").to_string(),
         multiline: false,
+        control: InspectorEditControl::Text,
     }
 }
 
@@ -222,6 +476,7 @@ fn umodel_block(doc: &uxml::Doc, node: usize, tag: &str, label: &str) -> Inspect
         target: ModelEditKind::Block(static_block_name(tag)),
         value: uxml::block_text(doc, node, tag).unwrap_or_default(),
         multiline: true,
+        control: InspectorEditControl::Text,
     }
 }
 
@@ -257,6 +512,7 @@ fn static_attr_name(name: &str) -> &'static str {
         "modifiers" => "modifiers",
         "role" => "role",
         "label" => "label",
+        "super" => "super",
         _ => "",
     }
 }
@@ -266,6 +522,7 @@ fn static_block_name(tag: &str) -> &'static str {
         "doc" => "doc",
         "note" => "note",
         "code" => "code",
+        "prologue" => "prologue",
         "entry" => "entry",
         "exit" => "exit",
         "action" => "action",
@@ -315,6 +572,21 @@ impl ModelEditing {
         }
     }
 
+    /// Append an empty `choice` branch (`guard = Some("")`, edited later in
+    /// Inspector) or terminal `else` branch (`guard = None`) to an internal
+    /// transition or branch node.
+    pub fn add_branch(
+        format: ModelFormat,
+        text: &str,
+        target_path: &[usize],
+        guard: Option<&str>,
+    ) -> Result<String, ModelEditError> {
+        match format {
+            ModelFormat::QModel => add_qmodel_branch(text, target_path, guard),
+            ModelFormat::UModel => Err(edit_error("choice branches are only supported for qmodel")),
+        }
+    }
+
     pub fn can_move_sibling(
         format: ModelFormat,
         text: &str,
@@ -359,7 +631,9 @@ impl ModelEditing {
     ) -> Result<String, ModelEditError> {
         match format {
             ModelFormat::QModel => reparent_qmodel_file_path(text, target_path, target_dir),
-            ModelFormat::UModel => Err(edit_error("file hierarchy move is not supported for umodel")),
+            ModelFormat::UModel => Err(edit_error(
+                "file hierarchy move is not supported for umodel",
+            )),
         }
     }
 }
@@ -402,7 +676,12 @@ fn apply_qmodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
     let node = q_node_at_path(&doc, &spec.path)?;
     match spec.target {
         ModelEditKind::Attribute(name) => {
-            set_attribute(&mut doc.nodes[node].attrs, name, &spec.value)?;
+            let value = if name == "super" && spec.value.trim() == "(top-level)" {
+                ""
+            } else {
+                spec.value.as_str()
+            };
+            set_attribute(&mut doc.nodes[node].attrs, name, value)?;
         }
         ModelEditKind::Params => {
             if doc.nodes[node].tag != "operation" {
@@ -453,6 +732,100 @@ fn apply_qmodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
                 doc.nodes[node].children.push(child_idx);
             }
         }
+        ModelEditKind::Target => {
+            let tag = doc.nodes[node].tag.as_str();
+            if !matches!(tag, "initial" | "history" | "tran" | "choice" | "else") {
+                return Err(edit_error("target edit requires a target-bearing element"));
+            }
+            let allow_internal = matches!(tag, "tran" | "choice" | "else");
+            let raw = normalize_attribute_value(&spec.value);
+            if raw.is_empty() || raw == "INTERNAL" || raw == "(internal)" {
+                if !allow_internal {
+                    return Err(edit_error(
+                        "internal target is only valid for transitions and branches",
+                    ));
+                }
+                set_attribute(&mut doc.nodes[node].attrs, "target", "")?;
+                set_attribute(&mut doc.nodes[node].attrs, "via", "")?;
+            } else {
+                let (target, via_history) = if let Some(target) = raw.strip_suffix(" (via history)")
+                {
+                    if !allow_internal {
+                        return Err(edit_error(
+                            "via history is only valid for transitions and branches",
+                        ));
+                    }
+                    (target.trim(), true)
+                } else {
+                    (raw.as_str(), false)
+                };
+                if target.is_empty() {
+                    return Err(edit_error("target cannot be empty"));
+                }
+                set_attribute(&mut doc.nodes[node].attrs, "target", target)?;
+                if allow_internal {
+                    set_attribute(
+                        &mut doc.nodes[node].attrs,
+                        "via",
+                        if via_history { "history" } else { "" },
+                    )?;
+                } else if via_history {
+                    return Err(edit_error(
+                        "via history is only valid for transitions and branches",
+                    ));
+                }
+            }
+        }
+        ModelEditKind::History => {
+            if doc.nodes[node].tag != "state" {
+                return Err(edit_error("history edit requires a state"));
+            }
+            let raw = normalize_attribute_value(&spec.value);
+            let history_type = match raw.as_str() {
+                "Add shallow" | "shallow" => "shallow",
+                "Add deep" | "deep" => "deep",
+                "" => return Err(edit_error("history type must be shallow or deep")),
+                other => return Err(edit_error(format!("history type: {other}"))),
+            };
+            if let Some(history) = qxml::kids(&doc, node, "history").into_iter().next() {
+                set_attribute(&mut doc.nodes[history].attrs, "type", history_type)?;
+            } else {
+                let state_name = qxml::attr(&doc, node, "name").unwrap_or("").to_string();
+                let statechart = qmodel_ancestor_statechart(&doc, node)
+                    .ok_or_else(|| edit_error("state is not in a statechart"))?;
+                let has_substates = qxml::kids(&doc, statechart, "state")
+                    .into_iter()
+                    .any(|state| qxml::attr(&doc, state, "super") == Some(state_name.as_str()));
+                if !has_substates {
+                    return Err(edit_error(format!(
+                        "{state_name} has no substates: only a composite state has a history"
+                    )));
+                }
+                let default_target = qxml::kids(&doc, node, "initial")
+                    .into_iter()
+                    .next()
+                    .and_then(|initial| qxml::attr(&doc, initial, "target"))
+                    .filter(|target| !target.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        edit_error(format!(
+                            "{state_name} needs an initial transition first (it gives the default target)"
+                        ))
+                    })?;
+                let child = doc.nodes.len();
+                doc.nodes.push(new_q_node(
+                    "history",
+                    vec![
+                        ("type".to_string(), history_type.to_string()),
+                        ("target".to_string(), default_target),
+                    ],
+                    Some(node),
+                    None,
+                    true,
+                ));
+                doc.nodes[node].children.push(child);
+            }
+        }
     }
     Ok(qxml::write(&doc))
 }
@@ -466,6 +839,12 @@ fn apply_umodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
         }
         ModelEditKind::Params => {
             return Err(edit_error("params edit is not supported for umodel"));
+        }
+        ModelEditKind::Target => {
+            return Err(edit_error("target edit is not supported for umodel"));
+        }
+        ModelEditKind::History => {
+            return Err(edit_error("history edit is not supported for umodel"));
         }
         ModelEditKind::Block(tag) => {
             if tag.is_empty() {
@@ -947,6 +1326,70 @@ fn apply_qmodel_action(
     Ok(qxml::write(&doc))
 }
 
+fn add_qmodel_branch(
+    text: &str,
+    target_path: &[usize],
+    guard: Option<&str>,
+) -> Result<String, ModelEditError> {
+    let mut doc = qxml::parse(text).map_err(|error| edit_error(error.to_string()))?;
+    let target = q_node_at_path(&doc, target_path)?;
+    let tag = doc.nodes[target].tag.clone();
+    if !matches!(tag.as_str(), "tran" | "choice" | "else") {
+        return Err(edit_error(
+            "choice branch requires a transition or branch node",
+        ));
+    }
+    if qxml::attr(&doc, target, "target").is_some() {
+        return Err(edit_error(
+            "only an internal transition or branch (no target) can receive choice branches",
+        ));
+    }
+    let has_choice = doc.nodes[target]
+        .children
+        .iter()
+        .any(|&child| doc.nodes[child].tag == "choice");
+    let has_else = doc.nodes[target]
+        .children
+        .iter()
+        .any(|&child| doc.nodes[child].tag == "else");
+    if let Some(raw_guard) = guard {
+        let lines = normalize_block_lines(raw_guard);
+        if lines.iter().any(|line| line.contains("]]>")) {
+            return Err(edit_error("\"]]>\" in guard"));
+        }
+        let branch = doc.nodes.len();
+        doc.nodes
+            .push(new_q_node("choice", Vec::new(), Some(target), None, false));
+        let guard_node = doc.nodes.len();
+        doc.nodes.push(new_q_node(
+            "guard",
+            Vec::new(),
+            Some(branch),
+            Some(lines),
+            false,
+        ));
+        doc.nodes[branch].children.push(guard_node);
+        let insert_pos = doc.nodes[target]
+            .children
+            .iter()
+            .position(|&child| doc.nodes[child].tag == "else")
+            .unwrap_or(doc.nodes[target].children.len());
+        doc.nodes[target].children.insert(insert_pos, branch);
+    } else {
+        if has_else {
+            return Err(edit_error("choice chain already has an else branch"));
+        }
+        if !has_choice {
+            return Err(edit_error("add an if branch before adding else"));
+        }
+        let branch = doc.nodes.len();
+        doc.nodes
+            .push(new_q_node("else", Vec::new(), Some(target), None, true));
+        doc.nodes[target].children.push(branch);
+    }
+    Ok(qxml::write(&doc))
+}
+
 fn qmodel_sibling_swap(doc: &qxml::Doc, node: usize, delta: i32) -> Option<(usize, usize, usize)> {
     let parent = doc.nodes[node].parent?;
     let tag = doc.nodes[node].tag.as_str();
@@ -984,7 +1427,8 @@ fn move_qmodel_sibling(
 #[cfg(test)]
 mod tests {
     use super::{
-        ElementAction, ModelEditKind, ModelEditSpec, ModelEditing, editable_fields, path_for_node,
+        ElementAction, InspectorEditControl, ModelEditKind, ModelEditSpec, ModelEditing,
+        branch_info, editable_fields, path_for_node,
     };
     use crate::application::model_core::{ModelCore, ModelFormat};
 
@@ -1007,6 +1451,15 @@ mod tests {
     fn named_node_q_tag(doc: &qmodel_core::xml::Doc, tag: &str) -> usize {
         (0..doc.nodes.len())
             .find(|&i| doc.nodes[i].tag == tag)
+            .unwrap()
+    }
+
+    fn child_node_q(doc: &qmodel_core::xml::Doc, parent: usize, tag: &str) -> usize {
+        doc.nodes[parent]
+            .children
+            .iter()
+            .copied()
+            .find(|&child| doc.nodes[child].tag == tag)
             .unwrap()
     }
 
@@ -1083,6 +1536,615 @@ mod tests {
         };
         let cleared = ModelEditing::apply(ModelFormat::QModel, &with_doc, &clear).unwrap();
         assert!(!cleared.contains("<doc>"));
+    }
+
+    #[test]
+    fn inspector_target_history_and_prologue_controls_follow_topology() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<statechart evt="FlowEvt">
+<initial target="top"/>
+<state name="top">
+<initial target="child"/>
+<history type="shallow" target="child"/>
+<tran trig="A" target="other"/>
+<tran trig="I"/>
+</state>
+<state name="child" super="top">
+<tran trig="B" target="other"/>
+</state>
+<state name="grand" super="child"/>
+<state name="other"/>
+</statechart>
+</class>
+</package>
+</model>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::QModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let options = |node: usize, label: &str| -> Vec<String> {
+            let edit = editable_fields(&parsed, node)
+                .into_iter()
+                .find(|edit| edit.label == label)
+                .unwrap_or_else(|| panic!("missing inspector field {label}"));
+            match edit.control {
+                InspectorEditControl::Select(options) => options,
+                InspectorEditControl::Text => panic!("{label} is not a select"),
+            }
+        };
+
+        let statechart = named_node_q_tag(&doc, "statechart");
+        let top_initial = qmodel_core::xml::kids(&doc, statechart, "initial")[0];
+        assert_eq!(
+            options(top_initial, "Target"),
+            vec!["top", "child", "grand", "other"]
+        );
+        assert_eq!(
+            editable_fields(&parsed, top_initial)
+                .into_iter()
+                .find(|edit| edit.target == ModelEditKind::Target)
+                .unwrap()
+                .value,
+            "top"
+        );
+
+        let top = named_node_q(&doc, "state", "top");
+        let state_initial = qmodel_core::xml::kids(&doc, top, "initial")[0];
+        assert_eq!(options(state_initial, "Target"), vec!["child", "grand"]);
+
+        let history = qmodel_core::xml::kids(&doc, top, "history")[0];
+        assert_eq!(options(history, "Target"), vec!["child", "grand"]);
+        let history_edits = editable_fields(&parsed, history);
+        let history_type = history_edits
+            .iter()
+            .find(|edit| edit.label == "History type")
+            .unwrap();
+        assert_eq!(history_type.value, "shallow");
+        assert_eq!(
+            history_type.control,
+            InspectorEditControl::Select(vec!["shallow".into(), "deep".into()])
+        );
+
+        let tran_a = (0..doc.nodes.len())
+            .find(|&idx| {
+                doc.nodes[idx].tag == "tran"
+                    && qmodel_core::xml::attr(&doc, idx, "trig") == Some("A")
+            })
+            .unwrap();
+        assert_eq!(
+            options(tran_a, "Target"),
+            vec![
+                "INTERNAL",
+                "top (via history)",
+                "top",
+                "child",
+                "grand",
+                "other"
+            ]
+        );
+        let tran_i = (0..doc.nodes.len())
+            .find(|&idx| {
+                doc.nodes[idx].tag == "tran"
+                    && qmodel_core::xml::attr(&doc, idx, "trig") == Some("I")
+            })
+            .unwrap();
+        let internal_value = editable_fields(&parsed, tran_i)
+            .into_iter()
+            .find(|edit| edit.target == ModelEditKind::Target)
+            .unwrap()
+            .value;
+        assert_eq!(internal_value, "INTERNAL");
+
+        let tran_connect = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed, tran_a).unwrap(),
+                target: ModelEditKind::Target,
+                value: "top (via history)".into(),
+            },
+        )
+        .unwrap();
+        assert!(tran_connect.contains("<tran trig=\"A\" target=\"top\" via=\"history\"/>"));
+        let tran_connect_parsed = ModelCore::parse(ModelFormat::QModel, &tran_connect).unwrap();
+        let tran_connect_doc = match &tran_connect_parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let tran_connect_node = (0..tran_connect_doc.nodes.len())
+            .find(|&idx| {
+                tran_connect_doc.nodes[idx].tag == "tran"
+                    && qmodel_core::xml::attr(tran_connect_doc, idx, "trig") == Some("A")
+            })
+            .unwrap();
+        let cleared = ModelEditing::apply(
+            ModelFormat::QModel,
+            &tran_connect,
+            &ModelEditSpec {
+                path: path_for_node(&tran_connect_parsed, tran_connect_node).unwrap(),
+                target: ModelEditKind::Target,
+                value: "INTERNAL".into(),
+            },
+        )
+        .unwrap();
+        assert!(cleared.contains("<tran trig=\"A\"/>"));
+
+        let state_edit = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed, top).unwrap(),
+                target: ModelEditKind::Block("prologue"),
+                value: "prepare_enter();".into(),
+            },
+        )
+        .unwrap();
+        assert!(state_edit.contains("<prologue><![CDATA["));
+        assert!(state_edit.contains("prepare_enter();"));
+        let state_edits = editable_fields(&parsed, top);
+        let super_edit = state_edits
+            .iter()
+            .find(|edit| edit.label == "Super")
+            .unwrap();
+        assert_eq!(super_edit.value, "(top-level)");
+        assert_eq!(
+            super_edit.control,
+            InspectorEditControl::Select(vec!["(top-level)".into(), "other".into()])
+        );
+        let state_super = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed, top).unwrap(),
+                target: ModelEditKind::Attribute("super"),
+                value: "other".into(),
+            },
+        )
+        .unwrap();
+        assert!(state_super.contains("<state name=\"top\" super=\"other\">"));
+        let history_edit = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed, history).unwrap(),
+                target: ModelEditKind::Attribute("type"),
+                value: "deep".into(),
+            },
+        )
+        .unwrap();
+        assert!(history_edit.contains("<history type=\"deep\" target=\"child\"/>"));
+    }
+
+    #[test]
+    fn qmodel_state_history_add_follows_composite_and_initial_rules() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="P">
+<class name="C">
+<statechart evt="Evt">
+<initial target="comp"/>
+<state name="comp">
+<initial target="child"/>
+</state>
+<state name="child" super="comp"/>
+<state name="no_initial">
+<entry><![CDATA[x();]]></entry>
+</state>
+<state name="no_initial_child" super="no_initial"/>
+</statechart>
+</class>
+</package>
+</model>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::QModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let comp = named_node_q(&doc, "state", "comp");
+        let comp_edits = editable_fields(&parsed, comp);
+        let history_edit = comp_edits
+            .iter()
+            .find(|edit| edit.label == "History")
+            .unwrap();
+        assert_eq!(history_edit.target, ModelEditKind::History);
+        assert_eq!(history_edit.value, "");
+        assert_eq!(
+            history_edit.control,
+            InspectorEditControl::Select(vec!["Add shallow".into(), "Add deep".into()])
+        );
+
+        let added = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed, comp).unwrap(),
+                target: ModelEditKind::History,
+                value: "Add shallow".into(),
+            },
+        )
+        .unwrap();
+        assert!(added.contains("<history type=\"shallow\" target=\"child\"/>"));
+        let added_parsed = ModelCore::parse(ModelFormat::QModel, &added).unwrap();
+        let added_doc = match &added_parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let comp_after = named_node_q(added_doc, "state", "comp");
+        let added_edit = editable_fields(&added_parsed, comp_after)
+            .into_iter()
+            .find(|edit| edit.label == "History")
+            .unwrap();
+        assert_eq!(added_edit.value, "shallow");
+        assert_eq!(
+            added_edit.control,
+            InspectorEditControl::Select(vec!["shallow".into(), "deep".into()])
+        );
+
+        let changed = ModelEditing::apply(
+            ModelFormat::QModel,
+            &added,
+            &ModelEditSpec {
+                path: path_for_node(&added_parsed, comp_after).unwrap(),
+                target: ModelEditKind::History,
+                value: "deep".into(),
+            },
+        )
+        .unwrap();
+        assert!(changed.contains("<history type=\"deep\" target=\"child\"/>"));
+
+        let changed_parsed = ModelCore::parse(ModelFormat::QModel, &changed).unwrap();
+        let changed_doc = match &changed_parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let history = named_node_q_tag(changed_doc, "history");
+        let deleted = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            &changed,
+            &path_for_node(&changed_parsed, history).unwrap(),
+            ElementAction::Delete,
+        )
+        .unwrap();
+        assert!(!deleted.contains("<history"));
+
+        let no_initial = named_node_q(&doc, "state", "no_initial");
+        let error = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed, no_initial).unwrap(),
+                target: ModelEditKind::History,
+                value: "Add deep".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("needs an initial transition first"),
+            "{error}"
+        );
+
+        let leaf = named_node_q(&doc, "state", "child");
+        let error = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed, leaf).unwrap(),
+                target: ModelEditKind::History,
+                value: "Add shallow".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.message.contains("has no substates"), "{error}");
+    }
+
+    #[test]
+    fn choice_branch_add_is_internal_only_and_keeps_if_else_if_else_order() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="P">
+<class name="C">
+<statechart evt="Evt">
+<initial target="a"/>
+<state name="a">
+<tran trig="X"/>
+<tran trig="Y" target="b"/>
+<tran trig="Z"/>
+</state>
+<state name="b"/>
+</statechart>
+</class>
+</package>
+</model>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::QModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let state = named_node_q(doc, "state", "a");
+        let find_tran = |doc: &qmodel_core::xml::Doc, trig: &str| {
+            (0..doc.nodes.len())
+                .find(|&idx| {
+                    doc.nodes[idx].tag == "tran"
+                        && qmodel_core::xml::attr(doc, idx, "trig") == Some(trig)
+                })
+                .unwrap()
+        };
+        let tran_x = find_tran(doc, "X");
+        let tran_y = find_tran(doc, "Y");
+        let tran_z = find_tran(doc, "Z");
+        assert_eq!(state, doc.nodes[tran_x].parent.unwrap());
+
+        let x_edits = editable_fields(&parsed, tran_x);
+        assert!(!x_edits.iter().any(|edit| edit.label == "Guard"));
+        let info_x = branch_info(&parsed, tran_x).unwrap();
+        assert!(info_x.target_internal);
+        assert!(!info_x.has_choice && !info_x.has_else);
+        let info_y = branch_info(&parsed, tran_y).unwrap();
+        assert!(!info_y.target_internal);
+
+        let parse_q = |source: &str| match ModelCore::parse(ModelFormat::QModel, source).unwrap() {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let branch_tags = |doc: &qmodel_core::xml::Doc, node: usize| -> Vec<String> {
+            doc.nodes[node]
+                .children
+                .iter()
+                .filter_map(|&child| {
+                    let tag = doc.nodes[child].tag.as_str();
+                    matches!(tag, "choice" | "else").then(|| tag.to_string())
+                })
+                .collect()
+        };
+        let guards = |doc: &qmodel_core::xml::Doc, node: usize| -> Vec<String> {
+            doc.nodes[node]
+                .children
+                .iter()
+                .filter(|&&child| doc.nodes[child].tag == "choice")
+                .map(|&child| qmodel_core::xml::block_text(doc, child, "guard").unwrap_or_default())
+                .collect()
+        };
+
+        let first = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            text,
+            &path_for_node(&parsed, tran_x).unwrap(),
+            Some("g1"),
+        )
+        .unwrap();
+        let doc1 = parse_q(&first);
+        let x1 = find_tran(&doc1, "X");
+        assert_eq!(branch_tags(&doc1, x1), vec!["choice"]);
+        assert_eq!(guards(&doc1, x1), vec!["g1"]);
+
+        let second = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            &first,
+            &path_for_node(&ModelCore::parse(ModelFormat::QModel, &first).unwrap(), x1).unwrap(),
+            Some("g2"),
+        )
+        .unwrap();
+        let parsed2 = ModelCore::parse(ModelFormat::QModel, &second).unwrap();
+        let doc2 = match &parsed2 {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let x2 = find_tran(&doc2, "X");
+        assert_eq!(branch_tags(&doc2, x2), vec!["choice", "choice"]);
+        assert_eq!(guards(&doc2, x2), vec!["g1", "g2"]);
+
+        let third = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            &second,
+            &path_for_node(&parsed2, x2).unwrap(),
+            None,
+        )
+        .unwrap();
+        let parsed3 = ModelCore::parse(ModelFormat::QModel, &third).unwrap();
+        let doc3 = match &parsed3 {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let x3 = find_tran(&doc3, "X");
+        assert_eq!(branch_tags(&doc3, x3), vec!["choice", "choice", "else"]);
+
+        let fourth = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            &third,
+            &path_for_node(&parsed3, x3).unwrap(),
+            Some("g3"),
+        )
+        .unwrap();
+        let parsed4 = ModelCore::parse(ModelFormat::QModel, &fourth).unwrap();
+        let doc4 = match &parsed4 {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let x4 = find_tran(&doc4, "X");
+        assert_eq!(
+            branch_tags(&doc4, x4),
+            vec!["choice", "choice", "choice", "else"]
+        );
+        assert_eq!(guards(&doc4, x4), vec!["g1", "g2", "g3"]);
+        assert!(
+            ModelCore::validate(ModelFormat::QModel, &fourth)
+                .iter()
+                .all(|diagnostic| diagnostic.severity
+                    != crate::application::model_core::DiagnosticSeverity::Error)
+        );
+        let info_x4 = branch_info(&parsed4, x4).unwrap();
+        assert!(info_x4.target_internal && info_x4.has_choice && info_x4.has_else);
+        let first_choice = doc4.nodes[x4]
+            .children
+            .iter()
+            .copied()
+            .find(|&child| doc4.nodes[child].tag == "choice")
+            .unwrap();
+        let choice_edits = editable_fields(&parsed4, first_choice);
+        assert!(choice_edits.iter().any(|edit| edit.label == "Guard"));
+
+        let parsed4_x = ModelCore::parse(ModelFormat::QModel, &fourth).unwrap();
+        let doc4_x = match &parsed4_x {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let x4b = find_tran(doc4_x, "X");
+        let duplicate_else = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            &fourth,
+            &path_for_node(&parsed4_x, x4b).unwrap(),
+            None,
+        )
+        .unwrap_err();
+        assert!(duplicate_else.message.contains("already has an else"));
+
+        let parsed_orig = ModelCore::parse(ModelFormat::QModel, text).unwrap();
+        let doc_orig = match &parsed_orig {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let external_error = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            text,
+            &path_for_node(&parsed_orig, find_tran(doc_orig, "Y")).unwrap(),
+            Some("g"),
+        )
+        .unwrap_err();
+        assert!(external_error.message.contains("internal transition"));
+        let else_first = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            text,
+            &path_for_node(&parsed_orig, find_tran(doc_orig, "Z")).unwrap(),
+            None,
+        )
+        .unwrap_err();
+        assert!(else_first.message.contains("add an if branch"));
+        let empty_guard = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            text,
+            &path_for_node(&parsed_orig, find_tran(doc_orig, "Z")).unwrap(),
+            Some(""),
+        )
+        .unwrap();
+        let parsed_empty = ModelCore::parse(ModelFormat::QModel, &empty_guard).unwrap();
+        let doc_empty = match &parsed_empty {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let z_empty = find_tran(doc_empty, "Z");
+        assert_eq!(branch_tags(doc_empty, z_empty), vec!["choice"]);
+        assert_eq!(guards(doc_empty, z_empty), vec![""]);
+
+        let parsed_before_delete = ModelCore::parse(ModelFormat::QModel, &first).unwrap();
+        let doc_before_delete = match &parsed_before_delete {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let x_before_delete = find_tran(doc_before_delete, "X");
+        let branch_node = child_node_q(doc_before_delete, x_before_delete, "choice");
+        let branch_path = path_for_node(&parsed_before_delete, branch_node).unwrap();
+        let deleted = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            &first,
+            &branch_path,
+            ElementAction::Delete,
+        )
+        .unwrap();
+        let parsed_deleted = ModelCore::parse(ModelFormat::QModel, &deleted).unwrap();
+        let doc_deleted = match &parsed_deleted {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let x_deleted = find_tran(doc_deleted, "X");
+        assert!(branch_tags(doc_deleted, x_deleted).is_empty());
+        assert!(
+            ModelCore::validate(ModelFormat::QModel, &deleted)
+                .iter()
+                .all(|diagnostic| diagnostic.severity
+                    != crate::application::model_core::DiagnosticSeverity::Error)
+        );
+        let _ = tran_z;
+    }
+
+    #[test]
+    fn existing_internal_choice_branch_can_receive_nested_choice() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="P">
+<class name="C">
+<statechart evt="Evt">
+<initial target="idle"/>
+<state name="idle">
+<tran trig="X"/>
+</state>
+<state name="done"/>
+</statechart>
+</class>
+</package>
+</model>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::QModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let tran = (0..doc.nodes.len())
+            .find(|&idx| doc.nodes[idx].tag == "tran")
+            .unwrap();
+        let first = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            text,
+            &path_for_node(&parsed, tran).unwrap(),
+            Some("outer"),
+        )
+        .unwrap();
+        let parsed1 = ModelCore::parse(ModelFormat::QModel, &first).unwrap();
+        let doc1 = match &parsed1 {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let tran1 = (0..doc1.nodes.len())
+            .find(|&idx| doc1.nodes[idx].tag == "tran")
+            .unwrap();
+        let choice = child_node_q(doc1, tran1, "choice");
+        let nested = ModelEditing::add_branch(
+            ModelFormat::QModel,
+            &first,
+            &path_for_node(&parsed1, choice).unwrap(),
+            Some("inner"),
+        )
+        .unwrap();
+        let parsed2 = ModelCore::parse(ModelFormat::QModel, &nested).unwrap();
+        let doc2 = match &parsed2 {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let tran2 = (0..doc2.nodes.len())
+            .find(|&idx| doc2.nodes[idx].tag == "tran")
+            .unwrap();
+        let outer = child_node_q(doc2, tran2, "choice");
+        assert_eq!(
+            qmodel_core::xml::block_text(doc2, outer, "guard").as_deref(),
+            Some("outer")
+        );
+        let inner = child_node_q(doc2, outer, "choice");
+        assert_eq!(
+            qmodel_core::xml::block_text(doc2, inner, "guard").as_deref(),
+            Some("inner")
+        );
+        assert!(
+            ModelCore::validate(ModelFormat::QModel, &nested)
+                .iter()
+                .all(|diagnostic| diagnostic.severity
+                    != crate::application::model_core::DiagnosticSeverity::Error)
+        );
     }
 
     #[test]
@@ -1343,9 +2405,11 @@ mod tests {
         assert!(moved_dir.contains("<file path=\"other/sub/\"/>"));
         assert!(moved_dir.contains("<file path=\"other/sub/a.rs\"/>"));
         assert!(!moved_dir.contains("docs/sub/"));
-        assert!(ModelCore::validate(ModelFormat::QModel, &moved_dir)
-            .iter()
-            .all(|d| d.severity != crate::application::model_core::DiagnosticSeverity::Error));
+        assert!(
+            ModelCore::validate(ModelFormat::QModel, &moved_dir)
+                .iter()
+                .all(|d| d.severity != crate::application::model_core::DiagnosticSeverity::Error)
+        );
 
         let parsed = ModelCore::parse(ModelFormat::QModel, &moved_dir).unwrap();
         let doc = match &parsed {
@@ -1354,13 +2418,15 @@ mod tests {
         };
         let dir = named_node_q_file(&doc, "other/sub/");
         let dir_path = path_for_node(&parsed, dir).unwrap();
-        assert!(ModelEditing::reparent_file_path(
-            ModelFormat::QModel,
-            &moved_dir,
-            &dir_path,
-            "other/sub/"
-        )
-        .is_err());
+        assert!(
+            ModelEditing::reparent_file_path(
+                ModelFormat::QModel,
+                &moved_dir,
+                &dir_path,
+                "other/sub/"
+            )
+            .is_err()
+        );
     }
 
     #[test]

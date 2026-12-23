@@ -20,6 +20,7 @@ const MIN_WINDOW_H: f32 = 150.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowSpaceEvent {
     SelectRender { key: String },
+    AddChoiceBranch { key: String, else_branch: bool },
 }
 
 impl EventEmitter<WindowSpaceEvent> for WindowSpace {}
@@ -523,10 +524,23 @@ impl Render for WindowSpace {
                     } else {
                         let session = self.session.clone();
                         let view = cx.new(|_| RenderPane::new().with_session(session));
-                        let sub = cx.subscribe(&view, |_this, _pane, event: &RenderEvent, cx| {
-                            let RenderEvent::Select { key } = event;
-                            cx.emit(WindowSpaceEvent::SelectRender { key: key.clone() });
-                        });
+                        let sub =
+                            cx.subscribe(
+                                &view,
+                                |_this, _pane, event: &RenderEvent, cx| match event {
+                                    RenderEvent::Select { key } => {
+                                        cx.emit(WindowSpaceEvent::SelectRender {
+                                            key: key.clone(),
+                                        });
+                                    }
+                                    RenderEvent::AddChoiceBranch { key, else_branch } => {
+                                        cx.emit(WindowSpaceEvent::AddChoiceBranch {
+                                            key: key.clone(),
+                                            else_branch: *else_branch,
+                                        });
+                                    }
+                                },
+                            );
                         self.render_views.insert(window.id, view.clone());
                         self.render_subs.insert(window.id, sub);
                         view

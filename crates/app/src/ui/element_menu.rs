@@ -15,6 +15,8 @@ use crate::application::model_editing::ElementAction;
 pub enum ElementMenuAction {
     Execute(ElementAction),
     RenamePath,
+    AddChoiceBranchIfElse,
+    AddChoiceBranchElse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,8 +35,10 @@ pub enum ElementMenuKind {
     QModelExit,
     QModelInitial,
     QModelHistory,
-    QModelTransition,
-    QModelBranch,
+    QModelTransition { else_enabled: bool },
+    QModelTransitionExternal,
+    QModelBranch { else_enabled: bool },
+    QModelBranchExternal,
     UModelPackage,
     UModelSubsystem,
     UModelComponent,
@@ -96,8 +100,12 @@ impl ElementMenuKind {
             QRowKind::Exit => Self::QModelExit,
             QRowKind::Initial => Self::QModelInitial,
             QRowKind::History => Self::QModelHistory,
-            QRowKind::Tran => Self::QModelTransition,
-            QRowKind::Branch => Self::QModelBranch,
+            QRowKind::Tran => Self::QModelTransition {
+                else_enabled: false,
+            },
+            QRowKind::Branch => Self::QModelBranch {
+                else_enabled: false,
+            },
             _ => Self::Unknown,
         }
     }
@@ -116,7 +124,7 @@ impl ElementMenuKind {
     }
 
     pub fn entries(self) -> &'static [ElementMenuEntry] {
-        use ElementMenuAction::{Execute, RenamePath};
+        use ElementMenuAction::{AddChoiceBranchElse, AddChoiceBranchIfElse, Execute, RenamePath};
         use ElementMenuEntry::{Action, Command, Danger, DangerCommand, Disabled, Separator};
 
         match self {
@@ -166,13 +174,50 @@ impl ElementMenuKind {
             ],
             Self::QModelEntry | Self::QModelExit => &[],
             Self::QModelInitial => &[DangerCommand("Delete", Execute(ElementAction::Delete))],
-            Self::QModelHistory => &[Danger("Delete History")],
-            Self::QModelTransition => &[
-                Action("Add Choice Branch"),
+            Self::QModelHistory => &[DangerCommand(
+                "Delete History",
+                Execute(ElementAction::Delete),
+            )],
+            Self::QModelTransition { else_enabled: true } => &[
+                Command("Add Choice Branch [if/else-if]", AddChoiceBranchIfElse),
+                Command("Add Choice Branch [else]", AddChoiceBranchElse),
                 Separator,
-                Danger("Delete Transition"),
+                DangerCommand("Delete Transition", Execute(ElementAction::Delete)),
             ],
-            Self::QModelBranch => &[Danger("Delete Branch")],
+            Self::QModelTransition {
+                else_enabled: false,
+            } => &[
+                Command("Add Choice Branch [if/else-if]", AddChoiceBranchIfElse),
+                Disabled("Add Choice Branch [else]"),
+                Separator,
+                DangerCommand("Delete Transition", Execute(ElementAction::Delete)),
+            ],
+            Self::QModelTransitionExternal => &[
+                Disabled("Add Choice Branch [if/else-if]"),
+                Disabled("Add Choice Branch [else]"),
+                Separator,
+                DangerCommand("Delete Transition", Execute(ElementAction::Delete)),
+            ],
+            Self::QModelBranch { else_enabled: true } => &[
+                Command("Add Choice Branch [if/else-if]", AddChoiceBranchIfElse),
+                Command("Add Choice Branch [else]", AddChoiceBranchElse),
+                Separator,
+                DangerCommand("Delete Branch", Execute(ElementAction::Delete)),
+            ],
+            Self::QModelBranch {
+                else_enabled: false,
+            } => &[
+                Command("Add Choice Branch [if/else-if]", AddChoiceBranchIfElse),
+                Disabled("Add Choice Branch [else]"),
+                Separator,
+                DangerCommand("Delete Branch", Execute(ElementAction::Delete)),
+            ],
+            Self::QModelBranchExternal => &[
+                Disabled("Add Choice Branch [if/else-if]"),
+                Disabled("Add Choice Branch [else]"),
+                Separator,
+                DangerCommand("Delete Branch", Execute(ElementAction::Delete)),
+            ],
             Self::UModelPackage => &[
                 Action("New Package"),
                 Action("New Subsystem"),
@@ -296,6 +341,13 @@ mod tests {
                 ElementMenuAction::Execute(ElementAction::Delete)
             )]
         );
+        assert_eq!(
+            ElementMenuKind::QModelHistory.entries(),
+            &[DangerCommand(
+                "Delete History",
+                ElementMenuAction::Execute(ElementAction::Delete)
+            )]
+        );
         assert!(
             ElementMenuKind::QModelDirectory
                 .entries()
@@ -316,10 +368,114 @@ mod tests {
         );
         assert!(ElementMenuKind::QModelEntry.entries().is_empty());
         assert!(ElementMenuKind::QModelExit.entries().is_empty());
+        assert_eq!(
+            ElementMenuKind::QModelTransition { else_enabled: true }.entries(),
+            &[
+                Command(
+                    "Add Choice Branch [if/else-if]",
+                    ElementMenuAction::AddChoiceBranchIfElse
+                ),
+                Command(
+                    "Add Choice Branch [else]",
+                    ElementMenuAction::AddChoiceBranchElse
+                ),
+                ElementMenuEntry::Separator,
+                DangerCommand(
+                    "Delete Transition",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ),
+            ]
+        );
+        assert_eq!(
+            ElementMenuKind::QModelTransition {
+                else_enabled: false
+            }
+            .entries(),
+            &[
+                Command(
+                    "Add Choice Branch [if/else-if]",
+                    ElementMenuAction::AddChoiceBranchIfElse
+                ),
+                Disabled("Add Choice Branch [else]"),
+                ElementMenuEntry::Separator,
+                DangerCommand(
+                    "Delete Transition",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ),
+            ]
+        );
+        assert_eq!(
+            ElementMenuKind::QModelTransitionExternal.entries(),
+            &[
+                Disabled("Add Choice Branch [if/else-if]"),
+                Disabled("Add Choice Branch [else]"),
+                ElementMenuEntry::Separator,
+                DangerCommand(
+                    "Delete Transition",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ),
+            ]
+        );
+        assert_eq!(
+            ElementMenuKind::QModelBranch { else_enabled: true }.entries(),
+            &[
+                Command(
+                    "Add Choice Branch [if/else-if]",
+                    ElementMenuAction::AddChoiceBranchIfElse
+                ),
+                Command(
+                    "Add Choice Branch [else]",
+                    ElementMenuAction::AddChoiceBranchElse
+                ),
+                ElementMenuEntry::Separator,
+                DangerCommand(
+                    "Delete Branch",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ),
+            ]
+        );
+        assert_eq!(
+            ElementMenuKind::QModelBranch {
+                else_enabled: false
+            }
+            .entries(),
+            &[
+                Command(
+                    "Add Choice Branch [if/else-if]",
+                    ElementMenuAction::AddChoiceBranchIfElse
+                ),
+                Disabled("Add Choice Branch [else]"),
+                ElementMenuEntry::Separator,
+                DangerCommand(
+                    "Delete Branch",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ),
+            ]
+        );
+        assert_eq!(
+            ElementMenuKind::QModelBranchExternal.entries(),
+            &[
+                Disabled("Add Choice Branch [if/else-if]"),
+                Disabled("Add Choice Branch [else]"),
+                ElementMenuEntry::Separator,
+                DangerCommand(
+                    "Delete Branch",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ),
+            ]
+        );
         for kind in [
             ElementMenuKind::QModelHistory,
-            ElementMenuKind::QModelTransition,
-            ElementMenuKind::QModelBranch,
+            ElementMenuKind::QModelTransition {
+                else_enabled: false,
+            },
+            ElementMenuKind::QModelTransition { else_enabled: true },
+            ElementMenuKind::QModelTransitionExternal,
+            ElementMenuKind::QModelBranch {
+                else_enabled: false,
+            },
+            ElementMenuKind::QModelBranch { else_enabled: true },
+            ElementMenuKind::QModelBranchExternal,
         ] {
             assert!(
                 !kind
