@@ -6225,6 +6225,7 @@ dependencies = [
 name = "sm_hub"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui-kit",
  "qmodel-core",
  "rs_hsm_",

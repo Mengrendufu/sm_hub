@@ -12,4 +12,14 @@ fn main() {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
         }
     }
+    // Windows: embed the app icon as resource ID 1, which GPUI's Windows
+    // platform loads for the window class (title bar + taskbar button).
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/sm_hub.rc");
+        println!("cargo:rerun-if-changed=assets/icons/sm_hub.ico");
+        embed_resource::compile("assets/sm_hub.rc", embed_resource::NONE)
+            .manifest_optional()
+            .unwrap();
+    }
 }

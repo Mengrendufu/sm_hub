@@ -7,7 +7,7 @@ use gpui_kit::base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleStat
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, Size, TitleBar, h_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size, TitleBar, h_flex,
     h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::*;
@@ -415,9 +415,18 @@ impl Render for RootView {
                                     .h_full()
                                     .items_center()
                                     .justify_center()
+                                    .gap(px(6.0))
                                     .pl(px(118.0))
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .child(
+                                        Icon::default()
+                                            .data(include_bytes!(
+                                                "../../assets/icons/sm_hub.svg"
+                                            ))
+                                            .with_size(px(20.0))
+                                            .text_color(theme.foreground),
+                                    )
                                     .child("smodel"),
                             ),
                     ),
