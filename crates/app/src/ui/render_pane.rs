@@ -3,11 +3,13 @@ use std::collections::HashSet;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::*;
-use qmodel_core::layout::{Layout as QLayout, PartStyle, RowKind as QRowKind};
 use qmodel_core::xml as qxml;
-use umodel_core::layout::{InterfaceRole, Layout as ULayout, RelKind, RowKind as URowKind};
 
 use crate::application::document_session::{DocumentSession, RenderSnapshot};
+use crate::application::model_layout::{
+    InterfaceRole, ModelLayout, PartStyle, QModelLayout as QLayout, QModelPart,
+    QModelRowKind as QRowKind, RelKind, UModelLayout as ULayout, UModelRowKind as URowKind,
+};
 use crate::ui::element_menu::{self, ElementMenuAction, ElementMenuKind};
 use crate::ui::render_common::{
     self, DIM_ENTRY_EXIT, DIM_STRUCTURE, DIM_TRANSITION, FONT_SIZE, HISTORY_MARKER_RADIUS, INDENT,
@@ -18,6 +20,7 @@ use crate::ui::render_common::{
     rect_fill, rect_stroke, row_hit_overlay, selected_text_color, state_rail_color, text_color,
 };
 use crate::ui::render_focus::RenderFocus;
+use crate::ui::SelectionState;
 
 fn dim_color_at(color: Rgba, dimmed: bool, opacity: f32) -> Rgba {
     if dimmed {
@@ -66,82 +69,39 @@ pub enum RenderEvent {
 
 pub struct RenderPane {
     snapshot: Option<RenderSnapshot>,
-    session: Option<Entity<DocumentSession>>,
-    selected_key: Option<String>,
-    focus_active: bool,
-    selection_cleared: bool,
+    session: Entity<DocumentSession>,
+    selection: Entity<SelectionState>,
     focus: RenderFocus,
     folded: std::collections::HashSet<String>,
+    _observe_selection: Subscription,
 }
 
 impl EventEmitter<RenderEvent> for RenderPane {}
 
 impl RenderPane {
-    pub fn new() -> Self {
+    pub fn new(
+        session: Entity<DocumentSession>,
+        selection: Entity<SelectionState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let observe_selection = cx.observe(&selection, |this, _selection, cx| {
+            this.focus.clear_hover();
+            cx.notify();
+        });
         Self {
             snapshot: None,
-            session: None,
-            selected_key: None,
-            focus_active: true,
-            selection_cleared: false,
+            session,
+            selection,
             focus: RenderFocus::new(),
             folded: std::collections::HashSet::new(),
+            _observe_selection: observe_selection,
         }
-    }
-
-    pub fn with_session(mut self, session: Entity<DocumentSession>) -> Self {
-        self.session = Some(session);
-        self
     }
 
     pub fn set_snapshot(&mut self, snapshot: Option<RenderSnapshot>, cx: &mut Context<Self>) {
-        let was_first = self.snapshot.is_none();
-        if was_first {
-            self.selected_key = snapshot_selected_key(snapshot.as_ref());
-            self.focus_active = false;
-            self.selection_cleared = false;
-        } else if self.selection_cleared {
-            self.selected_key = None;
-            self.focus_active = false;
-        } else {
-            self.selected_key = snapshot_selected_key(snapshot.as_ref());
-            self.focus_active = self.focus_active && self.selected_key.is_some();
-        }
         self.focus.clear_hover();
         self.snapshot = snapshot;
         cx.notify();
-    }
-
-    pub fn reset_selection(&mut self, cx: &mut Context<Self>) {
-        let selected = snapshot_selected_key(self.snapshot.as_ref());
-        let changed = self.selection_cleared || self.selected_key != selected || !self.focus_active;
-        let hover_changed = self.focus.clear_hover();
-        if changed {
-            self.selected_key = selected;
-            self.focus_active = true;
-            self.selection_cleared = false;
-        }
-        if changed || hover_changed {
-            cx.notify();
-        }
-    }
-
-    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        let hover_changed = self.focus.clear_hover();
-        let changed =
-            self.selected_key.take().is_some() || self.focus_active || !self.selection_cleared;
-        self.focus_active = false;
-        self.selection_cleared = true;
-        if changed || hover_changed {
-            cx.notify();
-        }
-    }
-
-    fn selected_key_for_view<'a>(&'a self, snapshot_selected_key: &'a str) -> Option<&'a str> {
-        if self.selection_cleared {
-            return None;
-        }
-        self.selected_key.as_deref().or(Some(snapshot_selected_key))
     }
 
     fn enter_hovered(&mut self, token: usize, key: String, cx: &mut Context<Self>) {
@@ -158,18 +118,12 @@ impl RenderPane {
 
     fn select_key(&mut self, key: String, cx: &mut Context<Self>) {
         let hover_changed = self.focus.clear_hover();
-        if !self.selection_cleared
-            && self.selected_key.as_deref() == Some(key.as_str())
-            && self.focus_active
-        {
+        if self.selection.read(cx).render_key() == Some(key.as_str()) {
             if hover_changed {
                 cx.notify();
             }
             return;
         }
-        self.selected_key = Some(key.clone());
-        self.focus_active = true;
-        self.selection_cleared = false;
         cx.emit(RenderEvent::Select { key });
         cx.notify();
     }
@@ -179,14 +133,6 @@ impl RenderPane {
             self.folded.insert(key.to_string());
         }
         cx.notify();
-    }
-}
-
-fn snapshot_selected_key(snapshot: Option<&RenderSnapshot>) -> Option<String> {
-    match snapshot {
-        Some(RenderSnapshot::Statechart { selected_key, .. })
-        | Some(RenderSnapshot::UModelLayout { selected_key, .. }) => Some(selected_key.clone()),
-        _ => None,
     }
 }
 
@@ -265,14 +211,13 @@ struct QRowVis {
     dimmed: bool,
     orphan: bool,
     history_label: Option<String>,
-    parts: Vec<qmodel_core::layout::Part>,
+    parts: Vec<QModelPart>,
 }
 
 #[derive(Clone)]
 struct QLinkVis {
     row: usize,
     row_key: String,
-    net: usize,
     x: f32,
     row_y: f32,
     target_y: f32,
@@ -284,7 +229,7 @@ struct QLinkVis {
 
 #[derive(Clone)]
 struct DotVis {
-    net: usize,
+    link: usize,
     x: f32,
     y: f32,
     selected: bool,
@@ -847,14 +792,16 @@ fn q_layout_rows(
         (lane0 + layout.lane_count.max(1) as f32 * LANE_GAP + 16.0).max(label_max + 24.0);
     let content_h = MARGIN * 2.0 + rows.len() as f32 * ROW + 10.0;
     let mut links = Vec::new();
-    for l in &layout.links {
+    let mut layout_link_to_vis: Vec<Option<usize>> = vec![None; layout.links.len()];
+    for (layout_link_idx, l) in layout.links.iter().enumerate() {
         if l.row >= rows.len() || l.target_row >= rows.len() {
             continue;
         }
+        let vis_idx = links.len();
+        layout_link_to_vis[layout_link_idx] = Some(vis_idx);
         links.push(QLinkVis {
             row: l.row,
             row_key: rows[l.row].key.clone(),
-            net: l.net,
             x: lane0 + l.lane as f32 * LANE_GAP,
             row_y: rows[l.row].y,
             target_y: rows[l.target_row].y,
@@ -865,7 +812,7 @@ fn q_layout_rows(
         });
     }
     let mut dots = Vec::new();
-    for (net_idx, net) in layout.nets.iter().enumerate() {
+    for net in &layout.nets {
         if net.members.len() < 2 {
             continue;
         }
@@ -890,10 +837,13 @@ fn q_layout_rows(
             if l.row >= rows.len() || l.target_row >= rows.len() {
                 continue;
             }
+            let Some(link) = layout_link_to_vis.get(li).copied().flatten() else {
+                continue;
+            };
             let ry = rows[l.row].y;
             if ry > lo && ry < hi {
                 dots.push(DotVis {
-                    net: net_idx,
+                    link,
                     x: lane0 + l.lane as f32 * LANE_GAP,
                     y: ry,
                     selected: false,
@@ -1019,19 +969,15 @@ fn apply_qmodel_focus(
         focus_links.extend(scope.links);
     }
 
-    let mut focus_nets = HashSet::new();
     for (i, link) in links.iter_mut().enumerate() {
         link.focused = focus_links.contains(&i);
         link.dimmed = !link.focused;
-        if link.focused {
-            focus_nets.insert(link.net);
-        }
     }
     for (i, row) in rows.iter_mut().enumerate() {
         row.dimmed = !focus_rows.contains(&i);
     }
     for dot in dots {
-        dot.selected = focus_nets.contains(&dot.net);
+        dot.selected = focus_links.contains(&dot.link);
         dot.dimmed = !dot.selected;
     }
 }
@@ -1669,19 +1615,13 @@ impl Render for RenderPane {
             ),
             RenderSnapshot::Statechart {
                 doc,
-                selected_key,
                 class_node,
                 statechart_node,
                 fallback,
+                ..
             } => {
-                let layout = qmodel_core::layout::layout_statechart(
-                    &doc,
-                    class_node,
-                    statechart_node,
-                    &self.folded,
-                    false,
-                    true,
-                );
+                let layout =
+                    ModelLayout::statechart_layout(&doc, class_node, statechart_node, &self.folded);
                 if layout.rows.is_empty() {
                     return scroll.child(
                         div()
@@ -1691,14 +1631,14 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let selected_for_view = self.selected_key_for_view(selected_key.as_str());
-                let selected_focus_key = self.focus_active.then_some(selected_for_view).flatten();
+                let selected = self.selection.read(cx).render_key().map(str::to_string);
+                let selected_key = selected.as_deref();
                 let hover_focus_key = self.focus.hovered_key();
                 let (rows, links, dots, content_w, content_h, selected_row) = q_layout_rows(
                     &doc,
                     &layout,
-                    selected_for_view.unwrap_or(""),
-                    selected_focus_key,
+                    selected_key.unwrap_or(""),
+                    selected_key,
                     hover_focus_key,
                     window,
                 );
@@ -1709,18 +1649,14 @@ impl Render for RenderPane {
                     content_w,
                     content_h,
                     selected_row,
-                    self.session.clone(),
+                    Some(self.session.clone()),
                     render_bg,
                     cx,
                 );
                 scroll.child(inner)
             }
-            RenderSnapshot::UModelLayout {
-                doc,
-                selected_key,
-                fallback,
-            } => {
-                let layout = umodel_core::layout::layout(&doc, &self.folded);
+            RenderSnapshot::UModelLayout { doc, fallback, .. } => {
+                let layout = ModelLayout::umodel_layout(&doc, &self.folded);
                 if layout.rows.is_empty() {
                     return scroll.child(
                         div()
@@ -1730,13 +1666,13 @@ impl Render for RenderPane {
                             .child(fallback),
                     );
                 }
-                let selected_for_view = self.selected_key_for_view(selected_key.as_str());
-                let selected_focus_key = self.focus_active.then_some(selected_for_view).flatten();
+                let selected = self.selection.read(cx).render_key().map(str::to_string);
+                let selected_key = selected.as_deref();
                 let hover_focus_key = self.focus.hovered_key();
                 let (rows, links, content_w, content_h, selected_row) = u_layout_rows(
                     &layout,
-                    selected_for_view.unwrap_or(""),
-                    selected_focus_key,
+                    selected_key.unwrap_or(""),
+                    selected_key,
                     hover_focus_key,
                     window,
                 );
@@ -1757,13 +1693,14 @@ impl Render for RenderPane {
 #[cfg(test)]
 mod tests {
     use super::{
-        QLinkVis, QRowVis, RenderPane, ULinkVis, URowVis, apply_qmodel_focus, q_focus_scope,
+        DotVis, QLinkVis, QRowVis, ULinkVis, URowVis, apply_qmodel_focus, q_focus_scope,
         q_row_menu_kind, u_focus_scope,
     };
+    use crate::application::model_layout::{
+        QModelRowKind as QRowKind, RelKind, UModelRowKind as URowKind,
+    };
     use crate::ui::element_menu::ElementMenuKind;
-    use qmodel_core::layout::RowKind as QRowKind;
     use qmodel_core::xml as qxml;
-    use umodel_core::layout::{RelKind, RowKind as URowKind};
 
     fn q_row(node: usize, kind: QRowKind, tparent_row: Option<usize>) -> QRowVis {
         QRowVis {
@@ -1791,11 +1728,10 @@ mod tests {
         }
     }
 
-    fn q_link(row: usize, net: usize) -> QLinkVis {
+    fn q_link(row: usize) -> QLinkVis {
         QLinkVis {
             row,
             row_key: format!("n{row}"),
-            net,
             x: 0.0,
             row_y: 0.0,
             target_y: 0.0,
@@ -1895,7 +1831,7 @@ mod tests {
             q_row(child, QRowKind::State, Some(0)),
             q_row(child_init, QRowKind::Initial, None),
         ];
-        let mut links = vec![q_link(1, 0), q_link(3, 1)];
+        let mut links = vec![q_link(1), q_link(3)];
 
         apply_qmodel_focus(&doc, &mut rows, &mut links, &mut [], Some(0), None);
 
@@ -1906,6 +1842,61 @@ mod tests {
         assert!(links[0].focused);
         assert!(!links[1].focused);
         assert!(links[1].dimmed);
+    }
+
+    #[test]
+    fn shared_net_focus_highlights_only_owning_link_dots() {
+        let text = r#"<model format="qmodel-1" framework="qpc">
+  <package name="P">
+    <class name="C">
+      <statechart evt="E">
+        <state name="parent">
+          <initial target="child"/>
+        </state>
+        <state name="child" super="parent">
+          <initial target="idle"/>
+        </state>
+        <state name="idle"/>
+      </statechart>
+    </class>
+  </package>
+</model>"#;
+        let doc = qxml::parse(text).unwrap();
+        let parent = named_node(&doc, "state", "parent");
+        let child = named_node(&doc, "state", "child");
+        let parent_init = child_node(&doc, parent, "initial");
+        let child_init = child_node(&doc, child, "initial");
+
+        let mut rows = vec![
+            q_row(parent, QRowKind::State, None),
+            q_row(parent_init, QRowKind::Initial, None),
+            q_row(child, QRowKind::State, Some(0)),
+            q_row(child_init, QRowKind::Initial, None),
+        ];
+        let mut links = vec![q_link(1), q_link(3)];
+        let mut dots = vec![
+            DotVis {
+                link: 0,
+                x: 0.0,
+                y: 0.0,
+                selected: false,
+                dimmed: false,
+            },
+            DotVis {
+                link: 1,
+                x: 0.0,
+                y: 0.0,
+                selected: false,
+                dimmed: false,
+            },
+        ];
+
+        apply_qmodel_focus(&doc, &mut rows, &mut links, &mut dots, Some(0), None);
+
+        assert!(dots[0].selected);
+        assert!(!dots[0].dimmed);
+        assert!(!dots[1].selected);
+        assert!(dots[1].dimmed);
     }
 
     #[test]
@@ -1939,7 +1930,7 @@ mod tests {
             q_row(child, QRowKind::State, Some(0)),
             q_row(child_init, QRowKind::Initial, None),
         ];
-        let mut links = vec![q_link(1, 0), q_link(3, 1)];
+        let mut links = vec![q_link(1), q_link(3)];
 
         // Selected row 0 (persistent A) and hovered row 2 (transient B) both
         // contribute their one-level scopes; A is not cancelled by B.
@@ -2015,7 +2006,7 @@ mod tests {
         rows[3].parent_row = Some(0);
         rows[4].parent_row = Some(1);
 
-        let links = vec![q_link(3, 0), q_link(4, 1)];
+        let links = vec![q_link(3), q_link(4)];
         let scope = q_focus_scope(&doc, &rows, &links, 0);
 
         assert!(scope.rows.contains(&0));
@@ -2040,26 +2031,6 @@ mod tests {
             scope.links.contains(&1),
             "inner branch line enters the direct-child branch chain"
         );
-    }
-
-    #[test]
-    fn cleared_selection_has_no_selected_row_or_focus_fallback() {
-        let mut pane = RenderPane::new();
-        assert_eq!(pane.selected_key_for_view("statechart"), Some("statechart"));
-
-        pane.selected_key = Some("state".into());
-        pane.focus_active = true;
-        assert_eq!(pane.selected_key_for_view("statechart"), Some("state"));
-
-        pane.selected_key = None;
-        pane.focus_active = false;
-        pane.selection_cleared = true;
-        assert_eq!(pane.selected_key_for_view("statechart"), None);
-
-        pane.selected_key = Some("state".into());
-        pane.focus_active = true;
-        pane.selection_cleared = false;
-        assert_eq!(pane.selected_key_for_view("statechart"), Some("state"));
     }
 
     fn u_row(parent_row: Option<usize>, kind: URowKind) -> URowVis {

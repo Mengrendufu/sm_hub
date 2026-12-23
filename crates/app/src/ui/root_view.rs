@@ -12,17 +12,26 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::application::document_session::{DocumentSession, OutlineKind};
+use crate::application::document_session::{DocumentSession, OutlineKind, RenderSnapshot};
 use crate::application::files_ops::FilesOps;
-use crate::application::input_router::{InputRouter, UiAction};
+use crate::application::input_router::{RoutedUiAction, UiAction};
 use crate::application::model_core::ModelFormat;
-use crate::application::window_manager::WindowManager;
+use crate::application::window_manager::{WindowContent, WindowManager};
 
 use super::action_bar::{ActionBar, ActionBarEvent};
 use super::inspector_pane::InspectorPane;
 use super::outline_pane::{OutlineEvent, OutlinePane};
 use super::status_bar::StatusBar;
 use super::window_space::{WindowSpace, WindowSpaceEvent};
+use super::{Selection, SelectionState};
+
+fn snapshot_selected_key(snapshot: Option<&RenderSnapshot>) -> Option<String> {
+    match snapshot {
+        Some(RenderSnapshot::Statechart { selected_key, .. })
+        | Some(RenderSnapshot::UModelLayout { selected_key, .. }) => Some(selected_key.clone()),
+        _ => None,
+    }
+}
 
 fn dock_resize_handle_appearance() -> ResizeHandleRenderer {
     Rc::new(
@@ -77,11 +86,11 @@ pub struct RootView {
     action_bar: Entity<ActionBar>,
     session: Entity<DocumentSession>,
     window_manager: Entity<WindowManager>,
+    selection: Entity<SelectionState>,
     outline: Entity<OutlinePane>,
     window_space: Entity<WindowSpace>,
     inspector: Entity<InspectorPane>,
     status_bar: Entity<StatusBar>,
-    selected_key: Option<String>,
     has_document: bool,
     rename_input: Entity<InputState>,
     rename_target: Option<String>,
@@ -100,13 +109,21 @@ impl RootView {
         let action_bar = cx.new(|cx| ActionBar::new(window, cx));
         let session = cx.new(|_| DocumentSession::new());
         let window_manager = cx.new(|cx| WindowManager::new(cx));
-        let outline = cx.new(|cx| OutlinePane::new(session.clone(), cx));
-        let window_space =
-            cx.new(|cx| WindowSpace::new(window_manager.clone(), session.clone(), window, cx));
-        let inspector = cx.new(|cx| InspectorPane::new(session.clone(), cx));
+        let selection = cx.new(|_| SelectionState::new());
+        let outline = cx.new(|cx| OutlinePane::new(session.clone(), selection.clone(), cx));
+        let window_space = cx.new(|cx| {
+            WindowSpace::new(
+                window_manager.clone(),
+                session.clone(),
+                selection.clone(),
+                window,
+                cx,
+            )
+        });
+        let inspector = cx.new(|cx| InspectorPane::new(session.clone(), selection.clone(), cx));
         let status_bar = cx.new(|cx| StatusBar::new(session.clone(), cx));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
-        let session_sub = cx.observe(&session, |this, session, cx| {
+        let session_sub = cx.observe_in(&session, window, |this, session, window, cx| {
             let (can_undo, can_redo, has_document) = {
                 let session = session.read(cx);
                 (
@@ -119,6 +136,58 @@ impl RootView {
             this.has_document = has_document;
             this.action_bar
                 .update(cx, |bar, cx| bar.set_history_state(can_undo, can_redo, cx));
+            let remap = session.read(cx).selection_remap().cloned();
+            if let Some(remap) = remap {
+                let render_windows: Vec<(u64, String)> = this
+                    .window_manager
+                    .read(cx)
+                    .windows()
+                    .iter()
+                    .map(|window| {
+                        let WindowContent::Render { key, .. } = &window.content;
+                        (window.id, key.clone())
+                    })
+                    .collect();
+                for (id, old_key) in render_windows {
+                    if let Some(new_key) = remap.remap_key(Some(&old_key))
+                        && new_key != old_key
+                    {
+                        let title = session.read(cx).render_title(&new_key);
+                        this.window_manager.update(cx, |manager, cx| {
+                            manager.retarget_render_key(id, new_key, title, cx);
+                        });
+                    }
+                }
+                let selection = this.selection.read(cx);
+                let current = Selection {
+                    key: selection.key().map(str::to_string),
+                    outline_key: selection.outline_key().map(str::to_string),
+                    render_key: selection.render_key().map(str::to_string),
+                };
+                let next = Selection {
+                    key: remap.remap_key(current.key.as_deref()),
+                    outline_key: remap.remap_key(current.outline_key.as_deref()),
+                    render_key: remap.remap_key(current.render_key.as_deref()),
+                };
+                if next != current {
+                    this.set_selection(next, cx);
+                }
+            }
+            let stale_selection = {
+                let selected_key = this.selection.read(cx).key().map(str::to_string);
+                match selected_key {
+                    Some(key) => {
+                        let session = session.read(cx);
+                        session.selection_info(&key).is_none()
+                            && session.outline_key_for_render_key(&key).is_none()
+                    }
+                    None => false,
+                }
+            };
+            if stale_selection {
+                this.clear_selection(cx);
+                window.focus(&this.focus_handle, cx);
+            }
             if document_presence_changed {
                 cx.notify();
             }
@@ -134,10 +203,21 @@ impl RootView {
                         Some(ModelFormat::QModel) => kind == OutlineKind::Statechart,
                         _ => true,
                     };
-                    this.selected_key = Some(key.clone());
-                    this.update_move_state(cx);
-                    this.inspector
-                        .update(cx, |pane, cx| pane.set_selected(Some(key.clone()), cx));
+                    let render_key = if open_render {
+                        let snapshot = this.session.read(cx).render_snapshot(&key);
+                        snapshot_selected_key(snapshot.as_ref())
+                    } else {
+                        this.selection.read(cx).render_key().map(str::to_string)
+                    };
+                    let render_key_value = render_key.clone();
+                    this.set_selection(
+                        Selection {
+                            key: Some(key.clone()),
+                            outline_key: Some(key.clone()),
+                            render_key,
+                        },
+                        cx,
+                    );
                     if !open_render {
                         return;
                     }
@@ -146,6 +226,12 @@ impl RootView {
                         .read(cx)
                         .render_title(&key)
                         .unwrap_or_else(|| "model".to_string());
+                    let window_key =
+                        if matches!(this.session.read(cx).format(), Some(ModelFormat::QModel)) {
+                            render_key_value.unwrap_or_else(|| key.clone())
+                        } else {
+                            key
+                        };
                     let size_hint =
                         if matches!(this.session.read(cx).format(), Some(ModelFormat::UModel)) {
                             (520.0, 420.0)
@@ -153,10 +239,7 @@ impl RootView {
                             (440.0, 320.0)
                         };
                     this.window_manager.update(cx, |manager, cx| {
-                        manager.open_render(key, title, size_hint, cx);
-                    });
-                    this.window_space.update(cx, |space, cx| {
-                        space.reset_render_selection(cx);
+                        manager.open_render(window_key, title, size_hint, cx);
                     });
                 }
                 OutlineEvent::Rename { key } => {
@@ -174,6 +257,7 @@ impl RootView {
                     this.rename_target = Some(key);
                     cx.notify();
                 }
+                OutlineEvent::ClearSelection => this.clear_selection(cx),
             },
         );
         let window_space_sub = cx.subscribe_in(
@@ -183,18 +267,14 @@ impl RootView {
                 WindowSpaceEvent::SelectRender { key } => {
                     let key = key.clone();
                     let outline_key = this.session.read(cx).outline_key_for_render_key(&key);
-                    let inspector_key = this
-                        .session
-                        .read(cx)
-                        .selection_info(&key)
-                        .is_some()
-                        .then(|| key.clone());
-                    this.selected_key = Some(key.clone());
-                    this.update_move_state(cx);
-                    this.outline
-                        .update(cx, |pane, cx| pane.set_selected(outline_key, cx));
-                    this.inspector
-                        .update(cx, |pane, cx| pane.set_selected(inspector_key, cx));
+                    this.set_selection(
+                        Selection {
+                            key: Some(key.clone()),
+                            outline_key,
+                            render_key: Some(key),
+                        },
+                        cx,
+                    );
                 }
                 WindowSpaceEvent::AddChoiceBranch { key, else_branch } => {
                     let key = key.clone();
@@ -219,7 +299,8 @@ impl RootView {
                         ActionBarEvent::MoveDown => 1,
                         _ => return,
                     };
-                    let Some(key) = this.selected_key.clone() else {
+                    let key = this.selection.read(cx).key().map(str::to_string);
+                    let Some(key) = key else {
                         return;
                     };
                     let session = this.session.clone();
@@ -254,11 +335,11 @@ impl RootView {
             action_bar,
             session,
             window_manager,
+            selection,
             outline,
             window_space,
             inspector,
             status_bar,
-            selected_key: None,
             has_document: false,
             rename_input,
             rename_target: None,
@@ -285,20 +366,15 @@ impl RootView {
         }
         // Keep the current selection when it still exists after restoring the
         // history snapshot so the focused Inspector editor stays usable for
-        // subsequent redo/undo; observers clear stale keys automatically.
-        let still_exists = self.selected_key.as_deref().is_some_and(|key| {
+        // subsequent redo/undo; clear it when the restored snapshot dropped it.
+        let selected_key = self.selection.read(cx).key().map(str::to_string);
+        let still_exists = selected_key.as_deref().is_some_and(|key| {
             let session = self.session.read(cx);
             session.selection_info(key).is_some()
                 || session.outline_key_for_render_key(key).is_some()
         });
         if !still_exists {
-            self.selected_key = None;
-            self.window_space
-                .update(cx, |space, cx| space.clear_render_selection(cx));
-            self.outline
-                .update(cx, |pane, cx| pane.set_selected(None, cx));
-            self.inspector
-                .update(cx, |pane, cx| pane.set_selected(None, cx));
+            self.clear_selection(cx);
             window.focus(&self.focus_handle, cx);
         }
         self.update_move_state(cx);
@@ -312,12 +388,7 @@ impl RootView {
         let session = self.session.clone();
         let result = session.update(cx, |session, cx| session.rename_file_path(&key, &value, cx));
         if result.is_ok() {
-            self.selected_key = None;
-            self.update_move_state(cx);
-            self.outline
-                .update(cx, |pane, cx| pane.set_selected(None, cx));
-            self.inspector
-                .update(cx, |pane, cx| pane.set_selected(None, cx));
+            self.clear_selection(cx);
         }
         cx.notify();
     }
@@ -327,15 +398,61 @@ impl RootView {
         cx.notify();
     }
 
+    fn clear_focus(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection(cx);
+    }
+
+    fn set_selection(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        self.selection
+            .update(cx, |state, cx| state.set(selection, cx));
+        self.update_move_state(cx);
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection.update(cx, |state, cx| state.clear(cx));
+        self.update_move_state(cx);
+    }
+
     fn update_move_state(&mut self, cx: &mut Context<Self>) {
-        let (up, down) = self
-            .selected_key
+        let key = self.selection.read(cx).key().map(str::to_string);
+        let (up, down) = key
             .as_deref()
             .map(|key| self.session.read(cx).can_move_selection(key))
             .unwrap_or((false, false));
         self.action_bar.update(cx, |bar, cx| {
             bar.set_move_state(up, down, cx);
         });
+    }
+
+    fn dispatch_ui_action(
+        &mut self,
+        action: UiAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            UiAction::Save => {
+                // A focused Inspector input may still own an uncommitted
+                // value; apply it before saving so Ctrl-S never writes stale
+                // working text.
+                let committed = self
+                    .inspector
+                    .update(cx, |pane, cx| pane.commit_pending(cx));
+                match committed {
+                    Ok(()) => {
+                        let _ = self.session.update(cx, |session, cx| session.save(cx));
+                    }
+                    Err(error) => {
+                        let _ = self
+                            .session
+                            .update(cx, |session, cx| session.set_error(error, cx));
+                    }
+                }
+            }
+            UiAction::ClearFocus => self.clear_focus(cx),
+            UiAction::Undo => self.perform_history(true, window, cx),
+            UiAction::Redo => self.perform_history(false, window, cx),
+        }
     }
 
     pub fn open_startup_model(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -354,13 +471,17 @@ impl RootView {
             return opened;
         }
 
+        self.clear_selection(cx);
+
         let (initial, size_hint) = {
             let session = self.session.read(cx);
             let initial = session.initial_render_key().map(|key| {
                 let title = session
                     .render_title(&key)
                     .unwrap_or_else(|| "model".to_string());
-                (key, title)
+                let snapshot = session.render_snapshot(&key);
+                let selected_key = snapshot_selected_key(snapshot.as_ref());
+                (key, title, selected_key)
             });
             let size_hint = if matches!(session.format(), Some(ModelFormat::UModel)) {
                 (520.0, 420.0)
@@ -373,11 +494,22 @@ impl RootView {
         let _ = self
             .window_manager
             .update(cx, |manager, cx| manager.clear_windows(cx));
-        if let Some((key, title)) = initial {
+        let initial_render_key = initial
+            .as_ref()
+            .and_then(|(_, _, selected_key)| selected_key.clone());
+        if let Some((key, title, _)) = initial {
             let _ = self.window_manager.update(cx, |manager, cx| {
                 manager.open_render(key, title, size_hint, cx);
             });
         }
+        self.set_selection(
+            Selection {
+                key: None,
+                outline_key: None,
+                render_key: initial_render_key,
+            },
+            cx,
+        );
         Ok(())
     }
 
@@ -459,6 +591,7 @@ impl RootView {
         let result = FilesOps::new_model(cx);
         let session = self.session.clone();
         let manager = self.window_manager.clone();
+        let root = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| match result.await {
             Ok(Some(path)) => {
                 let initial = session.update(cx, |session, cx| {
@@ -467,15 +600,31 @@ impl RootView {
                         let title = session
                             .render_title(&key)
                             .unwrap_or_else(|| "model".to_string());
-                        (key, title)
+                        let snapshot = session.render_snapshot(&key);
+                        let selected_key = snapshot_selected_key(snapshot.as_ref());
+                        (key, title, selected_key)
                     })
                 });
                 let _ = manager.update(cx, |manager, cx| manager.clear_windows(cx));
-                if let Some((key, title)) = initial {
+                let initial_render_key = initial
+                    .as_ref()
+                    .and_then(|(_, _, selected_key)| selected_key.clone());
+                if let Some((key, title, _)) = initial {
                     let _ = manager.update(cx, |manager, cx| {
                         manager.open_render(key, title, (520.0, 420.0), cx);
                     });
                 }
+                let _ = root.update(cx, |root, cx| {
+                    root.clear_selection(cx);
+                    root.set_selection(
+                        Selection {
+                            key: None,
+                            outline_key: None,
+                            render_key: initial_render_key,
+                        },
+                        cx,
+                    );
+                });
             }
             Ok(None) => {}
             Err(error) => {
@@ -526,43 +675,9 @@ impl Render for RootView {
                 .rounded_br(radii.bottom_right)
                 .text_color(theme.foreground)
                 .track_focus(&self.focus_handle)
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if let Some(action) = InputRouter::resolve_key(event) {
-                        match action {
-                            UiAction::Save => {
-                                // A focused Inspector input may still own an
-                                // uncommitted value; apply it before saving so
-                                // Ctrl-S never writes stale working text.
-                                let committed = this
-                                    .inspector
-                                    .update(cx, |pane, cx| pane.commit_pending(cx));
-                                match committed {
-                                    Ok(()) => {
-                                        let _ =
-                                            this.session.update(cx, |session, cx| session.save(cx));
-                                    }
-                                    Err(error) => {
-                                        let _ = this
-                                            .session
-                                            .update(cx, |session, cx| session.set_error(error, cx));
-                                    }
-                                }
-                            }
-                            UiAction::ClearFocus => {
-                                this.selected_key = None;
-                                this.update_move_state(cx);
-                                this.window_space
-                                    .update(cx, |space, cx| space.clear_render_selection(cx));
-                                this.outline
-                                    .update(cx, |pane, cx| pane.set_selected(None, cx));
-                                this.inspector
-                                    .update(cx, |pane, cx| pane.set_selected(None, cx));
-                            }
-                            UiAction::Undo => this.perform_history(true, window, cx),
-                            UiAction::Redo => this.perform_history(false, window, cx),
-                        }
-                        cx.stop_propagation();
-                    }
+                .key_context("RootView")
+                .on_action(cx.listener(|this, action: &RoutedUiAction, window, cx| {
+                    this.dispatch_ui_action(action.action, window, cx)
                 }))
                 .child(
                     TitleBar::new().child(

@@ -141,6 +141,44 @@ impl WindowManager {
         true
     }
 
+    pub fn retarget_render_key(
+        &mut self,
+        id: WindowId,
+        key: String,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.retarget_render_key_inner(id, key, title) {
+            cx.notify();
+        }
+    }
+
+    fn retarget_render_key_inner(
+        &mut self,
+        id: WindowId,
+        key: String,
+        title: Option<String>,
+    ) -> bool {
+        let Some(window) = self.windows.iter_mut().find(|window| window.id == id) else {
+            return false;
+        };
+        let WindowContent::Render {
+            key: window_key, ..
+        } = &mut window.content;
+        let mut changed = false;
+        if *window_key != key {
+            *window_key = key;
+            changed = true;
+        }
+        if let Some(title) = title {
+            if window.title != title.as_str() {
+                window.title = title.into();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn clear_windows(&mut self, cx: &mut Context<Self>) {
         if self.windows.is_empty() {
             return;
@@ -320,5 +358,33 @@ mod tests {
                 mode: RenderMode::Diagram
             }
         );
+    }
+
+    #[test]
+    fn retarget_render_key_updates_key_and_title() {
+        let mut manager = WindowManager::empty();
+        let id =
+            manager.open_render_inner("qmodel/class:old".into(), "Old".into(), (440.0, 320.0));
+
+        assert!(manager.retarget_render_key_inner(
+            id,
+            "qmodel/class:new".into(),
+            Some("New".into())
+        ));
+        let render = manager.windows().iter().find(|w| w.id == id).unwrap();
+        assert_eq!(render.title, "New");
+        assert_eq!(
+            render.content,
+            WindowContent::Render {
+                key: "qmodel/class:new".into(),
+                mode: RenderMode::Diagram
+            }
+        );
+
+        assert!(!manager.retarget_render_key_inner(
+            id,
+            "qmodel/class:new".into(),
+            Some("New".into())
+        ));
     }
 }

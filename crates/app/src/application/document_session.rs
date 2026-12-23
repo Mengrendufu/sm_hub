@@ -12,6 +12,7 @@ use crate::application::model_core::{
 use crate::application::model_editing::{
     ElementAction, InspectorEdit, ModelEditKind, ModelEditSpec, ModelEditing,
 };
+use crate::application::model_layout::ModelLayout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutlineKind {
@@ -73,6 +74,36 @@ struct RenderTarget {
     layout_key: String,
 }
 
+#[derive(Clone, Debug, Default)]
+struct NodeKeys {
+    outline_key: Option<String>,
+    render_key: Option<String>,
+}
+
+/// Key translation recorded for a field edit that preserved the node tree
+/// (canonical rewriting may change name/path-derived keys inside one node).
+#[derive(Clone, Debug)]
+pub struct SelectionRemap {
+    revision: u64,
+    old: NodeKeys,
+    new: NodeKeys,
+}
+
+impl SelectionRemap {
+    pub fn remap_key(&self, key: Option<&str>) -> Option<String> {
+        let Some(key) = key else {
+            return None;
+        };
+        if self.old.outline_key.as_deref() == Some(key) {
+            return self.new.outline_key.clone();
+        }
+        if self.old.render_key.as_deref() == Some(key) {
+            return self.new.render_key.clone();
+        }
+        Some(key.to_string())
+    }
+}
+
 /// Single active model document. Owns the working text, parsed model cache,
 /// dirty state, and file monitoring baseline.
 pub struct DocumentSession {
@@ -92,6 +123,7 @@ pub struct DocumentSession {
     render_targets: BTreeMap<String, RenderTarget>,
     undo_history: Vec<String>,
     redo_history: Vec<String>,
+    selection_remap: Option<SelectionRemap>,
 }
 
 impl DocumentSession {
@@ -113,6 +145,7 @@ impl DocumentSession {
             render_targets: BTreeMap::new(),
             undo_history: Vec::new(),
             redo_history: Vec::new(),
+            selection_remap: None,
         }
     }
 
@@ -159,6 +192,12 @@ impl DocumentSession {
     #[allow(dead_code)]
     pub fn render_node(&self, key: &str) -> Option<String> {
         self.rendered.get(key).cloned()
+    }
+
+    pub fn selection_remap(&self) -> Option<&SelectionRemap> {
+        self.selection_remap
+            .as_ref()
+            .filter(|remap| remap.revision == self.revision)
     }
 
     pub fn selection_info(&self, key: &str) -> Option<InspectorInfo> {
@@ -210,15 +249,61 @@ impl DocumentSession {
             .ok_or_else(|| "model is not currently parsed".to_string())?;
         let path = crate::application::model_editing::path_for_node(parsed, node)
             .ok_or_else(|| "selected element path is unavailable".to_string())?;
+        let old_keys = self.selection_keys_for_node(node);
         let spec = ModelEditSpec {
-            path,
+            path: path.clone(),
             target,
             value: value.to_string(),
         };
         let text = ModelEditing::apply(format, &self.text, &spec)
             .map_err(|error| format!("model edit failed: {error}"))?;
-        self.apply_user_text(text);
+        if self.apply_user_text(text) {
+            let new_node = self
+                .parsed
+                .as_ref()
+                .and_then(|parsed| node_at_path(parsed, &path));
+            if let Some(new_node) = new_node {
+                let new_keys = self.selection_keys_for_node(new_node);
+                self.selection_remap = Some(SelectionRemap {
+                    revision: self.revision,
+                    old: old_keys,
+                    new: new_keys,
+                });
+            }
+        }
         Ok(())
+    }
+
+    fn selection_keys_for_node(&self, node: usize) -> NodeKeys {
+        let Some(parsed) = self.parsed.as_ref() else {
+            return NodeKeys::default();
+        };
+        let (outline_key, render_key) = match parsed {
+            ParsedModel::QModel(doc) => (
+                outline_key_for_node(&self.render_targets, node, |n| {
+                    doc.nodes.get(n).and_then(|node| node.parent)
+                }),
+                self.render_targets
+                    .values()
+                    .find(|target| target.node == node)
+                    .map(|target| target.layout_key.clone())
+                    .or_else(|| {
+                        (node < doc.nodes.len())
+                            .then(|| ModelLayout::qmodel_node_key(doc, node))
+                    }),
+            ),
+            ParsedModel::UModel(doc) => (
+                outline_key_for_node(&self.render_targets, node, |n| {
+                    doc.nodes.get(n).and_then(|node| node.parent)
+                }),
+                (node < doc.nodes.len())
+                    .then(|| ModelLayout::umodel_node_key(doc, node)),
+            ),
+        };
+        NodeKeys {
+            outline_key,
+            render_key,
+        }
     }
 
     pub fn add_branch(
@@ -454,24 +539,64 @@ impl DocumentSession {
         }
     }
 
+    fn qmodel_render_subject(
+        &self,
+        doc: &qxml::Doc,
+        key: &str,
+    ) -> Option<(usize, usize, String)> {
+        if let Some(target) = self.render_targets.get(key) {
+            let (class_node, statechart_node) = match (target.class_node, target.statechart_node) {
+                (Some(class_node), Some(statechart_node)) => (class_node, statechart_node),
+                _ => first_statechart_in(doc, doc.root)?,
+            };
+            let selected_key = if target.statechart_node.is_some() {
+                target.layout_key.clone()
+            } else {
+                ModelLayout::qmodel_node_key(doc, statechart_node)
+            };
+            return Some((class_node, statechart_node, selected_key));
+        }
+        let node = qmodel_node_for_key(doc, key)?;
+        let mut statechart = None;
+        let mut cur = Some(node);
+        while let Some(idx) = cur {
+            if doc.nodes[idx].tag == "statechart" {
+                statechart = Some(idx);
+                break;
+            }
+            cur = doc.nodes[idx].parent;
+        }
+        let (class_node, statechart_node) = if let Some(statechart_node) = statechart {
+            let class_node = doc.nodes[statechart_node]
+                .parent
+                .filter(|&parent| doc.nodes[parent].tag == "class")
+                .or_else(|| first_class_in(doc, statechart_node))?;
+            (class_node, statechart_node)
+        } else {
+            first_statechart_in(doc, node).or_else(|| first_statechart_in(doc, doc.root))?
+        };
+        Some((
+            class_node,
+            statechart_node,
+            ModelLayout::qmodel_node_key(doc, statechart_node),
+        ))
+    }
+
     pub fn render_snapshot(&self, key: &str) -> Option<RenderSnapshot> {
         let fallback = self.rendered.get(key).cloned().unwrap_or_default();
         match self.parsed.as_ref() {
             Some(ParsedModel::QModel(doc)) => {
-                let target = self.render_targets.get(key)?;
-                let resolved = match (target.class_node, target.statechart_node) {
-                    (Some(class_node), Some(statechart_node)) => {
-                        Some((class_node, statechart_node))
-                    }
-                    _ => first_statechart_in(doc, doc.root),
-                };
-                match resolved {
-                    Some((class_node, statechart_node)) => {
-                        let selected_key = if target.statechart_node.is_some() {
-                            target.layout_key.clone()
-                        } else {
-                            qmodel_core::layout::node_key(&doc, statechart_node)
-                        };
+                let subject = self
+                    .qmodel_render_subject(doc, key)
+                    .or_else(|| first_statechart_in(doc, doc.root).map(|(class_node, statechart_node)| {
+                        (
+                            class_node,
+                            statechart_node,
+                            ModelLayout::qmodel_node_key(doc, statechart_node),
+                        )
+                    }));
+                match subject {
+                    Some((class_node, statechart_node, selected_key)) => {
                         Some(RenderSnapshot::Statechart {
                             doc: doc.clone(),
                             selected_key,
@@ -517,12 +642,16 @@ impl DocumentSession {
     pub fn render_title(&self, key: &str) -> Option<String> {
         match self.parsed.as_ref() {
             Some(ParsedModel::QModel(doc)) => {
-                let target = self.render_targets.get(key)?;
-                let class_node = target
-                    .class_node
+                let class_node = self
+                    .qmodel_render_subject(doc, key)
+                    .map(|(class_node, _, _)| class_node)
                     .or_else(|| {
-                        enclosing_class(doc, target.node)
-                            .or_else(|| first_class_in(doc, target.node))
+                        self.render_targets.get(key).and_then(|target| {
+                            target.class_node.or_else(|| {
+                                enclosing_class(doc, target.node)
+                                    .or_else(|| first_class_in(doc, target.node))
+                            })
+                        })
                     })
                     .or_else(|| first_class_in(doc, doc.root));
                 class_node
@@ -938,6 +1067,20 @@ fn source_lines(text: &str, start_line: usize, end_line: usize) -> String {
     lines[start..=end].join("\n")
 }
 
+fn node_at_path(parsed: &ParsedModel, path: &[usize]) -> Option<usize> {
+    let mut current = match parsed {
+        ParsedModel::QModel(doc) => doc.root,
+        ParsedModel::UModel(doc) => doc.root,
+    };
+    for &pos in path {
+        current = match parsed {
+            ParsedModel::QModel(doc) => *doc.nodes.get(current)?.children.get(pos)?,
+            ParsedModel::UModel(doc) => *doc.nodes.get(current)?.children.get(pos)?,
+        };
+    }
+    Some(current)
+}
+
 fn node_for_render_key(parsed: &ParsedModel, key: &str) -> Option<usize> {
     match parsed {
         ParsedModel::QModel(doc) => qmodel_node_for_key(doc, key),
@@ -946,7 +1089,7 @@ fn node_for_render_key(parsed: &ParsedModel, key: &str) -> Option<usize> {
 }
 
 fn qmodel_node_for_key(doc: &qxml::Doc, key: &str) -> Option<usize> {
-    (0..doc.nodes.len()).find(|&idx| qmodel_core::layout::node_key(doc, idx) == key)
+    (0..doc.nodes.len()).find(|&idx| ModelLayout::qmodel_node_key(doc, idx) == key)
 }
 
 fn outline_key_for_node(
@@ -1190,7 +1333,18 @@ fn qmodel_outline(
         } else if tag == "file" {
             path.to_string()
         } else if name.is_empty() {
-            idx.to_string()
+            let ordinal = doc.nodes[idx]
+                .parent
+                .and_then(|parent| {
+                    doc.nodes[parent]
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|&child| doc.nodes[child].tag == tag)
+                        .position(|child| child == idx)
+                })
+                .unwrap_or(0);
+            ordinal.to_string()
         } else {
             name.to_string()
         };
@@ -1205,9 +1359,9 @@ fn qmodel_outline(
         };
         let layout_key = match statechart_node {
             Some(sc) if tag == "statechart" || tag == "class" || enclosing.is_none() => {
-                qmodel_core::layout::node_key(doc, sc)
+                ModelLayout::qmodel_node_key(doc, sc)
             }
-            _ => qmodel_core::layout::node_key(doc, idx),
+            _ => ModelLayout::qmodel_node_key(doc, idx),
         };
         let _ = targets.insert(
             key.clone(),
@@ -1295,7 +1449,18 @@ fn umodel_outline(
         let key_part = if !name.is_empty() {
             name.to_string()
         } else {
-            idx.to_string()
+            let ordinal = doc.nodes[idx]
+                .parent
+                .and_then(|parent| {
+                    doc.nodes[parent]
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|&child| doc.nodes[child].tag == tag)
+                        .position(|child| child == idx)
+                })
+                .unwrap_or(0);
+            ordinal.to_string()
         };
         let key = format!("{parent_key}/{tag}:{key_part}");
         let _ = rendered.insert(key.clone(), source_for_umodel_node(&doc.text, node));
@@ -1305,7 +1470,7 @@ fn umodel_outline(
                 node: idx,
                 class_node: None,
                 statechart_node: None,
-                layout_key: umodel_core::node_key(doc, idx),
+                layout_key: ModelLayout::umodel_node_key(doc, idx),
             },
         );
         let children = if matches!(tag, "attribute" | "operation") {
@@ -1614,6 +1779,7 @@ mod tests {
     use super::{DocumentSession, OutlineNode, RenderSnapshot};
     use crate::application::file_monitor::FileStatus;
     use crate::application::model_editing::{ElementAction, ModelEditKind};
+    use crate::application::model_layout::{ModelLayout, QModelRowKind};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -1738,27 +1904,25 @@ mod tests {
         else {
             panic!("class with statechart should render the scoped statechart");
         };
-        let statechart_layout = qmodel_core::layout::layout_statechart(
+        let statechart_layout = ModelLayout::statechart_layout(
             &doc,
             class_node,
             statechart_node,
             &std::collections::HashSet::new(),
-            false,
-            true,
         );
         assert!(
             statechart_layout
                 .rows
                 .iter()
-                .any(|row| { row.kind == qmodel_core::layout::RowKind::State })
+                .any(|row| { row.kind == QModelRowKind::State })
         );
         assert!(statechart_layout.rows.iter().all(|row| {
             !matches!(
                 row.kind,
-                qmodel_core::layout::RowKind::Package
-                    | qmodel_core::layout::RowKind::Class
-                    | qmodel_core::layout::RowKind::Attribute
-                    | qmodel_core::layout::RowKind::Operation
+                QModelRowKind::Package
+                    | QModelRowKind::Class
+                    | QModelRowKind::Attribute
+                    | QModelRowKind::Operation
             )
         }));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -1976,7 +2140,7 @@ mod tests {
                     && qmodel_core::xml::attr(&qdoc, idx, "name") == Some("idle")
             })
             .expect("idle state node");
-        let idle_key = qmodel_core::layout::node_key(&qdoc, idle_node);
+        let idle_key = ModelLayout::qmodel_node_key(&qdoc, idle_node);
         let idle_info = qsession
             .selection_info(&idle_key)
             .expect("render row selection info");
@@ -2015,7 +2179,7 @@ mod tests {
                     && umodel_core::xml::attr(&udoc, idx, "name") == Some("Window")
             })
             .expect("window component node");
-        let window_key = umodel_core::node_key(&udoc, window_node);
+        let window_key = ModelLayout::umodel_node_key(&udoc, window_node);
         let window_info = usession
             .selection_info(&window_key)
             .expect("umodel render row selection info");
@@ -2097,6 +2261,115 @@ mod tests {
                 .all(|diagnostic| diagnostic.severity
                     != crate::application::model_core::DiagnosticSeverity::Error)
         );
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn inspector_rename_remaps_selection_keys_without_clearing_selection() {
+        let path = temp_path("qmodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<attribute name="mode" type="u8"/>
+</class>
+</package>
+</model>
+"#;
+        fs::write(&path, original).unwrap();
+        let mut session = open_session(&path);
+        let outline = session.outline();
+        let class_node = &outline[0].children[0].children[0];
+        let old_outline_key = class_node.children[0].key.clone();
+        let old_render_key = ModelLayout::qmodel_node_key(
+            match session.parsed.as_ref().unwrap() {
+                crate::application::model_core::ParsedModel::QModel(doc) => doc,
+                _ => unreachable!(),
+            },
+            session.selection_node(&old_outline_key).unwrap(),
+        );
+
+        session
+            .apply_selection_edit_inner(
+                &old_outline_key,
+                ModelEditKind::Attribute("name"),
+                "renamed",
+            )
+            .unwrap();
+        let remap = session.selection_remap().expect("selection remap");
+        let new_outline_key = session.outline()[0].children[0].children[0].children[0]
+            .key
+            .clone();
+        assert_eq!(
+            remap.remap_key(Some(&old_outline_key)),
+            Some(new_outline_key.clone())
+        );
+        assert_eq!(
+            remap.remap_key(Some(&old_render_key)),
+            Some("package:Demo/class:Flow/attribute:renamed".to_string())
+        );
+        assert!(session.selection_info(&new_outline_key).is_some());
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn operation_code_edit_keeps_render_window_key_resolvable() {
+        let path = temp_path("qmodel");
+        let original = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<operation name="run" type="void"/>
+<statechart evt="FlowEvt">
+<initial target="idle"/>
+<state name="idle"/>
+</statechart>
+</class>
+</package>
+</model>
+"#;
+        fs::write(&path, original).unwrap();
+        let mut session = open_session(&path);
+        let outline = session.outline();
+        let class_node = &outline[0].children[0].children[0];
+        let operation_key = class_node
+            .children
+            .iter()
+            .find(|node| node.kind == crate::application::document_session::OutlineKind::Operation)
+            .unwrap()
+            .key
+            .clone();
+        let statechart_key = class_node
+            .children
+            .iter()
+            .find(|node| node.kind == crate::application::document_session::OutlineKind::Statechart)
+            .unwrap()
+            .key
+            .clone();
+        let render_key = match session.render_snapshot(&statechart_key).unwrap() {
+            super::RenderSnapshot::Statechart { selected_key, .. } => selected_key,
+            _ => panic!("statechart snapshot expected"),
+        };
+
+        session
+            .apply_selection_edit_inner(
+                &operation_key,
+                ModelEditKind::Block("code"),
+                "return 1;",
+            )
+            .unwrap();
+
+        let outline = session.outline();
+        let statechart_after = outline[0].children[0].children[0]
+            .children
+            .iter()
+            .find(|node| node.kind == crate::application::document_session::OutlineKind::Statechart)
+            .unwrap();
+        assert_eq!(statechart_after.key, statechart_key);
+        assert!(session.render_snapshot(&statechart_key).is_some());
+        assert!(session.render_snapshot(&render_key).is_some());
 
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -2208,7 +2481,7 @@ mod tests {
         let dependency_node = (0..doc.nodes.len())
             .find(|&idx| doc.nodes[idx].tag == "dependency")
             .unwrap();
-        let dependency_key = umodel_core::node_key(&doc, dependency_node);
+        let dependency_key = ModelLayout::umodel_node_key(&doc, dependency_node);
         let dependency_info = session.selection_info(&dependency_key).unwrap();
         assert!(
             dependency_info

@@ -6,6 +6,7 @@ use gpui_kit::*;
 
 use crate::application::document_session::{DocumentSession, InspectorInfo};
 use crate::application::model_editing::{InspectorEdit, InspectorEditControl, ModelEditKind};
+use crate::ui::SelectionState;
 
 enum EditorControl {
     Single(Entity<InputState>),
@@ -61,49 +62,38 @@ struct FieldEditor {
 /// fields provided by the backend model-editing layer.
 pub struct InspectorPane {
     session: Entity<DocumentSession>,
-    selected: Option<String>,
+    selection: Entity<SelectionState>,
     editors: Vec<FieldEditor>,
     editor_selection: Option<String>,
     editor_revision: u64,
     field_error: Option<(ModelEditKind, String)>,
     _observe: Subscription,
+    _observe_selection: Subscription,
 }
 
 impl InspectorPane {
-    pub fn new(session: Entity<DocumentSession>, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&session, |this, session, cx| {
-            let stale = this
-                .selected
-                .as_ref()
-                .is_some_and(|key| session.read(cx).selection_info(key).is_none());
-            if stale {
-                this.selected = None;
-                this.editors.clear();
-                this.editor_selection = None;
-                this.field_error = None;
-            }
+    pub fn new(
+        session: Entity<DocumentSession>,
+        selection: Entity<SelectionState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let observe = cx.observe(&session, |_, _, cx| cx.notify());
+        let observe_selection = cx.observe(&selection, |this, _selection, cx| {
+            this.editors.clear();
+            this.editor_selection = None;
+            this.field_error = None;
             cx.notify();
         });
         Self {
             session,
-            selected: None,
+            selection,
             editors: Vec::new(),
             editor_selection: None,
             editor_revision: 0,
             field_error: None,
             _observe: observe,
+            _observe_selection: observe_selection,
         }
-    }
-
-    pub fn set_selected(&mut self, key: Option<String>, cx: &mut Context<Self>) {
-        if self.selected == key {
-            return;
-        }
-        self.selected = key;
-        self.editors.clear();
-        self.editor_selection = None;
-        self.field_error = None;
-        cx.notify();
     }
 
     fn commit_field(
@@ -148,10 +138,12 @@ impl InspectorPane {
                     &state,
                     window,
                     move |this, _state, event: &SelectEvent<SearchableVec<String>>, _window, cx| {
-                        if let SelectEvent::Confirm(Some(value)) = event
-                            && this.selected.as_deref() == Some(selection_key.as_str())
-                        {
-                            this.commit_field(&selection_key, target, value.clone(), cx);
+                        if let SelectEvent::Confirm(Some(value)) = event {
+                            let current =
+                                this.selection.read(cx).key() == Some(selection_key.as_str());
+                            if current {
+                                this.commit_field(&selection_key, target, value.clone(), cx);
+                            }
                         }
                     },
                 );
@@ -182,7 +174,10 @@ impl InspectorPane {
                             InputEvent::PressEnter { secondary, .. } => *secondary,
                             _ => false,
                         };
-                        if !commit || this.selected.as_deref() != Some(selection_key.as_str()) {
+                        if !commit {
+                            return;
+                        }
+                        if this.selection.read(cx).key() != Some(selection_key.as_str()) {
                             return;
                         }
                         let value = state.read(cx).value().to_string();
@@ -206,7 +201,10 @@ impl InspectorPane {
                     move |this, state, event: &InputEvent, _window, cx| {
                         let commit =
                             matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur);
-                        if !commit || this.selected.as_deref() != Some(selection_key.as_str()) {
+                        if !commit {
+                            return;
+                        }
+                        if this.selection.read(cx).key() != Some(selection_key.as_str()) {
                             return;
                         }
                         let value = state.read(cx).value().to_string();
@@ -228,7 +226,7 @@ impl InspectorPane {
     /// document save. This is needed when Ctrl-S is pressed while a field
     /// still owns keyboard focus and has not emitted Enter or Blur yet.
     pub fn commit_pending(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(key) = self.selected.clone() else {
+        let Some(key) = self.selection.read(cx).key().map(str::to_string) else {
             return Ok(());
         };
         let Some(info) = self.session.read(cx).selection_info(&key) else {
@@ -268,7 +266,7 @@ impl InspectorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selection = self.selected.clone();
+        let selection = self.selection.read(cx).key().map(str::to_string);
         let Some(info) = info else {
             self.editors.clear();
             self.editor_selection = None;
@@ -339,7 +337,7 @@ fn display_kind(kind: &str) -> &str {
     }
 }
 
-fn inspector_identity(info: &InspectorInfo) -> (String, String) {
+fn inspector_identity(info: &InspectorInfo) -> String {
     let kind = info
         .fields
         .iter()
@@ -352,22 +350,7 @@ fn inspector_identity(info: &InspectorInfo) -> (String, String) {
                 .unwrap_or("element")
                 .to_string()
         });
-    let raw_name = if let Some((_, name)) = info.fields.iter().find(|(label, _)| label == "Name") {
-        name.clone()
-    } else if let Some(name) = info.title.strip_prefix(&format!("{kind} ")) {
-        name.to_string()
-    } else if kind == "statechart" && info.title == "SM (statechart)" {
-        "SM".to_string()
-    } else {
-        info.title.clone()
-    };
-    let shown_kind = display_kind(&kind);
-    let name = if raw_name == kind || raw_name == shown_kind {
-        String::new()
-    } else {
-        raw_name
-    };
-    (shown_kind.to_string(), name)
+    display_kind(&kind).to_string()
 }
 
 fn render_section_title(label: &'static str, theme: &gpui_kit::component::Theme) -> Div {
@@ -388,19 +371,19 @@ fn render_section_title(label: &'static str, theme: &gpui_kit::component::Theme)
 
 fn multiline_rows(label: &str) -> usize {
     match label {
-        "Code" => 8,
-        "Doc" | "Note" => 5,
-        "Action" | "Guard" | "Prologue" | "Entry" | "Exit" => 4,
-        _ => 5,
+        "Code" => 10,
+        "Doc" | "Note" => 6,
+        "Action" | "Guard" | "Prologue" | "Entry" | "Exit" => 5,
+        _ => 6,
     }
 }
 
 fn editor_height(label: &str) -> f32 {
     match label {
-        "Code" => 152.0,
-        "Doc" | "Note" => 104.0,
-        "Action" | "Guard" | "Prologue" | "Entry" | "Exit" => 88.0,
-        _ => 104.0,
+        "Code" => 184.0,
+        "Doc" | "Note" => 132.0,
+        "Action" | "Guard" | "Prologue" | "Entry" | "Exit" => 112.0,
+        _ => 132.0,
     }
 }
 
@@ -408,6 +391,7 @@ fn render_editor_control(editor: &FieldEditor, theme: &gpui_kit::component::Them
     match &editor.control {
         EditorControl::Single(state) => Input::new(state)
             .w_full()
+            .h(px(32.0))
             .with_size(Size::Small)
             .bg(theme.muted)
             .border_color(theme.accent)
@@ -547,7 +531,7 @@ fn render_info(
     dirty: bool,
     theme: &gpui_kit::component::Theme,
 ) -> Div {
-    let (kind, name) = inspector_identity(info);
+    let kind = inspector_identity(info);
     let mut content = v_flex().w_full().gap_3().child(
         h_flex()
             .w_full()
@@ -568,18 +552,6 @@ fn render_info(
                     .text_color(theme.muted_foreground)
                     .child(kind.to_ascii_uppercase()),
             )
-            .when(!name.is_empty(), |this| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(name),
-                )
-            })
             .when(dirty, |this| {
                 this.child(
                     div()
@@ -636,8 +608,8 @@ impl Render for InspectorPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let revision = self.session.read(cx).revision();
         let has_document = self.session.read(cx).has_document();
-        let info = self
-            .selected
+        let selected = self.selection.read(cx).key().map(str::to_string);
+        let info = selected
             .as_deref()
             .and_then(|key| self.session.read(cx).selection_info(key));
         let dirty = self.session.read(cx).dirty();
@@ -697,7 +669,7 @@ mod tests {
     use crate::application::document_session::InspectorInfo;
 
     #[test]
-    fn inspector_identity_splits_kind_and_name() {
+    fn inspector_identity_uses_kind_label() {
         let info = InspectorInfo {
             title: "operation run".into(),
             fields: vec![
@@ -706,17 +678,14 @@ mod tests {
             ],
             edits: Vec::new(),
         };
-        assert_eq!(
-            inspector_identity(&info),
-            ("operation".into(), "run".into())
-        );
+        assert_eq!(inspector_identity(&info), "operation");
 
         let sm = InspectorInfo {
             title: "SM (statechart)".into(),
             fields: vec![("Kind".into(), "statechart".into())],
             edits: Vec::new(),
         };
-        assert_eq!(inspector_identity(&sm).1, "SM");
+        assert_eq!(inspector_identity(&sm), "statechart");
     }
 
     #[test]

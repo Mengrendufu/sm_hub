@@ -29,7 +29,16 @@ pub enum ElementAction {
     AddPackage,
     AddDirectory,
     AddFile,
+    AddClass,
+    AddAttribute,
+    AddOperation,
+    AddStatechart,
+    AddState,
+    AddTransition,
     AddPeerState,
+    AddSubsystem,
+    AddComponent,
+    AddInterface,
     Delete,
 }
 
@@ -148,8 +157,7 @@ fn u_path_for_node(doc: &uxml::Doc, node: usize) -> Option<Vec<usize>> {
     Some(path)
 }
 
-/// Editable Inspector fields for the selected node. Fields intentionally exclude
-/// display names and reference attributes for the first editing slice.
+/// Editable Inspector fields for the selected node.
 pub fn editable_fields(parsed: &ParsedModel, node: usize) -> Vec<InspectorEdit> {
     match parsed {
         ParsedModel::QModel(doc) => qmodel_editable_fields(doc, node),
@@ -353,15 +361,16 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
         return Vec::new();
     };
     match n.tag.as_str() {
-        "package" | "class" | "statechart" => {
-            let mut edits = Vec::new();
-            if n.tag == "statechart" {
-                edits.push(qmodel_attr(doc, node, "evt", "Event type"));
-            }
-            edits.push(qmodel_block(doc, node, "doc", "Doc"));
-            edits
-        }
+        "package" | "class" => vec![
+            qmodel_attr(doc, node, "name", "Name"),
+            qmodel_block(doc, node, "doc", "Doc"),
+        ],
+        "statechart" => vec![
+            qmodel_attr(doc, node, "evt", "Event type"),
+            qmodel_block(doc, node, "doc", "Doc"),
+        ],
         "attribute" => vec![
+            qmodel_attr(doc, node, "name", "Name"),
             qmodel_attr(doc, node, "type", "Type"),
             qmodel_attr(doc, node, "visibility", "Visibility"),
             qmodel_attr(doc, node, "modifiers", "Modifiers"),
@@ -396,6 +405,7 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
                 )
             };
             vec![
+                qmodel_attr(doc, node, "name", "Name"),
                 qmodel_select(
                     "Super",
                     ModelEditKind::Attribute("super"),
@@ -456,6 +466,7 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
             }
             edits
         }
+        "file" => vec![qmodel_attr(doc, node, "path", "Path")],
         _ => Vec::new(),
     }
 }
@@ -485,12 +496,17 @@ fn umodel_editable_fields(doc: &uxml::Doc, node: usize) -> Vec<InspectorEdit> {
         return Vec::new();
     };
     match n.tag.as_str() {
-        "package" | "subsystem" | "component" => vec![umodel_block(doc, node, "note", "Note")],
+        "package" | "subsystem" | "component" => vec![
+            umodel_attr(doc, node, "name", "Name"),
+            umodel_block(doc, node, "note", "Note"),
+        ],
         "interface" => vec![
+            umodel_attr(doc, node, "name", "Name"),
             umodel_attr(doc, node, "role", "Role"),
             umodel_block(doc, node, "note", "Note"),
         ],
         "attribute" | "operation" => vec![
+            umodel_attr(doc, node, "name", "Name"),
             umodel_attr(doc, node, "type", "Type"),
             umodel_block(doc, node, "note", "Note"),
         ],
@@ -513,6 +529,7 @@ fn static_attr_name(name: &str) -> &'static str {
         "role" => "role",
         "label" => "label",
         "super" => "super",
+        "path" => "path",
         _ => "",
     }
 }
@@ -553,7 +570,7 @@ impl ModelEditing {
     ) -> Result<String, ModelEditError> {
         match format {
             ModelFormat::QModel => apply_qmodel_action(text, target_path, action),
-            ModelFormat::UModel => Err(edit_error("structural qmodel action on umodel")),
+            ModelFormat::UModel => apply_umodel_action(text, target_path, action),
         }
     }
 
@@ -676,12 +693,18 @@ fn apply_qmodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
     let node = q_node_at_path(&doc, &spec.path)?;
     match spec.target {
         ModelEditKind::Attribute(name) => {
-            let value = if name == "super" && spec.value.trim() == "(top-level)" {
-                ""
+            if name == "path" && doc.nodes[node].tag == "file" {
+                if !rename_qmodel_file_path_doc(&mut doc, node, &spec.value)? {
+                    return Ok(text.to_string());
+                }
             } else {
-                spec.value.as_str()
-            };
-            set_attribute(&mut doc.nodes[node].attrs, name, value)?;
+                let value = if name == "super" && spec.value.trim() == "(top-level)" {
+                    ""
+                } else {
+                    spec.value.as_str()
+                };
+                set_attribute(&mut doc.nodes[node].attrs, name, value)?;
+            }
         }
         ModelEditKind::Params => {
             if doc.nodes[node].tag != "operation" {
@@ -935,6 +958,29 @@ fn new_q_node(
     }
 }
 
+fn new_u_node(
+    tag: &str,
+    attrs: Vec<(String, String)>,
+    parent: Option<usize>,
+    self_closed: bool,
+) -> uxml::Node {
+    uxml::Node {
+        tag: tag.to_string(),
+        attrs,
+        children: Vec::new(),
+        parent,
+        lines: None,
+        line: 0,
+        tag_end_line: 0,
+        end_line: 0,
+        self_closed,
+        plain_text: false,
+        cdata_count: 0,
+        cdata_line: 0,
+        cdata_end_line: 0,
+    }
+}
+
 fn parse_params(value: &str) -> Result<Vec<(String, String)>, ModelEditError> {
     let value = normalize_attribute_value(value);
     if value.is_empty() {
@@ -971,6 +1017,29 @@ fn unique_q_child_name(doc: &qxml::Doc, parent: usize, tag: &str, base: &str) ->
     let used: Vec<&str> = qxml::kids(doc, parent, tag)
         .into_iter()
         .filter_map(|child| qxml::attr(doc, child, "name"))
+        .collect();
+    if !used.contains(&base) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}{n}");
+        if !used.contains(&candidate.as_str()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn unique_u_child_name(
+    doc: &uxml::Doc,
+    parent: usize,
+    tag: &str,
+    base: &str,
+) -> String {
+    let used: Vec<&str> = uxml::kids(doc, parent, tag)
+        .into_iter()
+        .filter_map(|child| uxml::attr(doc, child, "name"))
         .collect();
     if !used.contains(&base) {
         return base.to_string();
@@ -1044,6 +1113,30 @@ fn validate_q_file_path(raw: &str) -> Result<String, ModelEditError> {
     Ok(path)
 }
 
+fn rename_qmodel_file_path_doc(
+    doc: &mut qxml::Doc,
+    target: usize,
+    new_path: &str,
+) -> Result<bool, ModelEditError> {
+    if doc.nodes[target].tag != "file" {
+        return Err(edit_error("rename requires a file or directory marker"));
+    }
+    let new_path = validate_q_file_path(new_path)?;
+    if qxml::attr(doc, target, "path") == Some(new_path.as_str()) {
+        return Ok(false);
+    }
+    let duplicate = (0..doc.nodes.len()).any(|idx| {
+        idx != target
+            && doc.nodes[idx].tag == "file"
+            && qxml::attr(doc, idx, "path") == Some(new_path.as_str())
+    });
+    if duplicate {
+        return Err(edit_error(format!("exists: {new_path}")));
+    }
+    set_attribute(&mut doc.nodes[target].attrs, "path", &new_path)?;
+    Ok(true)
+}
+
 fn rename_qmodel_file_path(
     text: &str,
     target_path: &[usize],
@@ -1051,22 +1144,9 @@ fn rename_qmodel_file_path(
 ) -> Result<String, ModelEditError> {
     let mut doc = qxml::parse(text).map_err(|error| edit_error(error.to_string()))?;
     let target = q_node_at_path(&doc, target_path)?;
-    if doc.nodes[target].tag != "file" {
-        return Err(edit_error("rename requires a file or directory marker"));
-    }
-    let new_path = validate_q_file_path(new_path)?;
-    if qxml::attr(&doc, target, "path") == Some(new_path.as_str()) {
+    if !rename_qmodel_file_path_doc(&mut doc, target, new_path)? {
         return Ok(text.to_string());
     }
-    let duplicate = (0..doc.nodes.len()).any(|idx| {
-        idx != target
-            && doc.nodes[idx].tag == "file"
-            && qxml::attr(&doc, idx, "path") == Some(new_path.as_str())
-    });
-    if duplicate {
-        return Err(edit_error(format!("exists: {new_path}")));
-    }
-    set_attribute(&mut doc.nodes[target].attrs, "path", &new_path)?;
     Ok(qxml::write(&doc))
 }
 
@@ -1276,6 +1356,169 @@ fn apply_qmodel_action(
             ));
             doc.nodes[target].children.push(child);
         }
+        ElementAction::AddClass => {
+            if target_tag != "package" {
+                return Err(edit_error("class can only be added under package"));
+            }
+            let name = unique_q_child_name(&doc, target, "class", "NewClass");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_q_node(
+                "class",
+                vec![("name".to_string(), name)],
+                Some(target),
+                None,
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddAttribute => {
+            if !matches!(target_tag.as_str(), "package" | "class") {
+                return Err(edit_error(
+                    "attribute can only be added under package or class",
+                ));
+            }
+            let name = unique_q_child_name(&doc, target, "attribute", "NewAttribute");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_q_node(
+                "attribute",
+                vec![
+                    ("name".to_string(), name),
+                    ("type".to_string(), "uint8_t".to_string()),
+                ],
+                Some(target),
+                None,
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddOperation => {
+            if !matches!(target_tag.as_str(), "package" | "class") {
+                return Err(edit_error(
+                    "operation can only be added under package or class",
+                ));
+            }
+            let name = unique_q_child_name(&doc, target, "operation", "NewOperation");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_q_node(
+                "operation",
+                vec![
+                    ("name".to_string(), name),
+                    ("type".to_string(), "void".to_string()),
+                ],
+                Some(target),
+                None,
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddStatechart => {
+            if target_tag != "class" {
+                return Err(edit_error("statechart can only be added under class"));
+            }
+            if !qxml::kids(&doc, target, "statechart").is_empty() {
+                return Err(edit_error("class already has a statechart"));
+            }
+            let state_name = unique_q_state_name(&doc, "NewState");
+            let statechart = doc.nodes.len();
+            doc.nodes.push(new_q_node(
+                "statechart",
+                vec![("evt".to_string(), "NewEvent".to_string())],
+                Some(target),
+                None,
+                false,
+            ));
+            let initial = doc.nodes.len();
+            doc.nodes.push(new_q_node(
+                "initial",
+                vec![("target".to_string(), state_name.clone())],
+                Some(statechart),
+                None,
+                true,
+            ));
+            let state = doc.nodes.len();
+            doc.nodes.push(new_q_node(
+                "state",
+                vec![("name".to_string(), state_name)],
+                Some(statechart),
+                None,
+                true,
+            ));
+            doc.nodes[statechart].children = vec![initial, state];
+            doc.nodes[target].children.push(statechart);
+        }
+        ElementAction::AddState => {
+            if target_tag != "state" {
+                return Err(edit_error("state can only be added under a state"));
+            }
+            let target_name = qxml::attr(&doc, target, "name")
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| edit_error("target state has no name"))?
+                .to_string();
+            let parent = doc.nodes[target]
+                .parent
+                .ok_or_else(|| edit_error("state has no parent statechart"))?;
+            if doc.nodes[parent].tag != "statechart" {
+                return Err(edit_error("state parent must be a statechart"));
+            }
+            let name = unique_q_state_name(&doc, "NewState");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_q_node(
+                "state",
+                vec![
+                    ("name".to_string(), name),
+                    ("super".to_string(), target_name),
+                ],
+                Some(parent),
+                None,
+                true,
+            ));
+            let target_pos = doc.nodes[parent]
+                .children
+                .iter()
+                .position(|&c| c == target)
+                .ok_or_else(|| edit_error("state has no position in statechart"))?;
+            doc.nodes[parent].children.insert(target_pos + 1, child);
+        }
+        ElementAction::AddTransition => {
+            if target_tag != "state" {
+                return Err(edit_error("transition can only be added under a state"));
+            }
+            let mut used: HashSet<String> = HashSet::new();
+            for tran in qxml::kids(&doc, target, "tran") {
+                if let Some(trig) = qxml::attr(&doc, tran, "trig") {
+                    for sig in qxml::trig_list(trig) {
+                        let sig = sig.trim();
+                        if !sig.is_empty() {
+                            used.insert(sig.to_string());
+                        }
+                    }
+                }
+            }
+            let mut trig = "NewEvent".to_string();
+            let mut n = 2usize;
+            while used.contains(&trig) {
+                trig = format!("NewEvent{n}");
+                n += 1;
+            }
+            let child = doc.nodes.len();
+            doc.nodes.push(new_q_node(
+                "tran",
+                vec![("trig".to_string(), trig)],
+                Some(target),
+                None,
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddSubsystem => {
+            return Err(edit_error("subsystem can only be added to umodel"));
+        }
+        ElementAction::AddComponent => {
+            return Err(edit_error("component can only be added to umodel"));
+        }
+        ElementAction::AddInterface => {
+            return Err(edit_error("interface can only be added to umodel"));
+        }
         ElementAction::Delete => {
             if target_tag == "model" {
                 return Err(edit_error("cannot delete model root"));
@@ -1324,6 +1567,148 @@ fn apply_qmodel_action(
         }
     }
     Ok(qxml::write(&doc))
+}
+
+fn apply_umodel_action(
+    text: &str,
+    target_path: &[usize],
+    action: ElementAction,
+) -> Result<String, ModelEditError> {
+    let mut doc = uxml::parse(text).map_err(|error| edit_error(error.to_string()))?;
+    let target = u_node_at_path(&doc, target_path)?;
+    let target_tag = doc.nodes[target].tag.clone();
+    match action {
+        ElementAction::AddPackage => {
+            if target_tag != "package" {
+                return Err(edit_error("package can only be added under package"));
+            }
+            let name = unique_u_child_name(&doc, target, "package", "NewPackage");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_u_node(
+                "package",
+                vec![("name".to_string(), name)],
+                Some(target),
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddSubsystem => {
+            if !matches!(target_tag.as_str(), "package" | "subsystem") {
+                return Err(edit_error(
+                    "subsystem can only be added under package or subsystem",
+                ));
+            }
+            let name = unique_u_child_name(&doc, target, "subsystem", "NewSubsystem");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_u_node(
+                "subsystem",
+                vec![("name".to_string(), name)],
+                Some(target),
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddComponent => {
+            if !matches!(target_tag.as_str(), "package" | "subsystem" | "component") {
+                return Err(edit_error(
+                    "component can only be added under package, subsystem, or component",
+                ));
+            }
+            let name = unique_u_child_name(&doc, target, "component", "NewComponent");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_u_node(
+                "component",
+                vec![("name".to_string(), name)],
+                Some(target),
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddInterface => {
+            if !matches!(target_tag.as_str(), "package" | "subsystem" | "component") {
+                return Err(edit_error(
+                    "interface can only be added under package, subsystem, or component",
+                ));
+            }
+            let name = unique_u_child_name(&doc, target, "interface", "NewInterface");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_u_node(
+                "interface",
+                vec![
+                    ("name".to_string(), name),
+                    ("role".to_string(), "provides".to_string()),
+                ],
+                Some(target),
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddAttribute => {
+            if target_tag != "interface" {
+                return Err(edit_error("attribute can only be added under interface"));
+            }
+            let name = unique_u_child_name(&doc, target, "attribute", "NewAttribute");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_u_node(
+                "attribute",
+                vec![
+                    ("name".to_string(), name),
+                    ("type".to_string(), "u32".to_string()),
+                ],
+                Some(target),
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddOperation => {
+            if target_tag != "interface" {
+                return Err(edit_error("operation can only be added under interface"));
+            }
+            let name = unique_u_child_name(&doc, target, "operation", "NewOperation");
+            let child = doc.nodes.len();
+            doc.nodes.push(new_u_node(
+                "operation",
+                vec![
+                    ("name".to_string(), name),
+                    ("type".to_string(), "void".to_string()),
+                ],
+                Some(target),
+                true,
+            ));
+            doc.nodes[target].children.push(child);
+        }
+        ElementAction::Delete => {
+            if target == doc.root || target_tag == "umodel" {
+                return Err(edit_error("cannot delete umodel root"));
+            }
+            let parent = doc.nodes[target]
+                .parent
+                .ok_or_else(|| edit_error("target has no parent"))?;
+            doc.nodes[parent].children.retain(|&child| child != target);
+        }
+        ElementAction::AddDirectory => {
+            return Err(edit_error("directory can only be added to qmodel"));
+        }
+        ElementAction::AddFile => {
+            return Err(edit_error("file can only be added to qmodel"));
+        }
+        ElementAction::AddClass => {
+            return Err(edit_error("class can only be added to qmodel"));
+        }
+        ElementAction::AddStatechart => {
+            return Err(edit_error("statechart can only be added to qmodel"));
+        }
+        ElementAction::AddState => {
+            return Err(edit_error("state can only be added to qmodel"));
+        }
+        ElementAction::AddTransition => {
+            return Err(edit_error("transition can only be added to qmodel"));
+        }
+        ElementAction::AddPeerState => {
+            return Err(edit_error("peer state can only be added to qmodel"));
+        }
+    }
+    Ok(uxml::write(&doc))
 }
 
 fn add_qmodel_branch(
@@ -1469,6 +1854,15 @@ mod tests {
                 doc.nodes[i].tag == tag && umodel_core::xml::attr(doc, i, "name") == Some(name)
             })
             .unwrap()
+    }
+
+    fn assert_valid_model(format: ModelFormat, text: &str) {
+        assert!(ModelCore::parse(format, text).is_ok(), "parse failed:\n{text}");
+        let errors: Vec<_> = ModelCore::validate(format, text)
+            .into_iter()
+            .filter(|d| d.severity == crate::application::model_core::DiagnosticSeverity::Error)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}\n{text}");
     }
 
     #[test]
@@ -2478,6 +2872,521 @@ mod tests {
         )
         .unwrap();
         assert!(!out.contains("<statechart"));
+    }
+
+    #[test]
+    fn qmodel_add_class_members_statechart_substate_and_transition() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow"/>
+</package>
+</model>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::QModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let package = named_node_q(&doc, "package", "Demo");
+        let package_path = path_for_node(&parsed, package).unwrap();
+        let class = named_node_q(&doc, "class", "Flow");
+        let class_path = path_for_node(&parsed, class).unwrap();
+
+        let with_class = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            text,
+            &package_path,
+            ElementAction::AddClass,
+        )
+        .unwrap();
+        assert!(with_class.contains("<class name=\"NewClass\"/>"));
+        assert_valid_model(ModelFormat::QModel, &with_class);
+
+        let package_attr = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            text,
+            &package_path,
+            ElementAction::AddAttribute,
+        )
+        .unwrap();
+        assert!(package_attr.contains("<attribute name=\"NewAttribute\" type=\"uint8_t\"/>"));
+        assert_valid_model(ModelFormat::QModel, &package_attr);
+
+        let package_op = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            text,
+            &package_path,
+            ElementAction::AddOperation,
+        )
+        .unwrap();
+        assert!(package_op.contains("<operation name=\"NewOperation\" type=\"void\"/>"));
+        assert_valid_model(ModelFormat::QModel, &package_op);
+
+        let with_attr = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            &with_class,
+            &class_path,
+            ElementAction::AddAttribute,
+        )
+        .unwrap();
+        assert!(with_attr.contains("<attribute name=\"NewAttribute\" type=\"uint8_t\"/>"));
+        assert_valid_model(ModelFormat::QModel, &with_attr);
+
+        let with_op = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            &with_attr,
+            &class_path,
+            ElementAction::AddOperation,
+        )
+        .unwrap();
+        assert!(with_op.contains("<operation name=\"NewOperation\" type=\"void\"/>"));
+        assert_valid_model(ModelFormat::QModel, &with_op);
+
+        let with_sc = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            &with_op,
+            &class_path,
+            ElementAction::AddStatechart,
+        )
+        .unwrap();
+        assert!(with_sc.contains("<statechart evt=\"NewEvent\">"));
+        assert!(with_sc.contains("<initial target=\"NewState\"/>"));
+        assert!(with_sc.contains("<state name=\"NewState\"/>"));
+        assert_valid_model(ModelFormat::QModel, &with_sc);
+
+        let parsed_sc = ModelCore::parse(ModelFormat::QModel, &with_sc).unwrap();
+        let doc_sc = match &parsed_sc {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let flow_sc = named_node_q(doc_sc, "class", "Flow");
+        let flow_sc_path = path_for_node(&parsed_sc, flow_sc).unwrap();
+        let statechart = named_node_q_tag(doc_sc, "statechart");
+        assert_eq!(qmodel_core::xml::kids(doc_sc, statechart, "initial").len(), 1);
+        assert_eq!(qmodel_core::xml::kids(doc_sc, statechart, "state").len(), 1);
+        let state = named_node_q(doc_sc, "state", "NewState");
+        let state_path = path_for_node(&parsed_sc, state).unwrap();
+
+        let duplicate_sc = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            &with_sc,
+            &flow_sc_path,
+            ElementAction::AddStatechart,
+        )
+        .unwrap_err();
+        assert!(
+            duplicate_sc.message.contains("already has a statechart"),
+            "{duplicate_sc}"
+        );
+
+        let with_substate = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            &with_sc,
+            &state_path,
+            ElementAction::AddState,
+        )
+        .unwrap();
+        assert!(with_substate.contains("<state name=\"NewState2\" super=\"NewState\"/>"));
+        assert_valid_model(ModelFormat::QModel, &with_substate);
+
+        let with_tran = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            &with_substate,
+            &state_path,
+            ElementAction::AddTransition,
+        )
+        .unwrap();
+        assert!(with_tran.contains("<tran trig=\"NewEvent\"/>"));
+        assert_valid_model(ModelFormat::QModel, &with_tran);
+
+        let with_tran2 = ModelEditing::apply_action(
+            ModelFormat::QModel,
+            &with_tran,
+            &state_path,
+            ElementAction::AddTransition,
+        )
+        .unwrap();
+        assert!(with_tran2.contains("<tran trig=\"NewEvent2\"/>"));
+        assert_valid_model(ModelFormat::QModel, &with_tran2);
+
+        let parsed_sub = ModelCore::parse(ModelFormat::QModel, &with_substate).unwrap();
+        let doc_sub = match &parsed_sub {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let statechart_sub = named_node_q_tag(doc_sub, "statechart");
+        let state_names: Vec<_> = qmodel_core::xml::kids(doc_sub, statechart_sub, "state")
+            .into_iter()
+            .filter_map(|s| qmodel_core::xml::attr(doc_sub, s, "name"))
+            .collect();
+        assert_eq!(state_names, vec!["NewState", "NewState2"]);
+
+        for action in [
+            ElementAction::AddSubsystem,
+            ElementAction::AddComponent,
+            ElementAction::AddInterface,
+        ] {
+            let error = ModelEditing::apply_action(
+                ModelFormat::QModel,
+                text,
+                &package_path,
+                action,
+            )
+            .unwrap_err();
+            assert!(error.message.contains("umodel"), "{error}");
+        }
+    }
+
+    #[test]
+    fn umodel_add_actions_and_delete_produce_valid_models() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <interface name="IContract" role="provides"/>
+        <component name="Window"/>
+    </package>
+    <dependency from="App::Window" to="App::IContract" label="lends"/>
+</umodel>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let package = named_node_u(&doc, "package", "App");
+        let package_path = path_for_node(&parsed, package).unwrap();
+        let interface = named_node_u(&doc, "interface", "IContract");
+        let interface_path = path_for_node(&parsed, interface).unwrap();
+        let component = named_node_u(&doc, "component", "Window");
+        let component_path = path_for_node(&parsed, component).unwrap();
+        let dependency = (0..doc.nodes.len())
+            .find(|&i| doc.nodes[i].tag == "dependency")
+            .unwrap();
+        let dependency_path = path_for_node(&parsed, dependency).unwrap();
+
+        let with_pkg = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            text,
+            &package_path,
+            ElementAction::AddPackage,
+        )
+        .unwrap();
+        assert!(with_pkg.contains("<package name=\"NewPackage\"/>"));
+        assert_valid_model(ModelFormat::UModel, &with_pkg);
+
+        let with_sub = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            &with_pkg,
+            &package_path,
+            ElementAction::AddSubsystem,
+        )
+        .unwrap();
+        assert!(with_sub.contains("<subsystem name=\"NewSubsystem\"/>"));
+        assert_valid_model(ModelFormat::UModel, &with_sub);
+
+        let with_comp = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            &with_sub,
+            &package_path,
+            ElementAction::AddComponent,
+        )
+        .unwrap();
+        assert!(with_comp.contains("<component name=\"NewComponent\"/>"));
+        assert_valid_model(ModelFormat::UModel, &with_comp);
+
+        let with_iface = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            &with_comp,
+            &package_path,
+            ElementAction::AddInterface,
+        )
+        .unwrap();
+        assert!(with_iface.contains("<interface name=\"NewInterface\" role=\"provides\"/>"));
+        assert_valid_model(ModelFormat::UModel, &with_iface);
+
+        let with_attr = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            &with_iface,
+            &interface_path,
+            ElementAction::AddAttribute,
+        )
+        .unwrap();
+        assert!(with_attr.contains("<attribute name=\"NewAttribute\" type=\"u32\"/>"));
+        assert_valid_model(ModelFormat::UModel, &with_attr);
+
+        let with_op = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            &with_attr,
+            &interface_path,
+            ElementAction::AddOperation,
+        )
+        .unwrap();
+        assert!(with_op.contains("<operation name=\"NewOperation\" type=\"void\"/>"));
+        assert_valid_model(ModelFormat::UModel, &with_op);
+
+        let parsed_final = ModelCore::parse(ModelFormat::UModel, &with_op).unwrap();
+        let doc_final = match &parsed_final {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let new_iface = named_node_u(doc_final, "interface", "NewInterface");
+        assert_eq!(
+            umodel_core::xml::attr(doc_final, new_iface, "role"),
+            Some("provides")
+        );
+        let new_attr = named_node_u(doc_final, "attribute", "NewAttribute");
+        assert_eq!(
+            umodel_core::xml::attr(doc_final, new_attr, "type"),
+            Some("u32")
+        );
+        let new_op = named_node_u(doc_final, "operation", "NewOperation");
+        assert_eq!(
+            umodel_core::xml::attr(doc_final, new_op, "type"),
+            Some("void")
+        );
+        named_node_u(doc_final, "package", "NewPackage");
+        named_node_u(doc_final, "subsystem", "NewSubsystem");
+        named_node_u(doc_final, "component", "NewComponent");
+
+        let without_dep = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            &with_op,
+            &dependency_path,
+            ElementAction::Delete,
+        )
+        .unwrap();
+        assert!(!without_dep.contains("<dependency"));
+        assert_valid_model(ModelFormat::UModel, &without_dep);
+
+        let without_window = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            &without_dep,
+            &component_path,
+            ElementAction::Delete,
+        )
+        .unwrap();
+        assert!(!without_window.contains("Window"));
+        assert_valid_model(ModelFormat::UModel, &without_window);
+
+        let root_delete = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            text,
+            &[],
+            ElementAction::Delete,
+        )
+        .unwrap_err();
+        assert!(root_delete.message.contains("root"), "{root_delete}");
+
+        let bad_subsystem = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            text,
+            &component_path,
+            ElementAction::AddSubsystem,
+        )
+        .unwrap_err();
+        assert!(
+            bad_subsystem.message.contains("package or subsystem"),
+            "{bad_subsystem}"
+        );
+        let bad_attribute = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            text,
+            &component_path,
+            ElementAction::AddAttribute,
+        )
+        .unwrap_err();
+        assert!(
+            bad_attribute.message.contains("interface"),
+            "{bad_attribute}"
+        );
+        let bad_package = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            text,
+            &[],
+            ElementAction::AddPackage,
+        )
+        .unwrap_err();
+        assert!(bad_package.message.contains("package"), "{bad_package}");
+
+        for action in [
+            ElementAction::AddDirectory,
+            ElementAction::AddFile,
+            ElementAction::AddClass,
+            ElementAction::AddStatechart,
+            ElementAction::AddState,
+            ElementAction::AddTransition,
+            ElementAction::AddPeerState,
+        ] {
+            let error = ModelEditing::apply_action(
+                ModelFormat::UModel,
+                text,
+                &package_path,
+                action,
+            )
+            .unwrap_err();
+            assert!(error.message.contains("qmodel"), "{error}");
+        }
+    }
+
+    #[test]
+    fn inspector_name_and_file_path_fields_and_duplicate_rejection() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<file path="src/a.rs"/>
+<package name="Demo">
+<class name="Flow">
+<attribute name="mode" type="u8"/>
+<operation name="run" type="void"/>
+<statechart evt="FlowEvt">
+<initial target="idle"/>
+<state name="idle"/>
+</statechart>
+</class>
+</package>
+</model>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::QModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let name_edit = |node: usize, label: &str| {
+            editable_fields(&parsed, node)
+                .into_iter()
+                .find(|edit| edit.label == label)
+                .unwrap()
+        };
+        let package = named_node_q(&doc, "package", "Demo");
+        let package_edits = editable_fields(&parsed, package);
+        assert_eq!(package_edits[0].label, "Name");
+        assert_eq!(package_edits[0].target, ModelEditKind::Attribute("name"));
+        assert_eq!(package_edits[0].value, "Demo");
+        let class = named_node_q(&doc, "class", "Flow");
+        let class_edits = editable_fields(&parsed, class);
+        assert_eq!(class_edits[0].label, "Name");
+        assert_eq!(class_edits[0].target, ModelEditKind::Attribute("name"));
+        assert_eq!(class_edits[0].value, "Flow");
+        let attribute = named_node_q(&doc, "attribute", "mode");
+        let attr_edits = editable_fields(&parsed, attribute);
+        assert_eq!(attr_edits[0].label, "Name");
+        assert_eq!(attr_edits[0].target, ModelEditKind::Attribute("name"));
+        assert_eq!(attr_edits[0].value, "mode");
+        let state = named_node_q(&doc, "state", "idle");
+        let state_edits = editable_fields(&parsed, state);
+        assert_eq!(state_edits[0].label, "Name");
+        assert_eq!(state_edits[0].target, ModelEditKind::Attribute("name"));
+        assert_eq!(state_edits[0].value, "idle");
+        let statechart = named_node_q_tag(&doc, "statechart");
+        assert!(!editable_fields(&parsed, statechart)
+            .iter()
+            .any(|edit| edit.label == "Name"));
+        let operation = named_node_q(&doc, "operation", "run");
+        assert_eq!(name_edit(operation, "Name").value, "run");
+
+        let file = named_node_q_file(&doc, "src/a.rs");
+        let file_path = path_for_node(&parsed, file).unwrap();
+        let file_edits = editable_fields(&parsed, file);
+        assert_eq!(file_edits.len(), 1);
+        assert_eq!(file_edits[0].label, "Path");
+        assert_eq!(file_edits[0].target, ModelEditKind::Attribute("path"));
+        assert_eq!(file_edits[0].value, "src/a.rs");
+        assert!(!file_edits[0].multiline);
+        assert_eq!(file_edits[0].control, InspectorEditControl::Text);
+
+        let renamed_dir = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: file_path,
+                target: ModelEditKind::Attribute("path"),
+                value: "src/dir/".into(),
+            },
+        )
+        .unwrap();
+        assert!(renamed_dir.contains("<file path=\"src/dir/\"/>"));
+        assert_valid_model(ModelFormat::QModel, &renamed_dir);
+        let parsed_dir = ModelCore::parse(ModelFormat::QModel, &renamed_dir).unwrap();
+        let doc_dir = match &parsed_dir {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let dir = named_node_q_file(doc_dir, "src/dir/");
+        let dir_path = path_for_node(&parsed_dir, dir).unwrap();
+        let renamed_file = ModelEditing::apply(
+            ModelFormat::QModel,
+            &renamed_dir,
+            &ModelEditSpec {
+                path: dir_path,
+                target: ModelEditKind::Attribute("path"),
+                value: "src/dir.rs".into(),
+            },
+        )
+        .unwrap();
+        assert!(renamed_file.contains("<file path=\"src/dir.rs\"/>"));
+        assert_valid_model(ModelFormat::QModel, &renamed_file);
+
+        let duplicate_text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<file path="a.rs"/>
+<file path="b.rs"/>
+</model>
+"#;
+        let parsed_dup = ModelCore::parse(ModelFormat::QModel, duplicate_text).unwrap();
+        let doc_dup = match &parsed_dup {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let a_file = named_node_q_file(&doc_dup, "a.rs");
+        let a_path = path_for_node(&parsed_dup, a_file).unwrap();
+        let duplicate_error = ModelEditing::apply(
+            ModelFormat::QModel,
+            duplicate_text,
+            &ModelEditSpec {
+                path: a_path,
+                target: ModelEditKind::Attribute("path"),
+                value: "b.rs".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            duplicate_error.message.contains("exists: b.rs"),
+            "{duplicate_error}"
+        );
+
+        let umodel_text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<umodel format="umodel-1">
+    <package name="App">
+        <interface name="IContract" role="provides">
+            <attribute name="id" type="u32"/>
+        </interface>
+    </package>
+</umodel>
+"#;
+        let parsed_u = ModelCore::parse(ModelFormat::UModel, umodel_text).unwrap();
+        let doc_u = match &parsed_u {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let u_package = named_node_u(&doc_u, "package", "App");
+        let u_package_edits = editable_fields(&parsed_u, u_package);
+        assert_eq!(u_package_edits[0].label, "Name");
+        assert_eq!(u_package_edits[0].target, ModelEditKind::Attribute("name"));
+        assert_eq!(u_package_edits[0].value, "App");
+        let u_interface = named_node_u(&doc_u, "interface", "IContract");
+        let u_interface_edits = editable_fields(&parsed_u, u_interface);
+        assert_eq!(u_interface_edits[0].label, "Name");
+        assert_eq!(
+            u_interface_edits[0].target,
+            ModelEditKind::Attribute("name")
+        );
+        assert_eq!(u_interface_edits[0].value, "IContract");
+        let u_attribute = named_node_u(&doc_u, "attribute", "id");
+        let u_attribute_edits = editable_fields(&parsed_u, u_attribute);
+        assert_eq!(u_attribute_edits[0].label, "Name");
+        assert_eq!(u_attribute_edits[0].target, ModelEditKind::Attribute("name"));
+        assert_eq!(u_attribute_edits[0].value, "id");
     }
 
     #[test]

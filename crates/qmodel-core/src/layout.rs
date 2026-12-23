@@ -292,25 +292,6 @@ fn make_parts(
     let dots = if folded { " ..." } else { "" };
     let _ = (show_actions, hide_code);
     let part = |text: String, style: PartStyle| Part { text, style };
-    let action_text = |idx: usize, kind: RowKind| -> Option<String> {
-        if matches!(kind, RowKind::Entry | RowKind::Exit) {
-            doc.nodes[idx].lines.as_ref().map(|l| l.join("\n"))
-        } else {
-            block_text(doc, idx, "action")
-        }
-    };
-    // HSM view only shows whether an element has content: empty -> nothing,
-    // non-empty -> a single "/" marker (never the code/comment details).
-    let act_for = |idx: usize, kind: RowKind| -> (String, PartStyle) {
-        let has_content = action_text(idx, kind)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        if has_content {
-            (" /".to_string(), PartStyle::BriefCode)
-        } else {
-            (String::new(), PartStyle::Code)
-        }
-    };
     match kind {
         RowKind::Model => vec![
             part("model".into(), PartStyle::MatterName),
@@ -364,19 +345,9 @@ fn make_parts(
             format!("{}{}", attr(doc, idx, "name").unwrap_or(""), dots),
             PartStyle::StateName,
         )],
-        RowKind::Entry => {
-            let (act, st) = act_for(idx, kind);
-            vec![part("entry".into(), PartStyle::Trig), part(act, st)]
-        }
-        RowKind::Exit => {
-            let (act, st) = act_for(idx, kind);
-            vec![part("exit".into(), PartStyle::Trig), part(act, st)]
-        }
-        RowKind::Initial | RowKind::History => {
-            let (act, st) = act_for(idx, kind);
-            let act = if act == " /" { "/".to_string() } else { act };
-            vec![part(String::new(), PartStyle::Code), part(act, st)]
-        }
+        RowKind::Entry => vec![part("entry".into(), PartStyle::Trig)],
+        RowKind::Exit => vec![part("exit".into(), PartStyle::Trig)],
+        RowKind::Initial | RowKind::History => vec![],
         RowKind::Tran => {
             let tg = attr(doc, idx, "trig").unwrap_or("?");
             let style = if tg == CATCH_ALL {
@@ -384,8 +355,7 @@ fn make_parts(
             } else {
                 PartStyle::Trig
             };
-            let (act, st) = act_for(idx, kind);
-            vec![part(format!("{}{}", tg, dots), style), part(act, st)]
+            vec![part(format!("{}{}", tg, dots), style)]
         }
         RowKind::Branch => {
             let (g, style) = if doc.nodes[idx].tag == "choice" {
@@ -398,8 +368,7 @@ fn make_parts(
             } else {
                 ("[else]".to_string(), PartStyle::Trig)
             };
-            let (act, st) = act_for(idx, kind);
-            vec![part(g, style), part(act, st)]
+            vec![part(g, style)]
         }
     }
 }

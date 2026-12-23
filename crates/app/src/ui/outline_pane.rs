@@ -9,58 +9,55 @@ use crate::application::document_session::{DocumentSession, OutlineKind, Outline
 use crate::application::model_core::ModelFormat;
 use crate::ui::element_menu::{self, ElementMenuAction, ElementMenuKind};
 use crate::ui::outline_drag::{OutlineDrag, OutlineDragPayload, OutlineDragPreview};
+use crate::ui::SelectionState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutlineEvent {
     Open { key: String, kind: OutlineKind },
     Rename { key: String },
+    ClearSelection,
 }
 
 pub struct OutlinePane {
     session: Entity<DocumentSession>,
+    selection: Entity<SelectionState>,
     outline: Vec<OutlineNode>,
-    selected: Option<String>,
     collapsed: HashSet<String>,
     drag: OutlineDrag,
     _observe: Subscription,
+    _observe_selection: Subscription,
 }
 
 impl EventEmitter<OutlineEvent> for OutlinePane {}
 
 impl OutlinePane {
-    pub fn new(session: Entity<DocumentSession>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Entity<DocumentSession>,
+        selection: Entity<SelectionState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let outline = session.read(cx).outline();
         let observe = cx.observe(&session, |this, session, cx| {
             this.outline = session.read(cx).outline();
-            if let Some(selected) = &this.selected {
-                if !outline_contains(&this.outline, selected) {
-                    this.selected = None;
-                }
-            }
             this.drag.clear();
+            cx.notify();
+        });
+        let observe_selection = cx.observe(&selection, |this, selection, cx| {
+            let key = selection.read(cx).outline_key().map(str::to_string);
+            if let Some(key) = key {
+                reveal_key(&this.outline, &key, &mut Vec::new(), &mut this.collapsed);
+            }
             cx.notify();
         });
         Self {
             session,
+            selection,
             outline,
-            selected: None,
             collapsed: HashSet::new(),
             drag: OutlineDrag::new(),
             _observe: observe,
+            _observe_selection: observe_selection,
         }
-    }
-
-    /// Update selection without emitting a navigation/Open event. Used when
-    /// a rendered element selects its owning Outline node.
-    pub fn set_selected(&mut self, key: Option<String>, cx: &mut Context<Self>) {
-        if self.selected == key {
-            return;
-        }
-        self.selected = key;
-        if let Some(key) = self.selected.as_deref() {
-            reveal_key(&self.outline, key, &mut Vec::new(), &mut self.collapsed);
-        }
-        cx.notify();
     }
 }
 
@@ -85,12 +82,6 @@ fn reveal_key(
         }
     }
     false
-}
-
-fn outline_contains(nodes: &[OutlineNode], key: &str) -> bool {
-    nodes
-        .iter()
-        .any(|node| node.key == key || outline_contains(&node.children, key))
 }
 
 fn outline_icon(kind: OutlineKind) -> Option<(&'static str, Hsla)> {
@@ -198,13 +189,11 @@ fn render_model_node(
                             .child(node.meta.clone()),
                     )
                 })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.selected = Some(select_key.clone());
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     cx.emit(OutlineEvent::Open {
                         key: select_key.clone(),
                         kind: select_kind,
                     });
-                    cx.notify();
                 })),
         );
 
@@ -220,8 +209,9 @@ fn render_model_node(
             let payload = payload.clone();
             let _ = pane.update(cx, |pane, cx| {
                 if pane.drag.begin(payload.clone()) {
-                    if pane.selected.as_deref() != Some(payload.key.as_str()) {
-                        pane.selected = Some(payload.key.clone());
+                    let differs =
+                        pane.selection.read(cx).outline_key() != Some(payload.key.as_str());
+                    if differs {
                         cx.emit(OutlineEvent::Open {
                             key: payload.key.clone(),
                             kind: payload.kind,
@@ -268,7 +258,7 @@ fn render_model_node(
                 session.reparent_file_path(&source_key, &target_key, cx)
             });
             if result.is_ok() {
-                this.selected = None;
+                cx.emit(OutlineEvent::ClearSelection);
             }
             cx.notify();
         }))
@@ -337,7 +327,7 @@ impl Render for OutlinePane {
         }
 
         let outline = self.outline.clone();
-        let selected = self.selected.clone();
+        let selected = self.selection.read(cx).outline_key().map(str::to_string);
         let collapsed = self.collapsed.clone();
         let format = self.session.read(cx).format();
         let session = self.session.clone();

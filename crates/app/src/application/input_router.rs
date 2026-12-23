@@ -9,6 +9,23 @@ pub enum UiAction {
     ClearFocus,
 }
 
+/// GPUI action carrying the semantic action resolved by [`InputRouter`].
+#[derive(Clone, Debug, PartialEq, Eq, Action)]
+#[action(namespace = sm_hub, no_json)]
+pub struct RoutedUiAction {
+    pub action: UiAction,
+}
+
+/// Key binding specifications: trigger keys and GPUI key context.
+const KEY_BINDING_SPECS: &[(&'static str, &'static str)] = &[
+    ("escape", "RootView"),
+    ("ctrl-s", "RootView"),
+    ("ctrl-z", "RootView"),
+    ("ctrl-y", "RootView"),
+    ("ctrl-z", "Input"),
+    ("ctrl-y", "Input"),
+];
+
 /// Input routing component: maps keyboard events to semantic UI actions.
 pub struct InputRouter;
 
@@ -47,21 +64,30 @@ impl InputRouter {
             None
         }
     }
+
+    pub fn bindings() -> Vec<KeyBinding> {
+        KEY_BINDING_SPECS
+            .iter()
+            .map(|&(keys, context)| {
+                let action = Self::resolve_key(&key_down_event(keys, false))
+                    .expect("key binding spec resolves to a semantic UI action");
+                KeyBinding::new(keys, RoutedUiAction { action }, Some(context))
+            })
+            .collect()
+    }
+}
+
+fn key_down_event(source: &'static str, is_held: bool) -> KeyDownEvent {
+    KeyDownEvent {
+        keystroke: Keystroke::parse(source).expect("valid keystroke"),
+        is_held,
+        prefer_character_input: false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{KeyDownEvent, Keystroke};
-
-    use super::{InputRouter, UiAction};
-
-    fn key_event(source: &'static str, is_held: bool) -> KeyDownEvent {
-        KeyDownEvent {
-            keystroke: Keystroke::parse(source).expect("valid keystroke"),
-            is_held,
-            prefer_character_input: false,
-        }
-    }
+    use super::{key_down_event as key_event, InputRouter, UiAction, KEY_BINDING_SPECS};
 
     #[test]
     fn maps_single_step_undo_redo_shortcuts_only() {
@@ -102,5 +128,26 @@ mod tests {
             None
         );
         assert_eq!(InputRouter::resolve_key(&key_event("ctrl-c", false)), None);
+    }
+
+    #[test]
+    fn bindings_register_global_and_input_shortcuts() {
+        let expected = [
+            ("escape", "RootView", UiAction::ClearFocus),
+            ("ctrl-s", "RootView", UiAction::Save),
+            ("ctrl-z", "RootView", UiAction::Undo),
+            ("ctrl-y", "RootView", UiAction::Redo),
+            ("ctrl-z", "Input", UiAction::Undo),
+            ("ctrl-y", "Input", UiAction::Redo),
+        ];
+        assert_eq!(KEY_BINDING_SPECS.len(), expected.len());
+        for &(keys, context, action) in &expected {
+            assert!(KEY_BINDING_SPECS.contains(&(keys, context)));
+            assert_eq!(
+                InputRouter::resolve_key(&key_event(keys, false)),
+                Some(action)
+            );
+        }
+        assert_eq!(InputRouter::bindings().len(), expected.len());
     }
 }

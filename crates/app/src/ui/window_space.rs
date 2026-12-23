@@ -13,6 +13,7 @@ use crate::application::window_manager::{
     FloatingBounds, RenderMode, WindowContent, WindowId, WindowManager,
 };
 use crate::ui::render_pane::{RenderEvent, RenderPane};
+use crate::ui::SelectionState;
 
 const MIN_WINDOW_W: f32 = 240.0;
 const MIN_WINDOW_H: f32 = 150.0;
@@ -54,6 +55,7 @@ struct ResizeState {
 pub struct WindowSpace {
     manager: Entity<WindowManager>,
     session: Entity<DocumentSession>,
+    selection: Entity<SelectionState>,
     editor: Entity<EditorState>,
     render_views: HashMap<WindowId, Entity<RenderPane>>,
     render_versions: HashMap<WindowId, (u64, String)>,
@@ -71,6 +73,7 @@ impl WindowSpace {
     pub fn new(
         manager: Entity<WindowManager>,
         session: Entity<DocumentSession>,
+        selection: Entity<SelectionState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -91,6 +94,7 @@ impl WindowSpace {
         Self {
             manager,
             session,
+            selection,
             editor,
             render_views: HashMap::new(),
             render_versions: HashMap::new(),
@@ -125,18 +129,6 @@ impl WindowSpace {
         self.focus_window(id, cx);
         self.manager
             .update(cx, |manager, cx| manager.toggle_render_source(id, cx));
-    }
-
-    pub fn reset_render_selection(&mut self, cx: &mut Context<Self>) {
-        for view in self.render_views.values() {
-            view.update(cx, |pane, cx| pane.reset_selection(cx));
-        }
-    }
-
-    pub fn clear_render_selection(&mut self, cx: &mut Context<Self>) {
-        for view in self.render_views.values() {
-            view.update(cx, |pane, cx| pane.clear_selection(cx));
-        }
     }
 
     fn begin_drag(
@@ -523,7 +515,8 @@ impl Render for WindowSpace {
                         view.clone()
                     } else {
                         let session = self.session.clone();
-                        let view = cx.new(|_| RenderPane::new().with_session(session));
+                        let selection = self.selection.clone();
+                        let view = cx.new(|cx| RenderPane::new(session, selection, cx));
                         let sub =
                             cx.subscribe(
                                 &view,

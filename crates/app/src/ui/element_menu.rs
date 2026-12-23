@@ -2,15 +2,14 @@ use std::rc::Rc;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
-use qmodel_core::layout::RowKind as QRowKind;
-use umodel_core::layout::RowKind as URowKind;
 
 use crate::application::document_session::OutlineKind;
 use crate::application::model_core::ModelFormat;
 use crate::application::model_editing::ElementAction;
+use crate::application::model_layout::{QModelRowKind as QRowKind, UModelRowKind as URowKind};
 
 /// Semantic element type used only to choose the right-click menu draft.
-/// Menu entries are display-only until the model editing command layer lands.
+/// Menu entries dispatch model editing commands through `ElementMenuAction`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementMenuAction {
     Execute(ElementAction),
@@ -52,9 +51,7 @@ pub enum ElementMenuKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementMenuEntry {
-    Action(&'static str),
     Command(&'static str, ElementMenuAction),
-    Danger(&'static str),
     DangerCommand(&'static str, ElementMenuAction),
     Disabled(&'static str),
     Separator,
@@ -125,7 +122,7 @@ impl ElementMenuKind {
 
     pub fn entries(self) -> &'static [ElementMenuEntry] {
         use ElementMenuAction::{AddChoiceBranchElse, AddChoiceBranchIfElse, Execute, RenamePath};
-        use ElementMenuEntry::{Action, Command, Danger, DangerCommand, Disabled, Separator};
+        use ElementMenuEntry::{Command, DangerCommand, Disabled, Separator};
 
         match self {
             Self::QModelModel => &[
@@ -135,29 +132,29 @@ impl ElementMenuKind {
             ],
             Self::QModelPackage => &[
                 Command("New Package", Execute(ElementAction::AddPackage)),
-                Action("New Class"),
-                Action("New Attribute"),
-                Action("New Operation"),
+                Command("New Class", Execute(ElementAction::AddClass)),
+                Command("New Attribute", Execute(ElementAction::AddAttribute)),
+                Command("New Operation", Execute(ElementAction::AddOperation)),
                 Separator,
-                Danger("Delete Package"),
+                DangerCommand("Delete Package", Execute(ElementAction::Delete)),
             ],
             Self::QModelDirectory | Self::QModelFile => &[
                 Command("Rename", RenamePath),
                 DangerCommand("Delete", Execute(ElementAction::Delete)),
             ],
             Self::QModelClass => &[
-                Action("New Attribute"),
-                Action("New Operation"),
-                Action("New Statechart"),
+                Command("New Attribute", Execute(ElementAction::AddAttribute)),
+                Command("New Operation", Execute(ElementAction::AddOperation)),
+                Command("New Statechart", Execute(ElementAction::AddStatechart)),
                 Separator,
-                Danger("Delete Class"),
+                DangerCommand("Delete Class", Execute(ElementAction::Delete)),
             ],
             Self::QModelClassWithStatechart => &[
-                Action("New Attribute"),
-                Action("New Operation"),
+                Command("New Attribute", Execute(ElementAction::AddAttribute)),
+                Command("New Operation", Execute(ElementAction::AddOperation)),
                 Disabled("New Statechart"),
                 Separator,
-                Danger("Delete Class"),
+                DangerCommand("Delete Class", Execute(ElementAction::Delete)),
             ],
             Self::QModelStatechart => &[DangerCommand(
                 "Delete Statechart",
@@ -166,11 +163,11 @@ impl ElementMenuKind {
             Self::QModelAttribute => &[DangerCommand("Delete", Execute(ElementAction::Delete))],
             Self::QModelOperation => &[DangerCommand("Delete", Execute(ElementAction::Delete))],
             Self::QModelState => &[
-                Action("New Substate"),
+                Command("New Substate", Execute(ElementAction::AddState)),
                 Command("New Peer State", Execute(ElementAction::AddPeerState)),
-                Action("New Transition"),
+                Command("New Transition", Execute(ElementAction::AddTransition)),
                 Separator,
-                Danger("Delete State"),
+                DangerCommand("Delete State", Execute(ElementAction::Delete)),
             ],
             Self::QModelEntry | Self::QModelExit => &[],
             Self::QModelInitial => &[DangerCommand("Delete", Execute(ElementAction::Delete))],
@@ -219,35 +216,47 @@ impl ElementMenuKind {
                 DangerCommand("Delete Branch", Execute(ElementAction::Delete)),
             ],
             Self::UModelPackage => &[
-                Action("New Package"),
-                Action("New Subsystem"),
-                Action("New Component"),
-                Action("New Interface"),
+                Command("New Package", Execute(ElementAction::AddPackage)),
+                Command("New Subsystem", Execute(ElementAction::AddSubsystem)),
+                Command("New Component", Execute(ElementAction::AddComponent)),
+                Command("New Interface", Execute(ElementAction::AddInterface)),
                 Separator,
-                Danger("Delete Package"),
+                DangerCommand("Delete Package", Execute(ElementAction::Delete)),
             ],
             Self::UModelSubsystem => &[
-                Action("New Subsystem"),
-                Action("New Component"),
-                Action("New Interface"),
+                Command("New Subsystem", Execute(ElementAction::AddSubsystem)),
+                Command("New Component", Execute(ElementAction::AddComponent)),
+                Command("New Interface", Execute(ElementAction::AddInterface)),
                 Separator,
-                Danger("Delete Subsystem"),
+                DangerCommand("Delete Subsystem", Execute(ElementAction::Delete)),
             ],
             Self::UModelComponent => &[
-                Action("New Interface"),
+                Command("New Interface", Execute(ElementAction::AddInterface)),
                 Separator,
-                Danger("Delete Component"),
+                DangerCommand("Delete Component", Execute(ElementAction::Delete)),
             ],
             Self::UModelInterface => &[
-                Action("New Attribute"),
-                Action("New Operation"),
+                Command("New Attribute", Execute(ElementAction::AddAttribute)),
+                Command("New Operation", Execute(ElementAction::AddOperation)),
                 Separator,
-                Danger("Delete Interface"),
+                DangerCommand("Delete Interface", Execute(ElementAction::Delete)),
             ],
-            Self::UModelAttribute => &[Action("Edit Attribute"), Danger("Delete Attribute")],
-            Self::UModelOperation => &[Action("Edit Operation"), Danger("Delete Operation")],
-            Self::UModelDependency => &[Action("Edit Dependency"), Danger("Delete Dependency")],
-            Self::UModelRealize => &[Action("Edit Realize"), Danger("Delete Realize")],
+            Self::UModelAttribute => &[DangerCommand(
+                "Delete Attribute",
+                Execute(ElementAction::Delete),
+            )],
+            Self::UModelOperation => &[DangerCommand(
+                "Delete Operation",
+                Execute(ElementAction::Delete),
+            )],
+            Self::UModelDependency => &[DangerCommand(
+                "Delete Dependency",
+                Execute(ElementAction::Delete),
+            )],
+            Self::UModelRealize => &[DangerCommand(
+                "Delete Realize",
+                Execute(ElementAction::Delete),
+            )],
             Self::Unknown => &[Disabled("No actions available")],
         }
     }
@@ -267,18 +276,12 @@ where
     let mut menu = menu;
     for entry in kind.entries() {
         menu = match entry {
-            ElementMenuEntry::Action(label) => {
-                menu.item(PopupMenuItem::new(*label).on_click(|_, _, _| {}))
-            }
             ElementMenuEntry::Command(label, action) => {
                 let handler = handler.clone();
                 let action = *action;
                 menu.item(PopupMenuItem::new(*label).on_click(move |_, window, cx| {
                     handler(action, window, cx);
                 }))
-            }
-            ElementMenuEntry::Danger(label) => {
-                menu.item(PopupMenuItem::new(*label).danger().on_click(|_, _, _| {}))
             }
             ElementMenuEntry::DangerCommand(label, action) => {
                 let handler = handler.clone();
@@ -476,14 +479,122 @@ mod tests {
             },
             ElementMenuKind::QModelBranch { else_enabled: true },
             ElementMenuKind::QModelBranchExternal,
+            ElementMenuKind::UModelAttribute,
+            ElementMenuKind::UModelOperation,
+            ElementMenuKind::UModelDependency,
+            ElementMenuKind::UModelRealize,
         ] {
             assert!(
                 !kind
                     .entries()
                     .iter()
-                    .any(|entry| matches!(entry, ElementMenuEntry::Action(label) if label.starts_with("Edit "))),
-                "HSM inspector-edited fields must not appear as render menu actions"
+                    .any(|entry| matches!(entry, ElementMenuEntry::Command(label, ElementMenuAction::Execute(_)) if label.starts_with("Edit "))),
+                "inspector-edited fields must not appear as render menu actions"
             );
+        }
+
+        assert!(ElementMenuKind::QModelPackage.entries().contains(&Command(
+            "New Class",
+            ElementMenuAction::Execute(ElementAction::AddClass)
+        )));
+        assert!(ElementMenuKind::QModelPackage.entries().contains(&Command(
+            "New Attribute",
+            ElementMenuAction::Execute(ElementAction::AddAttribute)
+        )));
+        assert!(ElementMenuKind::QModelPackage.entries().contains(&Command(
+            "New Operation",
+            ElementMenuAction::Execute(ElementAction::AddOperation)
+        )));
+        assert!(
+            ElementMenuKind::QModelPackage
+                .entries()
+                .contains(&DangerCommand(
+                    "Delete Package",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ))
+        );
+        assert!(ElementMenuKind::QModelClass.entries().contains(&Command(
+            "New Statechart",
+            ElementMenuAction::Execute(ElementAction::AddStatechart)
+        )));
+        assert!(
+            ElementMenuKind::QModelClass
+                .entries()
+                .contains(&DangerCommand(
+                    "Delete Class",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ))
+        );
+        assert!(ElementMenuKind::QModelState.entries().contains(&Command(
+            "New Substate",
+            ElementMenuAction::Execute(ElementAction::AddState)
+        )));
+        assert!(ElementMenuKind::QModelState.entries().contains(&Command(
+            "New Peer State",
+            ElementMenuAction::Execute(ElementAction::AddPeerState)
+        )));
+        assert!(ElementMenuKind::QModelState.entries().contains(&Command(
+            "New Transition",
+            ElementMenuAction::Execute(ElementAction::AddTransition)
+        )));
+        assert!(
+            ElementMenuKind::QModelState
+                .entries()
+                .contains(&DangerCommand(
+                    "Delete State",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ))
+        );
+        assert!(ElementMenuKind::UModelPackage.entries().contains(&Command(
+            "New Package",
+            ElementMenuAction::Execute(ElementAction::AddPackage)
+        )));
+        assert!(ElementMenuKind::UModelPackage.entries().contains(&Command(
+            "New Subsystem",
+            ElementMenuAction::Execute(ElementAction::AddSubsystem)
+        )));
+        assert!(ElementMenuKind::UModelPackage.entries().contains(&Command(
+            "New Component",
+            ElementMenuAction::Execute(ElementAction::AddComponent)
+        )));
+        assert!(ElementMenuKind::UModelPackage.entries().contains(&Command(
+            "New Interface",
+            ElementMenuAction::Execute(ElementAction::AddInterface)
+        )));
+        assert!(
+            ElementMenuKind::UModelPackage
+                .entries()
+                .contains(&DangerCommand(
+                    "Delete Package",
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                ))
+        );
+        for kind in [
+            ElementMenuKind::UModelSubsystem,
+            ElementMenuKind::UModelComponent,
+            ElementMenuKind::UModelInterface,
+        ] {
+            assert!(kind.entries().iter().any(|entry| matches!(
+                entry,
+                ElementMenuEntry::DangerCommand(
+                    _,
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                )
+            )));
+        }
+        for kind in [
+            ElementMenuKind::UModelAttribute,
+            ElementMenuKind::UModelOperation,
+            ElementMenuKind::UModelDependency,
+            ElementMenuKind::UModelRealize,
+        ] {
+            assert!(kind.entries().iter().all(|entry| matches!(
+                entry,
+                ElementMenuEntry::DangerCommand(
+                    _,
+                    ElementMenuAction::Execute(ElementAction::Delete)
+                )
+            )));
         }
     }
 }
