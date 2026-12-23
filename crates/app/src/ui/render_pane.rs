@@ -40,6 +40,10 @@ fn q_row_dim_opacity(kind: QRowKind) -> f32 {
     }
 }
 
+fn q_label_dimmed(kind: QRowKind, dimmed: bool) -> bool {
+    dimmed && !matches!(kind, QRowKind::State | QRowKind::Statechart)
+}
+
 fn q_row_hoverable(kind: QRowKind) -> bool {
     matches!(
         kind,
@@ -61,6 +65,14 @@ fn u_row_dim_opacity(kind: URowKind) -> f32 {
     } else {
         DIM_STRUCTURE
     }
+}
+
+fn u_label_dimmed(kind: URowKind, dimmed: bool) -> bool {
+    dimmed
+        && !matches!(
+            kind,
+            URowKind::Package | URowKind::Subsystem | URowKind::Component | URowKind::Interface
+        )
 }
 
 pub struct RenderPane {
@@ -473,6 +485,7 @@ struct URowVis {
 #[derive(Clone)]
 struct ULinkVis {
     source_row: usize,
+    target_row: usize,
     x: f32,
     start_x: f32,
     source_y: f32,
@@ -1054,7 +1067,7 @@ fn q_model_inner(
                 } else {
                     state_rail_color()
                 },
-                r.dimmed,
+                q_label_dimmed(r.kind, r.dimmed),
                 DIM_STRUCTURE,
             );
             let icon_slot = 14.0;
@@ -1087,7 +1100,7 @@ fn q_model_inner(
                 continue;
             }
             let (bold, italic) = part_font(part.style);
-            let label_dim = if r.dimmed {
+            let label_dim = if q_label_dimmed(r.kind, r.dimmed) {
                 q_row_dim_opacity(r.kind)
             } else {
                 1.0
@@ -1314,6 +1327,7 @@ fn u_layout_rows(
         }
         links.push(ULinkVis {
             source_row: l.source_row,
+            target_row: l.target_row,
             x: lane0 + l.lane as f32 * LANE_GAP,
             start_x: rows[l.source_row].label_end + 6.0,
             source_y: rows[l.source_row].y,
@@ -1331,15 +1345,24 @@ fn u_layout_rows(
     (rows, links, content_w, content_h, selected_row)
 }
 
+fn add_u_ancestor_chain(rows: &[URowVis], row: usize, scope: &mut HashSet<usize>) {
+    let mut current = Some(row);
+    while let Some(index) = current {
+        scope.insert(index);
+        current = rows[index].parent_row;
+    }
+}
+
 fn u_focus_scope(rows: &[URowVis], links: &[ULinkVis], focus_row: usize) -> FocusScope {
     let mut scope = FocusScope::default();
     if rows[focus_row].parent_row.is_none() {
         scope.all = true;
         return scope;
     }
-    // UML views follow the same hierarchy-only rule: focus the row, its
-    // immediate child rows, and the relation lines owned by those rows.
-    scope.rows.insert(focus_row);
+    // UML views keep the focused row and its ancestor chain, immediate child
+    // rows, and relation lines owned by those rows; an owned relation also
+    // brings its target endpoint and the target's ancestor chain into scope.
+    add_u_ancestor_chain(rows, focus_row, &mut scope.rows);
     let level_one: HashSet<usize> = rows
         .iter()
         .enumerate()
@@ -1350,6 +1373,9 @@ fn u_focus_scope(rows: &[URowVis], links: &[ULinkVis], focus_row: usize) -> Focu
     for (i, link) in links.iter().enumerate() {
         if link.source_row == focus_row || level_one.contains(&link.source_row) {
             scope.links.insert(i);
+            if link.target_row < rows.len() {
+                add_u_ancestor_chain(rows, link.target_row, &mut scope.rows);
+            }
         }
     }
     scope
@@ -1420,7 +1446,7 @@ fn u_model_inner(
     });
     let mut inner = render_common::diagram_base(content_w, content_h, canvas_el);
     for r in rows {
-        let dim_opacity = if r.dimmed {
+        let dim_opacity = if u_label_dimmed(r.kind, r.dimmed) {
             u_row_dim_opacity(r.kind)
         } else {
             1.0
@@ -1561,6 +1587,15 @@ impl Render for RenderPane {
                     .font_family(theme.mono_font_family.clone())
                     .child(text),
             ),
+            RenderProjection::File { text, .. } => scroll.child(
+                div()
+                    .size_full()
+                    .p_3()
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .font_family(theme.mono_font_family.clone())
+                    .child(text),
+            ),
             RenderProjection::Statechart {
                 doc,
                 node_ids,
@@ -1640,8 +1675,8 @@ impl Render for RenderPane {
 #[cfg(test)]
 mod tests {
     use super::{
-        DotVis, QLinkVis, QRowVis, ULinkVis, URowVis, apply_qmodel_focus, q_focus_scope,
-        q_row_menu_kind, u_focus_scope,
+        DotVis, QLinkVis, QRowVis, ULinkVis, URowVis, apply_qmodel_focus, apply_umodel_focus,
+        q_focus_scope, q_label_dimmed, q_row_menu_kind, u_focus_scope, u_label_dimmed,
     };
     use crate::application::contracts::NodeId;
     use crate::application::model_layout::{
@@ -1789,6 +1824,61 @@ mod tests {
         assert!(links[0].focused);
         assert!(!links[1].focused);
         assert!(links[1].dimmed);
+    }
+
+    #[test]
+    fn qmodel_focus_keeps_state_labels_bright_while_other_rows_dim() {
+        assert!(!q_label_dimmed(QRowKind::State, true));
+        assert!(!q_label_dimmed(QRowKind::Statechart, true));
+        assert!(q_label_dimmed(QRowKind::Tran, true));
+        assert!(!q_label_dimmed(QRowKind::Tran, false));
+
+        let text = r#"<model format="qmodel-1" framework="qpc">
+  <package name="P">
+    <class name="C">
+      <statechart evt="E">
+        <state name="parent">
+          <initial target="child"/>
+        </state>
+        <state name="child" super="parent">
+          <initial target="idle"/>
+        </state>
+        <state name="idle"/>
+        <tran trig="X" target="idle"/>
+      </statechart>
+    </class>
+  </package>
+</model>"#;
+        let doc = qxml::parse(text).unwrap();
+        let parent = named_node(&doc, "state", "parent");
+        let child = named_node(&doc, "state", "child");
+        let idle = named_node(&doc, "state", "idle");
+        let parent_init = child_node(&doc, parent, "initial");
+        let child_init = child_node(&doc, child, "initial");
+        let tran = node_with_attr(&doc, "tran", "trig", "X");
+
+        let mut rows = vec![
+            q_row(parent, QRowKind::State, None),
+            q_row(parent_init, QRowKind::Initial, None),
+            q_row(child, QRowKind::State, Some(0)),
+            q_row(child_init, QRowKind::Initial, None),
+            q_row(idle, QRowKind::State, None),
+            q_row(tran, QRowKind::Tran, None),
+        ];
+        let mut links = Vec::new();
+
+        apply_qmodel_focus(&doc, &mut rows, &mut links, &mut [], Some(0), None);
+
+        assert!(rows[4].dimmed);
+        assert!(
+            !q_label_dimmed(rows[4].kind, rows[4].dimmed),
+            "unrelated state label must stay full brightness"
+        );
+        assert!(rows[5].dimmed);
+        assert!(
+            q_label_dimmed(rows[5].kind, rows[5].dimmed),
+            "unrelated transition label must still dim"
+        );
     }
 
     #[test]
@@ -1999,9 +2089,10 @@ mod tests {
         }
     }
 
-    fn u_link(source_row: usize) -> ULinkVis {
+    fn u_link(source_row: usize, target_row: usize) -> ULinkVis {
         ULinkVis {
             source_row,
+            target_row,
             x: 0.0,
             start_x: 0.0,
             source_y: 0.0,
@@ -2020,24 +2111,117 @@ mod tests {
             u_row(Some(1), URowKind::Dependency),
             u_row(Some(1), URowKind::Component),
             u_row(Some(3), URowKind::Dependency),
+            u_row(Some(0), URowKind::Subsystem),
+            u_row(Some(5), URowKind::Component),
         ];
-        let links = vec![u_link(2), u_link(4)];
+        let links = vec![u_link(2, 3), u_link(4, 6)];
 
         let root_scope = u_focus_scope(&rows, &links, 0);
         assert!(root_scope.all);
 
         let subsystem_scope = u_focus_scope(&rows, &links, 1);
+        assert!(subsystem_scope.rows.contains(&0));
         assert!(subsystem_scope.rows.contains(&1));
         assert!(subsystem_scope.rows.contains(&2));
         assert!(subsystem_scope.rows.contains(&3));
         assert!(!subsystem_scope.rows.contains(&4));
+        assert!(!subsystem_scope.rows.contains(&5));
+        assert!(!subsystem_scope.rows.contains(&6));
         assert!(subsystem_scope.links.contains(&0));
         assert!(!subsystem_scope.links.contains(&1));
 
         let relation_scope = u_focus_scope(&rows, &links, 2);
+        assert!(relation_scope.rows.contains(&0));
+        assert!(relation_scope.rows.contains(&1));
         assert!(relation_scope.rows.contains(&2));
-        assert!(!relation_scope.rows.contains(&0));
-        assert!(!relation_scope.rows.contains(&1));
+        assert!(relation_scope.rows.contains(&3));
+        assert!(!relation_scope.rows.contains(&4));
+        assert!(!relation_scope.rows.contains(&5));
+        assert!(!relation_scope.rows.contains(&6));
         assert!(relation_scope.links.contains(&0));
+        assert!(!relation_scope.links.contains(&1));
+
+        let nested_relation_scope = u_focus_scope(&rows, &links, 4);
+        assert!(nested_relation_scope.rows.contains(&0));
+        assert!(nested_relation_scope.rows.contains(&1));
+        assert!(!nested_relation_scope.rows.contains(&2));
+        assert!(nested_relation_scope.rows.contains(&3));
+        assert!(nested_relation_scope.rows.contains(&4));
+        assert!(nested_relation_scope.rows.contains(&5));
+        assert!(nested_relation_scope.rows.contains(&6));
+        assert!(!nested_relation_scope.links.contains(&0));
+        assert!(nested_relation_scope.links.contains(&1));
+    }
+
+    #[test]
+    fn umodel_relation_focus_includes_target_path_and_dims_only_non_structural_labels() {
+        for kind in [
+            URowKind::Package,
+            URowKind::Subsystem,
+            URowKind::Component,
+            URowKind::Interface,
+        ] {
+            assert!(!u_label_dimmed(kind, true));
+            assert!(!u_label_dimmed(kind, false));
+        }
+        for kind in [
+            URowKind::Attribute,
+            URowKind::Operation,
+            URowKind::Dependency,
+            URowKind::Realize,
+        ] {
+            assert!(u_label_dimmed(kind, true));
+            assert!(!u_label_dimmed(kind, false));
+        }
+
+        let mut rows = vec![
+            u_row(None, URowKind::Package),
+            u_row(Some(0), URowKind::Subsystem),
+            u_row(Some(1), URowKind::Component),
+            u_row(Some(2), URowKind::Attribute),
+            u_row(Some(2), URowKind::Dependency),
+            u_row(Some(0), URowKind::Subsystem),
+            u_row(Some(5), URowKind::Interface),
+            u_row(Some(6), URowKind::Attribute),
+            u_row(Some(5), URowKind::Component),
+            u_row(Some(8), URowKind::Realize),
+            u_row(Some(8), URowKind::Operation),
+        ];
+        let mut links = vec![u_link(4, 6), u_link(9, 2)];
+
+        apply_umodel_focus(&mut rows, &mut links, Some(4), None);
+
+        assert!(!rows[0].dimmed);
+        assert!(!rows[1].dimmed);
+        assert!(!rows[2].dimmed);
+        assert!(!rows[4].dimmed);
+        assert!(!rows[5].dimmed);
+        assert!(!rows[6].dimmed);
+        assert!(rows[3].dimmed);
+        assert!(rows[7].dimmed);
+        assert!(rows[8].dimmed);
+        assert!(rows[9].dimmed);
+        assert!(rows[10].dimmed);
+        assert!(links[0].focused);
+        assert!(!links[0].dimmed);
+        assert!(!links[1].focused);
+        assert!(links[1].dimmed);
+
+        assert!(
+            !u_label_dimmed(rows[8].kind, rows[8].dimmed),
+            "unrelated structural entity label stays full brightness"
+        );
+        assert!(
+            u_label_dimmed(rows[3].kind, rows[3].dimmed),
+            "unrelated member label dims"
+        );
+        assert!(
+            u_label_dimmed(rows[10].kind, rows[10].dimmed),
+            "unrelated member under unrelated structural row dims"
+        );
+        assert!(
+            u_label_dimmed(rows[9].kind, rows[9].dimmed),
+            "unrelated relation label dims"
+        );
     }
 }

@@ -9,7 +9,8 @@ use qmodel_core::xml as qxml;
 use umodel_core::xml as uxml;
 
 use crate::application::contracts::{
-    FieldError, InspectorInfo, NodeId, OutlineKind, OutlineRow, PendingEdit, RenderSubjectId,
+    CodegenLanguage, FieldError, InspectorInfo, NodeId, OutlineKind, OutlineRow, PendingEdit,
+    RenderSubjectId,
 };
 use crate::application::file_monitor::FileStatus;
 use crate::application::model_core::{
@@ -127,6 +128,34 @@ impl DocumentRuntime {
         self.format
     }
 
+    pub fn codegen_language(&self) -> Option<CodegenLanguage> {
+        if self.format() != Some(ModelFormat::QModel) {
+            return None;
+        }
+        let language = match self.parsed.as_ref() {
+            Some(ParsedModel::QModel(doc)) => qxml::attr(doc, doc.root, "codegen")
+                .and_then(CodegenLanguage::from_label)
+                .unwrap_or(CodegenLanguage::Rust),
+            _ => CodegenLanguage::Rust,
+        };
+        Some(language)
+    }
+
+    pub fn set_codegen_language(&mut self, language: CodegenLanguage) -> Result<(), String> {
+        if self.format() != Some(ModelFormat::QModel) {
+            let message =
+                "code generation language is only supported for qmodel documents".to_string();
+            self.error = Some(message.clone());
+            return Err(message);
+        }
+        let Some(root) = self.root_node_id() else {
+            let message = "model root is unavailable".to_string();
+            self.error = Some(message.clone());
+            return Err(message);
+        };
+        self.commit_field(root, ModelEditKind::Attribute("codegen"), language.label())
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -204,13 +233,6 @@ impl DocumentRuntime {
         self.catalog.id_at(root)
     }
 
-    pub fn initial_umodel_render_selection(&self) -> Option<NodeId> {
-        self.outline
-            .first()
-            .map(|row| row.id)
-            .or_else(|| self.root_node_id())
-    }
-
     pub fn outline_owner_node(&self, id: NodeId) -> Option<NodeId> {
         let parsed = self.parsed.as_ref()?;
         let format = parsed.format();
@@ -255,9 +277,43 @@ impl DocumentRuntime {
         qmodel_subject_for_node(doc, index)
     }
 
+    pub fn file_path_for_subject(&self, subject: RenderSubjectId) -> Option<String> {
+        let ParsedModel::QModel(doc) = self.parsed.as_ref()? else {
+            return None;
+        };
+        let index = self.catalog.index_of(subject.0)?;
+        let node = doc.nodes.get(index)?;
+        if node.tag != "file" {
+            return None;
+        }
+        qxml::attr(doc, index, "path").map(str::to_string)
+    }
+
+    pub fn file_template_for_subject(
+        &self,
+        subject: RenderSubjectId,
+    ) -> Option<(String, String)> {
+        let path = self.file_path_for_subject(subject)?;
+        if path.ends_with('/') {
+            return None;
+        }
+        let ParsedModel::QModel(doc) = self.parsed.as_ref()? else {
+            return None;
+        };
+        let index = self.catalog.index_of(subject.0)?;
+        if doc.nodes.get(index)?.tag != "file" {
+            return None;
+        }
+        let text = qxml::block_text(doc, index, "text").unwrap_or_default();
+        Some((path, text))
+    }
+
     pub fn render_title_for_subject(&self, subject: RenderSubjectId) -> Option<String> {
         match self.parsed.as_ref()? {
             ParsedModel::QModel(doc) => {
+                if let Some(path) = self.file_path_for_subject(subject) {
+                    return Some(format!("file — {path}"));
+                }
                 let class_node = self
                     .specific_statechart_subject(subject)
                     .map(|(class_node, _)| class_node)
@@ -767,12 +823,16 @@ impl DocumentRuntime {
         result
     }
 
+    pub fn commit_pending(&mut self, pending: &[PendingEdit]) -> Result<(), String> {
+        self.apply_pending(pending)
+    }
+
     pub fn save(
         &mut self,
         pending: &[PendingEdit],
         store: &mut ModelFileStore,
     ) -> Result<(), String> {
-        self.apply_pending(pending)?;
+        self.commit_pending(pending)?;
         self.save_inner(store)
     }
 
@@ -927,7 +987,7 @@ impl DocumentRuntime {
         let Some(format) = self.format else {
             return self.save_error("document has no model format".to_string());
         };
-        self.apply_pending(pending)?;
+        self.commit_pending(pending)?;
 
         let target_format = match format_for_path(path) {
             Ok(target_format) => target_format,
@@ -1653,6 +1713,9 @@ fn qmodel_inspector_info(doc: &qxml::Doc, node: usize) -> Option<InspectorInfo> 
             }
             if let Some(guard) = qxml::block_text(doc, node, "guard") {
                 push_inspector_field(&mut fields, "Guard", &guard);
+            }
+            if let Some(action) = qxml::block_text(doc, node, "action") {
+                push_inspector_field(&mut fields, "Action", &action);
             }
             "choice".to_string()
         }

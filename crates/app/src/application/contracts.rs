@@ -32,6 +32,12 @@ pub enum RenderMode {
     Source,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowKind {
+    Render,
+    File,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FloatingBounds {
     pub x: f32,
@@ -47,6 +53,7 @@ pub struct WindowView {
     pub bounds: FloatingBounds,
     pub subject: RenderSubjectId,
     pub mode: RenderMode,
+    pub kind: WindowKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +108,35 @@ pub struct FieldError {
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodegenLanguage {
+    C,
+    Rust,
+}
+
+impl CodegenLanguage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::C => "C",
+            Self::Rust => "Rust",
+        }
+    }
+
+    pub fn from_label(value: &str) -> Option<Self> {
+        match value {
+            "C" => Some(Self::C),
+            "Rust" => Some(Self::Rust),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodegenStatus {
+    pub message: String,
+    pub is_error: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     OpenModel(PathBuf),
@@ -146,6 +182,10 @@ pub enum Command {
     Undo,
     Redo,
     SetSourceText(String),
+    SetCodegenLanguage(CodegenLanguage),
+    GenerateCode {
+        pending: Vec<PendingEdit>,
+    },
     ToggleWindowMode(WindowId),
     FocusWindow(WindowId),
     CloseWindow(WindowId),
@@ -169,6 +209,8 @@ pub struct ShellProjection {
     pub can_redo: bool,
     pub can_move_up: bool,
     pub can_move_down: bool,
+    pub can_generate: bool,
+    pub codegen_language: Option<CodegenLanguage>,
     pub windows: Vec<WindowView>,
     pub focused_window: Option<WindowId>,
 }
@@ -185,6 +227,7 @@ pub struct DisplayProjection {
     pub error: Option<String>,
     pub outline: Vec<OutlineRow>,
     pub selection: SelectionProjection,
+    pub codegen_status: Option<CodegenStatus>,
 }
 
 /// Read-only projection for inspector and source-editing surfaces.
@@ -218,6 +261,11 @@ pub enum RenderProjection {
         layout: UModelLayout,
     },
     Text {
+        text: String,
+    },
+    File {
+        node: NodeId,
+        path: String,
         text: String,
     },
 }

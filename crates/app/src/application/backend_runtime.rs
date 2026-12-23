@@ -6,9 +6,11 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crate::application::codegen_runtime::CodegenRuntime;
 use crate::application::contracts::{
-    Command, DisplayProjection, EditProjection, FieldError, NodeId, RenderProjection,
-    RenderSubjectId, SelectionOrigin, SelectionProjection, ShellProjection, WindowId,
+    Command, DisplayProjection, EditProjection, FieldError, NodeId, PendingEdit,
+    RenderProjection, RenderSubjectId, SelectionOrigin, SelectionProjection, ShellProjection,
+    WindowId, WindowKind,
 };
 use crate::application::document_runtime::DocumentRuntime;
 use crate::application::file_monitor::FileStatus;
@@ -36,6 +38,7 @@ struct StateStamp {
     doc_lifecycle_phase: DocumentPhase,
     doc_save_phase: SavePhase,
     window_revision: u64,
+    codegen_revision: u64,
 }
 
 pub struct CommandRouter {
@@ -43,6 +46,7 @@ pub struct CommandRouter {
     file_store: ModelFileStore,
     navigation: NavigationState,
     windows: WindowRuntime,
+    codegen: CodegenRuntime,
     version: u64,
 }
 
@@ -59,6 +63,7 @@ impl CommandRouter {
             file_store: ModelFileStore::new(),
             navigation: NavigationState::new(),
             windows: WindowRuntime::new(),
+            codegen: CodegenRuntime::new(),
             version: 0,
         }
     }
@@ -168,6 +173,19 @@ impl CommandRouter {
                 self.reconcile_after_document_change(true);
                 Ok(())
             }
+            Command::SetCodegenLanguage(language) => {
+                let result = self.document.set_codegen_language(language);
+                if result.is_ok() {
+                    self.codegen.clear();
+                }
+                self.reconcile_after_document_change(true);
+                result
+            }
+            Command::GenerateCode { pending } => {
+                let result = self.generate_code(&pending);
+                self.reconcile_after_document_change(true);
+                result
+            }
             Command::ToggleWindowMode(id) => {
                 self.windows.toggle_mode(id);
                 Ok(())
@@ -195,6 +213,7 @@ impl CommandRouter {
     fn reset_for_new_document(&mut self) -> Result<(), String> {
         self.navigation.clear();
         self.windows.clear();
+        self.codegen.clear();
         self.document.clear_field_error();
         if self.document.format() == Some(ModelFormat::UModel) {
             let Some(root) = self.document.root_node_id() else {
@@ -207,12 +226,6 @@ impl CommandRouter {
                 .unwrap_or_else(|| "model".to_string());
             self.windows
                 .open_or_retarget(subject, title, (520.0, 420.0));
-            let render = self.document.initial_umodel_render_selection();
-            let _ = self.navigation.set(SelectionProjection {
-                selected: None,
-                outline: None,
-                render,
-            });
         }
         Ok(())
     }
@@ -226,22 +239,49 @@ impl CommandRouter {
         match self.document.format() {
             Some(ModelFormat::QModel) => match origin {
                 SelectionOrigin::Outline => {
-                    let is_statechart = self.document.node_tag(node) == Some("statechart");
+                    let tag = self.document.node_tag(node);
+                    let is_statechart = tag == Some("statechart");
+                    let is_file = tag == Some("file")
+                        && self
+                            .document
+                            .file_path_for_subject(RenderSubjectId(node))
+                            .is_some_and(|path| !path.ends_with('/'));
                     let mut selection = SelectionProjection {
                         selected: Some(node),
                         outline: Some(node),
                         render: self.navigation.render(),
                     };
                     if is_statechart {
+                        let subject = RenderSubjectId(node);
+                        let already_open = self.windows.windows().iter().any(|window| {
+                            window.kind == WindowKind::Render && window.subject == subject
+                        });
+                        selection.render = if already_open { Some(node) } else { None };
+                        self.set_selection(selection);
+                        let title = self
+                            .document
+                            .render_title_for_subject(subject)
+                            .unwrap_or_else(|| "model".to_string());
+                        self.windows.open_for_subject(
+                            subject,
+                            WindowKind::Render,
+                            title,
+                            (440.0, 320.0),
+                        );
+                    } else if is_file {
                         selection.render = Some(node);
                         self.set_selection(selection);
                         let subject = RenderSubjectId(node);
                         let title = self
                             .document
                             .render_title_for_subject(subject)
-                            .unwrap_or_else(|| "model".to_string());
-                        self.windows
-                            .open_or_retarget(subject, title, (440.0, 320.0));
+                            .unwrap_or_else(|| "file".to_string());
+                        self.windows.open_for_subject(
+                            subject,
+                            WindowKind::File,
+                            title,
+                            (440.0, 230.0),
+                        );
                     } else {
                         self.set_selection(selection);
                     }
@@ -299,6 +339,36 @@ impl CommandRouter {
             self.document.clear_field_error();
         }
         changed
+    }
+
+    fn generate_code(&mut self, pending: &[PendingEdit]) -> Result<(), String> {
+        if let Err(error) = self.document.commit_pending(pending) {
+            self.codegen.record_failure(&error);
+            return Err(error);
+        }
+        if self.document.format() != Some(ModelFormat::QModel) {
+            let error = "code generation requires a qmodel document".to_string();
+            self.codegen.record_failure(&error);
+            return Err(error);
+        }
+        let Some(path) = self.document.path().map(|path| path.to_path_buf()) else {
+            let error = "no model file path for code generation".to_string();
+            self.codegen.record_failure(&error);
+            return Err(error);
+        };
+        let Some(language) = self.document.codegen_language() else {
+            let error = "code generation language is unavailable".to_string();
+            self.codegen.record_failure(&error);
+            return Err(error);
+        };
+        let text = self.document.text().to_string();
+        let base_dir = path
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.codegen
+            .generate(&text, &base_dir, language)
+            .map(|_report| ())
     }
 
     fn reconcile_after_document_change(&mut self, sync_titles: bool) {
@@ -390,6 +460,7 @@ impl CommandRouter {
             doc_lifecycle_phase: self.document.lifecycle_phase(),
             doc_save_phase: self.document.save_transaction_phase(),
             window_revision: self.windows.revision(),
+            codegen_revision: self.codegen.revision(),
         }
     }
 
@@ -398,7 +469,7 @@ impl CommandRouter {
     }
 
     pub fn display_projection(&self) -> DisplayProjection {
-        ProjectionService::display(&self.document, &self.navigation)
+        ProjectionService::display(&self.document, &self.navigation, &self.codegen)
     }
 
     pub fn edit_projection(&self) -> EditProjection {

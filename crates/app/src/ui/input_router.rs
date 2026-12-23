@@ -17,8 +17,9 @@ pub struct RoutedUiAction {
 }
 
 /// Key binding specifications: trigger keys and GPUI key context.
+/// Escape is intentionally absent: it is dispatched by the app-level
+/// keystroke interceptor before focused widgets can consume or stop it.
 const KEY_BINDING_SPECS: &[(&'static str, &'static str)] = &[
-    ("escape", "RootView"),
     ("ctrl-s", "RootView"),
     ("ctrl-z", "RootView"),
     ("ctrl-y", "RootView"),
@@ -30,13 +31,9 @@ const KEY_BINDING_SPECS: &[(&'static str, &'static str)] = &[
 pub struct InputRouter;
 
 impl InputRouter {
-    pub fn resolve_key(event: &KeyDownEvent) -> Option<UiAction> {
-        if event.is_held {
-            return None;
-        }
-
-        let modifiers = event.keystroke.modifiers;
-        let key: &str = &event.keystroke.key;
+    pub fn resolve_keystroke(keystroke: &Keystroke) -> Option<UiAction> {
+        let modifiers = keystroke.modifiers;
+        let key: &str = &keystroke.key;
         if key.eq_ignore_ascii_case("escape") {
             return (!modifiers.control
                 && !modifiers.alt
@@ -63,6 +60,13 @@ impl InputRouter {
         } else {
             None
         }
+    }
+
+    pub fn resolve_key(event: &KeyDownEvent) -> Option<UiAction> {
+        if event.is_held {
+            return None;
+        }
+        Self::resolve_keystroke(&event.keystroke)
     }
 
     pub fn bindings() -> Vec<KeyBinding> {
@@ -133,7 +137,6 @@ mod tests {
     #[test]
     fn bindings_register_global_and_input_shortcuts() {
         let expected = [
-            ("escape", "RootView", UiAction::ClearFocus),
             ("ctrl-s", "RootView", UiAction::Save),
             ("ctrl-z", "RootView", UiAction::Undo),
             ("ctrl-y", "RootView", UiAction::Redo),
@@ -148,6 +151,7 @@ mod tests {
                 Some(action)
             );
         }
+        assert!(!KEY_BINDING_SPECS.iter().any(|&(keys, _)| keys == "escape"));
         assert_eq!(InputRouter::bindings().len(), expected.len());
     }
 }

@@ -1,6 +1,6 @@
 //! Generated private state aggregates. Source is the single project qmodel
 //! `models/sm.qmodel` (package PrivateHsm); regenerate with
-//! `cargo run -p xtask -- gen`. Do not edit generated files directly.
+//! `cargo run -p sm_hub -- generate models/sm.qmodel`. Do not edit generated files directly.
 
 pub mod document_lifecycle;
 pub mod input_context;

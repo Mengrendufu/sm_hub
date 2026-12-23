@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::application::backend_runtime::CommandRouter;
 use crate::application::contracts::{
-    Command, NodeId, OutlineRow, PendingEdit, RenderProjection, RenderSubjectId,
-    SelectionOrigin,
+    CodegenLanguage, Command, NodeId, OutlineKind, OutlineRow, PendingEdit, RenderMode,
+    RenderProjection, RenderSubjectId, SelectionOrigin, WindowKind,
 };
 use crate::application::file_monitor::FileStatus;
 use crate::application::model_editing::ModelEditKind;
@@ -22,8 +22,27 @@ fn temp_path(ext: &str) -> PathBuf {
     dir.join(format!("model.{ext}"))
 }
 
+fn clear_readonly_tree(path: &Path) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_tree(&entry.path());
+            }
+        }
+    }
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
 fn cleanup(path: &Path) {
     if let Some(parent) = path.parent() {
+        clear_readonly_tree(parent);
         let _ = fs::remove_dir_all(parent);
     }
 }
@@ -212,7 +231,10 @@ fn select_node_and_render_subject_semantics() {
     assert_eq!(selection.render, None);
     assert!(router.shell_projection().windows.is_empty());
 
-    // Statechart outline selection opens/retargets the single render window.
+    // Statechart outline selection opens the render window while the
+    // outline/editor selection remains on the statechart. The new render view
+    // starts unfocused (Esc-equivalent), so it does not preselect the
+    // statechart row.
     router
         .dispatch(Command::SelectNode {
             node: statechart_id,
@@ -229,7 +251,7 @@ fn select_node_and_render_subject_semantics() {
     let selection = router.display_projection().selection;
     assert_eq!(selection.selected, Some(statechart_id));
     assert_eq!(selection.outline, Some(statechart_id));
-    assert_eq!(selection.render, Some(statechart_id));
+    assert_eq!(selection.render, None);
 
     let projection = router.render_projection(window.id, &HashSet::new());
     let RenderProjection::Statechart {
@@ -241,7 +263,7 @@ fn select_node_and_render_subject_semantics() {
     else {
         panic!("expected statechart projection");
     };
-    assert_eq!(selected, Some(statechart_id));
+    assert_eq!(selected, None);
     assert!(!layout.rows.is_empty());
     let statechart_row = layout
         .rows
@@ -332,6 +354,272 @@ fn select_node_and_render_subject_semantics() {
     cleanup(&path);
 }
 
+fn multi_statechart_text() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<statechart evt="FlowEvt">
+<initial target="idle"/>
+<state name="idle"/>
+</statechart>
+</class>
+<class name="Alarm">
+<statechart evt="AlarmEvt">
+<initial target="armed"/>
+<state name="armed"/>
+</statechart>
+</class>
+</package>
+</model>
+"#
+}
+
+fn statechart_id_for_class(rows: &[OutlineRow], class_label: &str) -> NodeId {
+    let class_row = find_row(rows, class_label).expect("class row");
+    class_row
+        .children
+        .iter()
+        .find(|row| row.kind == OutlineKind::Statechart)
+        .expect("statechart row")
+        .id
+}
+
+fn file_template_text() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<file path="src/main.rs"><text><![CDATA[fn main() {}]]></text></file>
+<file path="src/lib.rs"/>
+<file path="docs/"/>
+</model>
+"#
+}
+
+#[test]
+fn qmodel_file_templates_open_edit_and_reuse_windows() {
+    let path = temp_path("qmodel");
+    let mut router = open_qmodel(&path, file_template_text());
+    let outline = router.display_projection().outline;
+    let main_row = find_row(&outline, "main.rs").expect("main file row");
+    assert_eq!(main_row.kind, OutlineKind::File);
+    let main_id = main_row.id;
+    let lib_id = find_row(&outline, "lib.rs").expect("lib file row").id;
+    let dir_row = find_row(&outline, "docs/").expect("directory row");
+    assert_eq!(dir_row.kind, OutlineKind::Directory);
+    let dir_id = dir_row.id;
+    assert!(router.shell_projection().windows.is_empty());
+
+    router
+        .dispatch(Command::SelectNode {
+            node: main_id,
+            origin: SelectionOrigin::Outline,
+        })
+        .unwrap();
+    let shell = router.shell_projection();
+    assert_eq!(shell.windows.len(), 1);
+    let main_window = shell.windows[0].clone();
+    assert_eq!(main_window.kind, WindowKind::File);
+    assert_eq!(main_window.subject, RenderSubjectId(main_id));
+    assert_eq!(main_window.title, "file — src/main.rs");
+    assert_eq!(main_window.mode, RenderMode::Diagram);
+    assert_eq!(main_window.bounds.width, 440.0);
+    assert_eq!(main_window.bounds.height, 230.0);
+    assert_eq!(shell.focused_window, Some(main_window.id));
+    let selection = router.display_projection().selection;
+    assert_eq!(selection.selected, Some(main_id));
+    assert_eq!(selection.outline, Some(main_id));
+    assert_eq!(selection.render, Some(main_id));
+    match router.render_projection(main_window.id, &HashSet::new()) {
+        RenderProjection::File { node, path, text } => {
+            assert_eq!(node, main_id);
+            assert_eq!(path, "src/main.rs");
+            assert_eq!(text, "fn main() {}");
+        }
+        other => panic!("expected file projection, got {other:?}"),
+    }
+
+    let edited_text = "fn main() {\n    let x = 1;\n}";
+    router
+        .dispatch(Command::CommitField {
+            node: main_id,
+            target: ModelEditKind::FileText,
+            value: edited_text.into(),
+        })
+        .unwrap();
+    assert!(router.display_projection().dirty);
+    assert_eq!(router.display_projection().selection, selection);
+    assert_eq!(router.shell_projection().windows, shell.windows);
+    match router.render_projection(main_window.id, &HashSet::new()) {
+        RenderProjection::File { node, path, text } => {
+            assert_eq!(node, main_id);
+            assert_eq!(path, "src/main.rs");
+            assert_eq!(text, edited_text);
+        }
+        other => panic!("expected updated file projection, got {other:?}"),
+    }
+
+    // File windows have no RenderMode switch.
+    router
+        .dispatch(Command::ToggleWindowMode(main_window.id))
+        .unwrap();
+    let after_toggle = router.shell_projection();
+    assert_eq!(after_toggle.windows, shell.windows);
+    assert_eq!(
+        after_toggle
+            .windows
+            .iter()
+            .find(|window| window.id == main_window.id)
+            .unwrap()
+            .mode,
+        RenderMode::Diagram
+    );
+    assert_eq!(after_toggle.focused_window, Some(main_window.id));
+
+    // Another file opens its own cascaded window.
+    router
+        .dispatch(Command::SelectNode {
+            node: lib_id,
+            origin: SelectionOrigin::Outline,
+        })
+        .unwrap();
+    let shell_two = router.shell_projection();
+    assert_eq!(shell_two.windows.len(), 2);
+    let lib_window = shell_two
+        .windows
+        .iter()
+        .find(|window| window.subject == RenderSubjectId(lib_id))
+        .expect("lib window")
+        .clone();
+    assert_eq!(lib_window.kind, WindowKind::File);
+    assert_eq!(lib_window.title, "file — src/lib.rs");
+    assert_ne!(lib_window.id, main_window.id);
+    assert_eq!(lib_window.bounds.x, 48.0 + 26.0);
+    assert_eq!(lib_window.bounds.y, 48.0 + 22.0);
+    assert_eq!(shell_two.focused_window, Some(lib_window.id));
+    match router.render_projection(lib_window.id, &HashSet::new()) {
+        RenderProjection::File { node, path, text } => {
+            assert_eq!(node, lib_id);
+            assert_eq!(path, "src/lib.rs");
+            assert_eq!(text, "");
+        }
+        other => panic!("expected empty file projection, got {other:?}"),
+    }
+
+    // Reselecting the first file reuses and raises its window.
+    router
+        .dispatch(Command::SelectNode {
+            node: main_id,
+            origin: SelectionOrigin::Outline,
+        })
+        .unwrap();
+    let shell_three = router.shell_projection();
+    assert_eq!(shell_three.windows.len(), 2);
+    assert_eq!(shell_three.focused_window, Some(main_window.id));
+    assert_eq!(
+        shell_three.windows.last().map(|window| window.id),
+        Some(main_window.id)
+    );
+
+    // Selecting a directory keeps the existing windows and render selection.
+    let before_dir_windows = shell_three.windows.clone();
+    router
+        .dispatch(Command::SelectNode {
+            node: dir_id,
+            origin: SelectionOrigin::Outline,
+        })
+        .unwrap();
+    let dir_selection = router.display_projection().selection;
+    assert_eq!(dir_selection.selected, Some(dir_id));
+    assert_eq!(dir_selection.outline, Some(dir_id));
+    assert_eq!(dir_selection.render, Some(main_id));
+    assert_eq!(router.shell_projection().windows, before_dir_windows);
+
+    cleanup(&path);
+}
+
+#[test]
+fn select_qmodel_statecharts_opens_one_window_per_subject() {
+    let path = temp_path("qmodel");
+    let mut router = open_qmodel(&path, multi_statechart_text());
+    let outline = router.display_projection().outline;
+    let flow_id = statechart_id_for_class(&outline, "Flow");
+    let alarm_id = statechart_id_for_class(&outline, "Alarm");
+
+    router
+        .dispatch(Command::SelectNode {
+            node: flow_id,
+            origin: SelectionOrigin::Outline,
+        })
+        .unwrap();
+    let shell = router.shell_projection();
+    assert_eq!(shell.windows.len(), 1);
+    let flow_window = shell.windows[0].clone();
+    assert_eq!(flow_window.subject, RenderSubjectId(flow_id));
+    assert_eq!(flow_window.title, "Flow");
+    assert_eq!(flow_window.bounds.x, 48.0);
+    assert_eq!(shell.focused_window, Some(flow_window.id));
+
+    router
+        .dispatch(Command::ToggleWindowMode(flow_window.id))
+        .unwrap();
+    assert_eq!(
+        router.shell_projection().windows[0].mode,
+        RenderMode::Source
+    );
+
+    // Selecting another statechart opens a cascaded window and focuses it.
+    router
+        .dispatch(Command::SelectNode {
+            node: alarm_id,
+            origin: SelectionOrigin::Outline,
+        })
+        .unwrap();
+    let shell = router.shell_projection();
+    assert_eq!(shell.windows.len(), 2);
+    let alarm_window = shell
+        .windows
+        .iter()
+        .find(|window| window.subject == RenderSubjectId(alarm_id))
+        .expect("alarm window")
+        .clone();
+    assert_eq!(alarm_window.title, "Alarm");
+    assert_ne!(alarm_window.id, flow_window.id);
+    assert_eq!(alarm_window.bounds.x, 48.0 + 26.0);
+    assert_eq!(alarm_window.bounds.y, 48.0 + 22.0);
+    assert_eq!(shell.focused_window, Some(alarm_window.id));
+    assert_eq!(
+        shell
+            .windows
+            .iter()
+            .find(|window| window.id == flow_window.id)
+            .expect("flow window")
+            .mode,
+        RenderMode::Source
+    );
+
+    // Reselecting the first statechart reuses its window, keeps its mode,
+    // and brings it to the front.
+    router
+        .dispatch(Command::SelectNode {
+            node: flow_id,
+            origin: SelectionOrigin::Outline,
+        })
+        .unwrap();
+    let shell = router.shell_projection();
+    assert_eq!(shell.windows.len(), 2);
+    let flow_again = shell
+        .windows
+        .iter()
+        .find(|window| window.id == flow_window.id)
+        .expect("flow window");
+    assert_eq!(flow_again.subject, RenderSubjectId(flow_id));
+    assert_eq!(flow_again.mode, RenderMode::Source);
+    assert_eq!(shell.focused_window, Some(flow_window.id));
+    assert_eq!(shell.windows.last().map(|window| window.id), Some(flow_window.id));
+
+    cleanup(&path);
+}
+
 #[test]
 fn select_outline_umodel_root_subject_and_component_render_selection() {
     let path = temp_path("umodel");
@@ -359,10 +647,13 @@ fn select_outline_umodel_root_subject_and_component_render_selection() {
     assert_eq!(window.bounds.height, 420.0);
     let display = router.display_projection();
     assert_eq!(display.outline.len(), 1);
-    let package_row = &display.outline[0];
     assert_eq!(display.selection.selected, None);
     assert_eq!(display.selection.outline, None);
-    assert_eq!(display.selection.render, Some(package_row.id));
+    assert_eq!(display.selection.render, None);
+    match router.render_projection(window.id, &HashSet::new()) {
+        RenderProjection::UModelLayout { selected, .. } => assert_eq!(selected, None),
+        other => panic!("unexpected projection: {other:?}"),
+    }
 
     let component_id = find_row(&display.outline, "Window").unwrap().id;
     router
@@ -487,6 +778,17 @@ fn save_pending_is_atomic_and_keeps_selection_and_render_ids() {
     assert_eq!(read_fixture(&path), external);
 
     cleanup(&path);
+}
+
+#[test]
+fn clear_selection_revision_is_observable_when_selection_is_already_empty() {
+    let mut router = CommandRouter::new();
+    let before = router.version();
+    router.dispatch(Command::ClearSelection).unwrap();
+    assert_eq!(router.version(), before.wrapping_add(1));
+    let after_first = router.version();
+    router.dispatch(Command::ClearSelection).unwrap();
+    assert_eq!(router.version(), after_first.wrapping_add(1));
 }
 
 #[test]
@@ -727,6 +1029,196 @@ fn structural_actions_keep_owner_id_and_errors_preserve_text() {
     cleanup(&files_path);
 }
 
+fn codegen_text() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<attribute name="mode" type="u8"/>
+<statechart evt="FlowEvt">
+<initial target="idle"/>
+<state name="idle">
+<tran trig="START" target="running"/>
+</state>
+<state name="running"/>
+</statechart>
+</class>
+</package>
+<file path="gen/flow.txt"><text><![CDATA[$define_sm${Demo::Flow}]]></text></file>
+</model>
+"#
+}
+
+#[test]
+fn codegen_generates_rust_files_readonly_and_reports_status() {
+    let path = temp_path("qmodel");
+    let mut router = open_qmodel(&path, codegen_text());
+
+    let shell = router.shell_projection();
+    assert!(shell.can_generate);
+    assert_eq!(shell.codegen_language, Some(CodegenLanguage::Rust));
+    assert!(router.display_projection().codegen_status.is_none());
+
+    let output = path.parent().unwrap().join("gen/flow.txt");
+    let version = router.version();
+    router
+        .dispatch(Command::GenerateCode {
+            pending: Vec::new(),
+        })
+        .unwrap();
+    assert!(router.version() > version);
+    assert!(!router.display_projection().dirty);
+    let status = router
+        .display_projection()
+        .codegen_status
+        .expect("codegen status");
+    assert!(!status.is_error, "{status:?}");
+    assert!(
+        status.message.contains("Generated 1 file(s)"),
+        "{}",
+        status.message
+    );
+    assert!(output.exists());
+    let content = fs::read_to_string(&output).unwrap();
+    assert!(content.contains("impl HsmTrait for Flow"), "{content}");
+    assert!(fs::metadata(&output).unwrap().permissions().readonly());
+
+    // Second run clears read-only, rewrites, and restores read-only.
+    router
+        .dispatch(Command::GenerateCode {
+            pending: Vec::new(),
+        })
+        .unwrap();
+    let status = router
+        .display_projection()
+        .codegen_status
+        .expect("codegen status");
+    assert!(!status.is_error, "{status:?}");
+    assert!(fs::metadata(&output).unwrap().permissions().readonly());
+
+    cleanup(&path);
+}
+
+#[test]
+fn codegen_language_switch_is_dirty_until_save_and_changes_output() {
+    let path = temp_path("qmodel");
+    let mut router = open_qmodel(&path, codegen_text());
+    let output = path.parent().unwrap().join("gen/flow.txt");
+
+    router
+        .dispatch(Command::GenerateCode {
+            pending: Vec::new(),
+        })
+        .unwrap();
+    assert!(fs::read_to_string(&output)
+        .unwrap()
+        .contains("impl HsmTrait for Flow"));
+
+    router
+        .dispatch(Command::SetCodegenLanguage(CodegenLanguage::C))
+        .unwrap();
+    assert!(router.display_projection().dirty);
+    assert!(router
+        .edit_projection()
+        .source_text
+        .contains("codegen=\"C\""));
+    assert!(read_fixture(&path).contains("codegen=\"Rust\""));
+    assert_eq!(
+        router.shell_projection().codegen_language,
+        Some(CodegenLanguage::C)
+    );
+    assert!(router.display_projection().codegen_status.is_none());
+
+    router
+        .dispatch(Command::Save {
+            pending: Vec::new(),
+        })
+        .unwrap();
+    assert!(read_fixture(&path).contains("codegen=\"C\""));
+    assert!(!router.display_projection().dirty);
+
+    router
+        .dispatch(Command::GenerateCode {
+            pending: Vec::new(),
+        })
+        .unwrap();
+    let content = fs::read_to_string(&output).unwrap();
+    assert!(content.contains("case START_SIG:"), "{content}");
+    let status = router
+        .display_projection()
+        .codegen_status
+        .expect("codegen status");
+    assert!(!status.is_error, "{status:?}");
+    assert!(status.message.contains("for C"), "{}", status.message);
+
+    cleanup(&path);
+}
+
+#[test]
+fn codegen_is_unavailable_for_umodel() {
+    let path = temp_path("umodel");
+    let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Window"/>
+    </package>
+</umodel>
+"#;
+    let mut router = open_qmodel(&path, text);
+    let shell = router.shell_projection();
+    assert!(!shell.can_generate);
+    assert_eq!(shell.codegen_language, None);
+    assert!(router.display_projection().codegen_status.is_none());
+
+    let result = router.dispatch(Command::GenerateCode {
+        pending: Vec::new(),
+    });
+    assert!(result.is_err());
+    let status = router
+        .display_projection()
+        .codegen_status
+        .expect("failure status");
+    assert!(status.is_error);
+    assert!(status.message.contains("Generate failed:"), "{}", status.message);
+    assert!(router
+        .dispatch(Command::SetCodegenLanguage(CodegenLanguage::C))
+        .is_err());
+    assert_eq!(router.shell_projection().codegen_language, None);
+
+    cleanup(&path);
+}
+
+#[test]
+fn codegen_rejects_invalid_output_path() {
+    let path = temp_path("qmodel");
+    let text = codegen_text().replace("gen/flow.txt", "/tmp/evil.c");
+    let mut router = open_qmodel(&path, &text);
+
+    let error = router
+        .dispatch(Command::GenerateCode {
+            pending: Vec::new(),
+        })
+        .expect_err("absolute output path must fail");
+    assert!(error.contains("invalid output path"), "{error}");
+    let status = router
+        .display_projection()
+        .codegen_status
+        .expect("failure status");
+    assert!(status.is_error);
+    assert!(
+        status.message.contains("Generate failed:"),
+        "{}",
+        status.message
+    );
+    assert!(
+        status.message.contains("invalid output path"),
+        "{}",
+        status.message
+    );
+
+    cleanup(&path);
+}
+
 #[test]
 fn pure_backend_modules_have_no_gpui_or_direct_file_io() {
     let pure_modules = [
@@ -776,6 +1268,15 @@ fn pure_backend_modules_have_no_gpui_or_direct_file_io() {
     ] {
         assert!(!source.contains("gpui"), "{name} referenced GPUI");
     }
+    let codegen_source = include_str!("codegen_runtime.rs");
+    assert!(
+        !codegen_source.contains("gpui"),
+        "codegen_runtime.rs referenced GPUI"
+    );
+    assert!(
+        codegen_source.contains("fs::write"),
+        "codegen runtime owns read-only artifact writes"
+    );
     let app_state = include_str!("../ui/app_state.rs");
     assert!(app_state.contains("use gpui_kit::*;"), "AppState is the GPUI bridge");
     assert!(app_state.contains("CommandRouter"), "AppState delegates only to CommandRouter");

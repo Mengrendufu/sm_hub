@@ -1,4 +1,5 @@
 pub mod backend_runtime;
+pub mod codegen_runtime;
 pub mod contracts;
 pub mod document_runtime;
 pub mod file_monitor;

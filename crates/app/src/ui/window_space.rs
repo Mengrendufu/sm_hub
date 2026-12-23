@@ -9,7 +9,8 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::ui::app_state::AppState;
-use crate::application::contracts::{Command, FloatingBounds, RenderMode, WindowId};
+use crate::application::contracts::{Command, FloatingBounds, RenderMode, WindowId, WindowKind};
+use crate::ui::file_editor_pane::FileEditorPane;
 use crate::ui::render_pane::RenderPane;
 
 const MIN_WINDOW_W: f32 = 240.0;
@@ -45,6 +46,7 @@ pub struct WindowSpace {
     app: Entity<AppState>,
     editor: Entity<EditorState>,
     render_views: HashMap<WindowId, Entity<RenderPane>>,
+    file_views: HashMap<WindowId, Entity<FileEditorPane>>,
     canvas_size: Rc<Cell<(f32, f32)>>,
     drag: Option<DragState>,
     resize: Option<ResizeState>,
@@ -76,6 +78,7 @@ impl WindowSpace {
             app,
             editor,
             render_views: HashMap::new(),
+            file_views: HashMap::new(),
             canvas_size: Rc::new(Cell::new((0.0, 0.0))),
             drag: None,
             resize: None,
@@ -322,8 +325,10 @@ impl Render for WindowSpace {
         let (canvas_w, canvas_h) = self.canvas_size.get();
         let windows = shell.windows;
         let focused = shell.focused_window;
-        let active_ids: HashSet<WindowId> = windows.iter().map(|window| window.id).collect();
+        let active_ids: HashSet<WindowId> =
+            windows.iter().map(|window_view| window_view.id).collect();
         self.render_views.retain(|id, _| active_ids.contains(id));
+        self.file_views.retain(|id, _| active_ids.contains(id));
         let canvas_size = self.canvas_size.clone();
 
         let mut canvas = div()
@@ -365,15 +370,15 @@ impl Render for WindowSpace {
             );
         }
 
-        for window in windows {
-            let bounds = clamp_display_bounds(window.bounds, canvas_w, canvas_h);
-            let active = focused == Some(window.id);
-            let drag_id = window.id;
-            let close_id = window.id;
-            let focus_id = window.id;
+        for window_view in windows {
+            let bounds = clamp_display_bounds(window_view.bounds, canvas_w, canvas_h);
+            let active = focused == Some(window_view.id);
+            let drag_id = window_view.id;
+            let close_id = window_view.id;
+            let focus_id = window_view.id;
             let start_bounds = bounds;
 
-            let title_bar = h_flex()
+            let mut title_bar = h_flex()
                 .w_full()
                 .flex_none()
                 .items_center()
@@ -391,7 +396,7 @@ impl Render for WindowSpace {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(
                     div()
-                        .id(ElementId::Name(format!("win-title-{}", window.id).into()))
+                        .id(ElementId::Name(format!("win-title-{}", window_view.id).into()))
                         .flex_1()
                         .h_full()
                         .min_w(px(0.0))
@@ -404,14 +409,15 @@ impl Render for WindowSpace {
                                 this.begin_drag(drag_id, event.position, start_bounds, cx);
                             }),
                         )
-                        .child(div().truncate().child(window.title.clone())),
-                )
-                .child(
+                        .child(div().truncate().child(window_view.title.clone())),
+                );
+            if window_view.kind != WindowKind::File {
+                title_bar = title_bar.child(
                     Button::new(ElementId::Name(
-                        format!("win-source-toggle-{}", window.id).into(),
+                        format!("win-source-toggle-{}", window_view.id).into(),
                     ))
                     .child("</>")
-                    .tooltip(if window.mode == RenderMode::Source {
+                    .tooltip(if window_view.mode == RenderMode::Source {
                         "Diagram"
                     } else {
                         "Model source"
@@ -419,75 +425,92 @@ impl Render for WindowSpace {
                     .accessibility_label("Toggle model source")
                     .ghost()
                     .with_size(Size::Small)
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.toggle_render_source(focus_id, cx);
-                        },
-                    )),
-                )
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("win-close-{}", window.id).into()))
-                        .cursor_pointer()
-                        .px_1()
-                        .hover(|this| {
-                            this.bg(cx.theme().button_danger)
-                                .text_color(cx.theme().button_danger_foreground)
-                        })
-                        .child("×")
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.close_window(close_id, cx);
-                        })),
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_render_source(focus_id, cx);
+                    })),
                 );
+            }
+            title_bar = title_bar.child(
+                div()
+                    .id(ElementId::Name(format!("win-close-{}", window_view.id).into()))
+                    .cursor_pointer()
+                    .px_1()
+                    .hover(|this| {
+                        this.bg(cx.theme().button_danger)
+                            .text_color(cx.theme().button_danger_foreground)
+                    })
+                    .child("×")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.close_window(close_id, cx);
+                    })),
+            );
 
-            let body_content = match window.mode {
-                RenderMode::Source => {
-                    if has_document {
+            let body_content = if window_view.kind == WindowKind::File {
+                let view = if let Some(view) = self.file_views.get(&window_view.id) {
+                    view.clone()
+                } else {
+                    let app = self.app.clone();
+                    let window_id = window_view.id;
+                    let view = cx.new(|cx| FileEditorPane::new(app, window_id, window, cx));
+                    self.file_views.insert(window_id, view.clone());
+                    view
+                };
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(view)
+                    .into_any_element()
+            } else {
+                match window_view.mode {
+                    RenderMode::Source => {
+                        if has_document {
+                            div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .p_1()
+                                .child(
+                                    Editor::new(&self.editor)
+                                        .w_full()
+                                        .h_full()
+                                        .with_size(Size::Small),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .p_3()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No document opened")
+                                .into_any_element()
+                        }
+                    }
+                    RenderMode::Diagram => {
+                        let view = if let Some(view) = self.render_views.get(&window_view.id) {
+                            view.clone()
+                        } else {
+                            let app = self.app.clone();
+                            let window_id = window_view.id;
+                            let view = cx.new(|cx| RenderPane::new(app, window_id, cx));
+                            self.render_views.insert(window_id, view.clone());
+                            view
+                        };
                         div()
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
-                            .p_1()
-                            .child(
-                                Editor::new(&self.editor)
-                                    .w_full()
-                                    .h_full()
-                                    .with_size(Size::Small),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .w_full()
-                            .p_3()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No document opened")
+                            .child(view)
                             .into_any_element()
                     }
-                }
-                RenderMode::Diagram => {
-                    let view = if let Some(view) = self.render_views.get(&window.id) {
-                        view.clone()
-                    } else {
-                        let app = self.app.clone();
-                        let window_id = window.id;
-                        let view = cx.new(|cx| RenderPane::new(app, window_id, cx));
-                        self.render_views.insert(window_id, view.clone());
-                        view
-                    };
-                    div()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .w_full()
-                        .child(view)
-                        .into_any_element()
                 }
             };
 
             let body = v_flex()
-                .id(ElementId::Name(format!("float-win-{}", window.id).into()))
+                .id(ElementId::Name(format!("float-win-{}", window_view.id).into()))
                 .absolute()
                 .left(px(bounds.x))
                 .top(px(bounds.y))
@@ -521,7 +544,7 @@ impl Render for WindowSpace {
             let body = body
                 .child(Self::resize_zone(
                     cx,
-                    window.id,
+                    window_view.id,
                     "left",
                     ResizeEdges {
                         left: true,
@@ -539,7 +562,7 @@ impl Render for WindowSpace {
                 ))
                 .child(Self::resize_zone(
                     cx,
-                    window.id,
+                    window_view.id,
                     "right",
                     ResizeEdges {
                         right: true,
@@ -557,7 +580,7 @@ impl Render for WindowSpace {
                 ))
                 .child(Self::resize_zone(
                     cx,
-                    window.id,
+                    window_view.id,
                     "top",
                     ResizeEdges {
                         top: true,
@@ -575,7 +598,7 @@ impl Render for WindowSpace {
                 ))
                 .child(Self::resize_zone(
                     cx,
-                    window.id,
+                    window_view.id,
                     "bottom",
                     ResizeEdges {
                         bottom: true,
@@ -593,7 +616,7 @@ impl Render for WindowSpace {
                 ))
                 .child(Self::resize_zone(
                     cx,
-                    window.id,
+                    window_view.id,
                     "tl",
                     ResizeEdges {
                         left: true,
@@ -612,7 +635,7 @@ impl Render for WindowSpace {
                 ))
                 .child(Self::resize_zone(
                     cx,
-                    window.id,
+                    window_view.id,
                     "tr",
                     ResizeEdges {
                         right: true,
@@ -631,7 +654,7 @@ impl Render for WindowSpace {
                 ))
                 .child(Self::resize_zone(
                     cx,
-                    window.id,
+                    window_view.id,
                     "bl",
                     ResizeEdges {
                         left: true,
@@ -650,7 +673,7 @@ impl Render for WindowSpace {
                 ))
                 .child(Self::resize_zone(
                     cx,
-                    window.id,
+                    window_view.id,
                     "br",
                     ResizeEdges {
                         right: true,

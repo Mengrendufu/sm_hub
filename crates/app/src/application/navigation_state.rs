@@ -35,6 +35,12 @@ impl NavigationState {
     }
 
     pub fn clear(&mut self) -> bool {
-        self.set(SelectionProjection::default())
+        let changed = self.set(SelectionProjection::default());
+        if !changed {
+            // An explicit clear is still an observable focus boundary: render
+            // views rely on the projection revision to drop local hover focus.
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
     }
 }

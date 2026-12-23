@@ -13,6 +13,7 @@ use crate::application::model_core::{ModelFormat, ParsedModel};
 pub enum ModelEditKind {
     Attribute(&'static str),
     Block(&'static str),
+    FileText,
     Params,
     Target,
     History,
@@ -461,9 +462,8 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
             }
             if n.tag == "choice" {
                 edits.push(qmodel_block(doc, node, "guard", "Guard"));
-            } else {
-                edits.push(qmodel_block(doc, node, "action", "Action"));
             }
+            edits.push(qmodel_block(doc, node, "action", "Action"));
             edits
         }
         "file" => vec![qmodel_attr(doc, node, "path", "Path")],
@@ -669,6 +669,28 @@ fn normalize_block_lines(value: &str) -> Vec<String> {
     normalized.split('\n').map(str::to_string).collect()
 }
 
+fn apply_qmodel_block(doc: &mut qxml::Doc, node: usize, tag: &str, value: &str) {
+    let lines = normalize_block_lines(value);
+    if lines.is_empty() || lines.iter().all(|line| line.trim().is_empty()) {
+        let mut children = std::mem::take(&mut doc.nodes[node].children);
+        children.retain(|&child| doc.nodes[child].tag != tag);
+        doc.nodes[node].children = children;
+    } else if let Some(child) = doc.nodes[node]
+        .children
+        .iter()
+        .copied()
+        .find(|&child| doc.nodes[child].tag == tag)
+    {
+        doc.nodes[child].lines = Some(lines);
+        doc.nodes[child].self_closed = false;
+    } else {
+        let child_idx = doc.nodes.len();
+        doc.nodes
+            .push(new_q_node(tag, Vec::new(), Some(node), Some(lines), false));
+        doc.nodes[node].children.push(child_idx);
+    }
+}
+
 fn set_attribute(
     attrs: &mut Vec<(String, String)>,
     name: &str,
@@ -735,25 +757,13 @@ fn apply_qmodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
             if tag.is_empty() {
                 return Err(edit_error("unsupported editable block"));
             }
-            let lines = normalize_block_lines(&spec.value);
-            if lines.is_empty() || lines.iter().all(|line| line.trim().is_empty()) {
-                let mut children = std::mem::take(&mut doc.nodes[node].children);
-                children.retain(|&child| doc.nodes[child].tag != tag);
-                doc.nodes[node].children = children;
-            } else if let Some(child) = doc.nodes[node]
-                .children
-                .iter()
-                .copied()
-                .find(|&child| doc.nodes[child].tag == tag)
-            {
-                doc.nodes[child].lines = Some(lines);
-                doc.nodes[child].self_closed = false;
-            } else {
-                let child_idx = doc.nodes.len();
-                doc.nodes
-                    .push(new_q_node(tag, Vec::new(), Some(node), Some(lines), false));
-                doc.nodes[node].children.push(child_idx);
+            apply_qmodel_block(&mut doc, node, tag, &spec.value);
+        }
+        ModelEditKind::FileText => {
+            if doc.nodes[node].tag != "file" {
+                return Err(edit_error("file text edit requires a file element"));
             }
+            apply_qmodel_block(&mut doc, node, "text", &spec.value);
         }
         ModelEditKind::Target => {
             let tag = doc.nodes[node].tag.as_str();
@@ -868,6 +878,9 @@ fn apply_umodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
         }
         ModelEditKind::History => {
             return Err(edit_error("history edit is not supported for umodel"));
+        }
+        ModelEditKind::FileText => {
+            return Err(edit_error("file text edit is not supported for umodel"));
         }
         ModelEditKind::Block(tag) => {
             if tag.is_empty() {
@@ -1866,6 +1879,102 @@ mod tests {
     }
 
     #[test]
+    fn qmodel_file_text_edits_create_replace_and_remove() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo"/>
+<file path="src/main.rs"/>
+</model>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::QModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let file = named_node_q_file(&doc, "src/main.rs");
+        let path = path_for_node(&parsed, file).unwrap();
+
+        let create = ModelEditSpec {
+            path: path.clone(),
+            target: ModelEditKind::FileText,
+            value: "fn main() {\n    let x = 1;\n}".into(),
+        };
+        let created = ModelEditing::apply(ModelFormat::QModel, text, &create).unwrap();
+        assert!(created.contains("<text><![CDATA["));
+        assert!(created.contains("fn main() {"));
+        assert!(created.contains("let x = 1;"));
+        assert_valid_model(ModelFormat::QModel, &created);
+
+        let parsed_created = ModelCore::parse(ModelFormat::QModel, &created).unwrap();
+        let doc_created = match &parsed_created {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let file_created = named_node_q_file(&doc_created, "src/main.rs");
+        assert_eq!(
+            qmodel_core::xml::block_text(&doc_created, file_created, "text").as_deref(),
+            Some("fn main() {\n    let x = 1;\n}")
+        );
+
+        let replace = ModelEditSpec {
+            path: path_for_node(&parsed_created, file_created).unwrap(),
+            target: ModelEditKind::FileText,
+            value: "fn main() {\n    let x = 2;\n}\n".into(),
+        };
+        let replaced = ModelEditing::apply(ModelFormat::QModel, &created, &replace).unwrap();
+        assert!(!replaced.contains("let x = 1;"));
+        assert!(replaced.contains("let x = 2;"));
+        assert_eq!(replaced.matches("<text>").count(), 1);
+        assert_valid_model(ModelFormat::QModel, &replaced);
+
+        let parsed_replaced = ModelCore::parse(ModelFormat::QModel, &replaced).unwrap();
+        let doc_replaced = match &parsed_replaced {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let file_replaced = named_node_q_file(&doc_replaced, "src/main.rs");
+        let remove = ModelEditSpec {
+            path: path_for_node(&parsed_replaced, file_replaced).unwrap(),
+            target: ModelEditKind::FileText,
+            value: " \n\t".into(),
+        };
+        let removed = ModelEditing::apply(ModelFormat::QModel, &replaced, &remove).unwrap();
+        assert!(!removed.contains("<text>"));
+        assert!(removed.contains("<file path=\"src/main.rs\"/>"));
+        assert_valid_model(ModelFormat::QModel, &removed);
+
+        let package = named_node_q(&doc, "package", "Demo");
+        let wrong = ModelEditSpec {
+            path: path_for_node(&parsed, package).unwrap(),
+            target: ModelEditKind::FileText,
+            value: "text".into(),
+        };
+        let error = ModelEditing::apply(ModelFormat::QModel, text, &wrong).unwrap_err();
+        assert!(error.message.contains("file element"), "{error}");
+    }
+
+    #[test]
+    fn umodel_rejects_file_text_edit() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<umodel format="umodel-1">
+    <package name="App"/>
+</umodel>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let package = named_node_u(&doc, "package", "App");
+        let spec = ModelEditSpec {
+            path: path_for_node(&parsed, package).unwrap(),
+            target: ModelEditKind::FileText,
+            value: "text".into(),
+        };
+        assert!(ModelEditing::apply(ModelFormat::UModel, text, &spec).is_err());
+    }
+
+    #[test]
     fn qmodel_attribute_and_block_edits_canonicalize_and_reparse() {
         let text = r#"<?xml version="1.0" encoding="UTF-8"?>
 <model format="qmodel-1" framework="qpc" codegen="Rust">
@@ -2383,6 +2492,43 @@ mod tests {
             .unwrap();
         let choice_edits = editable_fields(&parsed4, first_choice);
         assert!(choice_edits.iter().any(|edit| edit.label == "Guard"));
+        assert!(choice_edits.iter().any(|edit| edit.label == "Action"));
+        let action_edit = choice_edits
+            .iter()
+            .find(|edit| edit.label == "Action")
+            .unwrap();
+        let with_action = ModelEditing::apply(
+            ModelFormat::QModel,
+            &fourth,
+            &ModelEditSpec {
+                path: path_for_node(&parsed4, first_choice).unwrap(),
+                target: action_edit.target,
+                value: "me->count += 1;".into(),
+            },
+        )
+        .unwrap();
+        assert_valid_model(ModelFormat::QModel, &with_action);
+        let parsed_action = ModelCore::parse(ModelFormat::QModel, &with_action).unwrap();
+        let doc_action = match &parsed_action {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let x_action = find_tran(doc_action, "X");
+        let first_action_branch = child_node_q(doc_action, x_action, "choice");
+        assert_eq!(
+            qmodel_core::xml::block_text(doc_action, first_action_branch, "guard").as_deref(),
+            Some("g1")
+        );
+        assert_eq!(
+            qmodel_core::xml::block_text(doc_action, first_action_branch, "action").as_deref(),
+            Some("me->count += 1;")
+        );
+        let child_tags: Vec<_> = doc_action.nodes[first_action_branch]
+            .children
+            .iter()
+            .map(|&child| doc_action.nodes[child].tag.as_str())
+            .collect();
+        assert_eq!(child_tags, vec!["guard", "action"]);
 
         let parsed4_x = ModelCore::parse(ModelFormat::QModel, &fourth).unwrap();
         let doc4_x = match &parsed4_x {

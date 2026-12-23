@@ -1,6 +1,7 @@
 pub mod app_state;
 pub mod action_bar;
 pub mod element_menu;
+pub mod file_editor_pane;
 pub mod files_ops;
 pub mod input_router;
 pub mod inspector_pane;

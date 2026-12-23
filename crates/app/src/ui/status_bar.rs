@@ -75,6 +75,21 @@ impl Render for StatusBar {
             bar = bar.child(div().child("No model open"));
         }
 
+        if let Some(status) = projection.codegen_status {
+            let color = if status.is_error {
+                theme.danger
+            } else {
+                theme.muted_foreground
+            };
+            bar = bar.child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(color)
+                    .child(status.message),
+            );
+        }
+
         bar.child(div().flex_1())
             .child(div().flex_none().child("sm_hub"))
     }

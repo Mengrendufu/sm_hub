@@ -2,7 +2,7 @@
 //! render subject, title, and display mode. No GPUI types or document data.
 
 use crate::application::contracts::{
-    FloatingBounds, RenderMode, RenderSubjectId, WindowId, WindowView,
+    FloatingBounds, RenderMode, RenderSubjectId, WindowId, WindowKind, WindowView,
 };
 use crate::application::private_hsms::{WindowPhase, WindowSessionEvt, WindowSessionHsm};
 use std::collections::HashMap;
@@ -14,6 +14,7 @@ pub struct WindowEntry {
     pub bounds: FloatingBounds,
     pub subject: RenderSubjectId,
     pub mode: RenderMode,
+    pub kind: WindowKind,
 }
 
 pub struct WindowRuntime {
@@ -56,6 +57,7 @@ impl WindowRuntime {
                 window.title = title;
                 window.subject = subject;
                 window.mode = RenderMode::Diagram;
+                window.kind = WindowKind::Render;
             }
             if !self.focus_window_inner(id) {
                 self.focused = Some(id);
@@ -71,6 +73,47 @@ impl WindowRuntime {
             return id;
         }
 
+        self.open_new(subject, WindowKind::Render, title, size_hint)
+    }
+
+    /// Open a floating window for `subject` with the requested `kind`, or
+    /// bring the existing matching window forward without changing its mode.
+    pub fn open_for_subject(
+        &mut self,
+        subject: RenderSubjectId,
+        kind: WindowKind,
+        title: String,
+        size_hint: (f32, f32),
+    ) -> WindowId {
+        if let Some(id) = self
+            .windows
+            .iter()
+            .find(|window| window.subject == subject && window.kind == kind)
+            .map(|window| window.id)
+        {
+            let mut title_changed = false;
+            if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
+                if window.title != title {
+                    window.title = title;
+                    title_changed = true;
+                }
+            }
+            if !self.focus_window_inner(id) && title_changed {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return id;
+        }
+
+        self.open_new(subject, kind, title, size_hint)
+    }
+
+    fn open_new(
+        &mut self,
+        subject: RenderSubjectId,
+        kind: WindowKind,
+        title: String,
+        size_hint: (f32, f32),
+    ) -> WindowId {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let step = (self.cascade % 6) as f32;
@@ -87,6 +130,7 @@ impl WindowRuntime {
             bounds,
             subject,
             mode: RenderMode::Diagram,
+            kind,
         });
         self.sessions.insert(id, WindowSessionHsm::new());
         self.focused = Some(id);
@@ -98,6 +142,9 @@ impl WindowRuntime {
         let Some(window) = self.windows.iter_mut().find(|window| window.id == id) else {
             return false;
         };
+        if window.kind == WindowKind::File {
+            return false;
+        }
         let session = self
             .sessions
             .entry(id)
@@ -199,6 +246,7 @@ impl WindowRuntime {
                 bounds: window.bounds,
                 subject: window.subject,
                 mode: window.mode,
+                kind: window.kind,
             })
             .collect()
     }

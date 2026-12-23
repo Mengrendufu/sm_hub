@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 
+use crate::application::codegen_runtime::CodegenRuntime;
 use crate::application::contracts::{
     DisplayProjection, EditProjection, NodeId, RenderProjection, ShellProjection, WindowId,
 };
 use crate::application::document_runtime::DocumentRuntime;
-use crate::application::model_core::ParsedModel;
+use crate::application::model_core::{ModelFormat, ParsedModel};
 use crate::application::model_layout::ModelLayout;
 use crate::application::navigation_state::NavigationState;
 use crate::application::window_runtime::WindowRuntime;
@@ -30,6 +31,8 @@ impl ProjectionService {
             can_redo: document.can_redo(),
             can_move_up,
             can_move_down,
+            can_generate: document.format() == Some(ModelFormat::QModel),
+            codegen_language: document.codegen_language(),
             windows: windows.window_views(),
             focused_window: windows.focused(),
         }
@@ -38,6 +41,7 @@ impl ProjectionService {
     pub fn display(
         document: &DocumentRuntime,
         navigation: &NavigationState,
+        codegen: &CodegenRuntime,
     ) -> DisplayProjection {
         DisplayProjection {
             has_document: document.has_document(),
@@ -49,6 +53,7 @@ impl ProjectionService {
             error: document.error().map(str::to_string),
             outline: document.outline().to_vec(),
             selection: navigation.selection(),
+            codegen_status: codegen.status().cloned(),
         }
     }
 
@@ -72,9 +77,18 @@ impl ProjectionService {
         window: WindowId,
         folded: &HashSet<NodeId>,
     ) -> RenderProjection {
+        let subject = windows.window(window).map(|entry| entry.subject);
+        if let Some(subject) = subject
+            && let Some((path, text)) = document.file_template_for_subject(subject)
+        {
+            return RenderProjection::File {
+                node: subject.0,
+                path,
+                text,
+            };
+        }
         let selected = navigation.render();
         let folded_keys = document.folded_layout_keys(folded);
-        let subject = windows.window(window).map(|entry| entry.subject);
         let node_ids = document.catalog().node_ids().to_vec();
 
         match document.parsed() {

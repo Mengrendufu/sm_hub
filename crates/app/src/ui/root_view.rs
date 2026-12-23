@@ -106,6 +106,7 @@ impl RootView {
             this.action_bar.update(cx, |bar, cx| {
                 bar.set_history_state(shell.can_undo, shell.can_redo, cx);
                 bar.set_move_state(shell.can_move_up, shell.can_move_down, cx);
+                bar.set_codegen_state(shell.can_generate, shell.codegen_language, cx);
             });
             cx.notify();
         });
@@ -132,6 +133,15 @@ impl RootView {
             |this, _, event: &ActionBarEvent, _window, cx| match event {
                 ActionBarEvent::Undo => this.dispatch(Command::Undo, cx),
                 ActionBarEvent::Redo => this.dispatch(Command::Redo, cx),
+                ActionBarEvent::Generate => {
+                    let pending = this
+                        .inspector
+                        .update(cx, |pane, cx| pane.pending_edits(cx));
+                    this.dispatch(Command::GenerateCode { pending }, cx);
+                }
+                ActionBarEvent::LanguageChanged(language) => {
+                    this.dispatch(Command::SetCodegenLanguage(*language), cx);
+                }
                 ActionBarEvent::MoveUp | ActionBarEvent::MoveDown => {
                     let delta = match event {
                         ActionBarEvent::MoveUp => -1,
@@ -211,7 +221,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn dispatch_ui_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
+    pub(crate) fn dispatch_ui_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
         let event = match action {
             UiAction::Save => InputContextEvt::SAVE_SIG,
             UiAction::ClearFocus => InputContextEvt::ESCAPE_SIG,
