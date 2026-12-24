@@ -8,6 +8,8 @@ license.workspace = true
 qmodel-core = { path = "../qmodel-core" }
 umodel-core = { path = "../umodel-core" }
 rs_hsm_ = { path = "../../../rs_hsm_" }
+notify = "=9.0.1"
+async-channel = "=2.5.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "tree-sitter-c", "tree-sitter-rust"] }

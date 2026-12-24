@@ -551,7 +551,7 @@ pub(crate) fn attr_order(tag: &str) -> &'static [&'static str] {
         "package" | "subsystem" | "component" => &["name"],
         "interface" => &["name", "role"],
         "attribute" | "operation" => &["name", "type"],
-        "dependency" | "realize" => &["from", "to", "label"],
+        "dependency" | "realize" => &["to", "label"],
         _ if is_block(tag) => &[],
         _ => &[],
     }

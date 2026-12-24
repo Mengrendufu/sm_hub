@@ -207,7 +207,7 @@ fn short_ref(key: &str) -> &str {
 struct OutDep {
     node: usize,
     kind: RelKind,
-    to_key: String,
+    to_key: Option<String>,
 }
 
 pub fn layout(doc: &Doc, folded: &HashSet<String>) -> Layout {
@@ -227,12 +227,14 @@ pub fn layout(doc: &Doc, folded: &HashSet<String>) -> Layout {
         let Some(kind) = RelKind::from_tag(&n.tag) else {
             continue;
         };
-        let Some(from_key) = attr(doc, i, "from").and_then(|v| resolve(&refs, v)) else {
+        let Some(parent) = n.parent else {
             continue;
         };
-        let Some(to_key) = attr(doc, i, "to").and_then(|v| resolve(&refs, v)) else {
+        if !crate::is_named(&doc.nodes[parent].tag) {
             continue;
-        };
+        }
+        let from_key = node_key(doc, parent);
+        let to_key = attr(doc, i, "to").and_then(|v| resolve(&refs, v));
         outgoing.entry(from_key).or_default().push(OutDep {
             node: i,
             kind,
@@ -335,11 +337,31 @@ pub fn layout(doc: &Doc, folded: &HashSet<String>) -> Layout {
                 for dep in deps {
                     let dkey = node_key(doc, dep.node);
                     let label_attr = attr(doc, dep.node, "label").unwrap_or("");
-                    let target_disp = short_ref(&dep.to_key);
-                    let meta = if label_attr.is_empty() {
-                        format!("→ {}", target_disp)
-                    } else {
-                        format!("→ {} · {}", target_disp, label_attr)
+                    let (target_key, meta) = match &dep.to_key {
+                        Some(to_key) => {
+                            let target_disp = short_ref(to_key);
+                            let meta = if label_attr.is_empty() {
+                                format!("→ {}", target_disp)
+                            } else {
+                                format!("→ {} · {}", target_disp, label_attr)
+                            };
+                            (to_key.clone(), meta)
+                        }
+                        None => {
+                            let raw = attr(doc, dep.node, "to")
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty());
+                            let base = match raw {
+                                Some(raw) => format!("no target (unresolved {})", raw),
+                                None => "no target".to_string(),
+                            };
+                            let meta = if label_attr.is_empty() {
+                                base
+                            } else {
+                                format!("{} · {}", base, label_attr)
+                            };
+                            (String::new(), meta)
+                        }
                     };
                     let idx = rows.len();
                     row_of.insert(dkey.clone(), idx);
@@ -352,7 +374,7 @@ pub fn layout(doc: &Doc, folded: &HashSet<String>) -> Layout {
                         label: dep.kind.label().to_string(),
                         meta,
                         doc: note_text(doc, dep.node),
-                        target: dep.to_key.clone(),
+                        target: target_key,
                         can_fold: false,
                         folded: false,
                         parent_row: Some(ri),
@@ -380,6 +402,9 @@ pub fn layout(doc: &Doc, folded: &HashSet<String>) -> Layout {
         let Some(kind) = row.kind.rel_kind() else {
             continue;
         };
+        if row.target.is_empty() {
+            continue;
+        }
         let Some(&tr) = row_of.get(&row.target) else {
             continue;
         };
@@ -433,7 +458,6 @@ pub struct ElementInfo {
     pub code: String,
     pub note: String,
     pub role: String,
-    pub from: String,
     pub to: String,
     pub label: String,
     pub line: usize,
@@ -452,7 +476,6 @@ pub fn info_for_key(doc: &Doc, key: &str) -> Option<ElementInfo> {
         code: block_text(doc, node, "code").unwrap_or_default(),
         note,
         role: attr(doc, node, "role").unwrap_or("").to_string(),
-        from: attr(doc, node, "from").unwrap_or("").to_string(),
         to: attr(doc, node, "to").unwrap_or("").to_string(),
         label: attr(doc, node, "label").unwrap_or("").to_string(),
         line: n.line,

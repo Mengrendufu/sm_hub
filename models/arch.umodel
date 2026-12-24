@@ -5,11 +5,13 @@
     <package name="Application">
 
         <note><![CDATA[
-架构基线（当前实现遵循）：以 .qmodel/.umodel 模型文件为唯一权威，显示、编辑、渲染各自正交；前端（GPUI 与 CLI 适配器）只作为事件入口，GUI 侧再承担投影渲染面，后端是纯 Rust 状态与算法；只有保存成功写入权威文件后才闭合编辑闭环。
+架构基线（当前实现遵循）：以 .qmodel/.umodel 模型文件为唯一权威，显示、编辑、渲染各自正交；前端（GPUI 与 CLI 适配器）只作为事件入口，GUI 侧再承担投影渲染面，后端是纯 Rust 状态与算法；只有保存成功写入权威文件后才闭合编辑闭环。外部磁盘修改优先于本地临时编辑：检测到文件变化时以磁盘内容为权威重新加载并丢弃本地编辑与历史，保存遇到外部变化时拒绝写入并立即加载外部内容。
 
-权威与所有权：ModelFileStore 唯一拥有磁盘模型文件与磁盘基线（内部 FileMonitor 为基线实现）；DocumentRuntime 唯一拥有当前文档的工作文本、解析快照、稳定 NodeId 目录和历史；NavigationState 唯一拥有持久选择 NodeId；WindowRuntime 唯一拥有浮动窗口集合、焦点、z-order、bounds、内容模式与 RenderSubjectId；ProjectionService 只拥有由这些权威状态按需派生的不可变投影；Frontend 的 AppBridge 是唯一 GPUI Entity 适配层，只包装 CommandRouter 并提供 IAppFacade，Cli 是唯一无窗口进程参数适配器并复用同一 CommandRouter；Shell/Display/Edit/Render 只拥有本地瞬态 UI 状态（hover、折叠、焦点环、未提交草稿）。没有任何组件持有模型文件的第二份权威副本，也没有显示 key…
+关系归属：dependency 写在源 package/subsystem/component/interface 元素内部，realize 只写在源 subsystem/component 元素内部（package/interface 不可拥有 realize）；源路径由父元素推导；to 可选，缺省表示尚未绑定目标，空 to 非法；dependency 目标限定为 component/interface/subsystem，realize 目标仅限 interface；realize 与 dependency 同样形成关系边，供后续反向依赖接口的关系图表达使用。
 
-正交与依赖环：Frontend 的 Display、Edit、Render 三者互不依赖，只分别读取自己的投影切片并经由 AppBridge/IAppFacade 发命令；Shell 只负责组合和输入路由；Cli 只依赖 CommandRouter 的命令与投影网关。依赖严格单向：Frontend 视图 → AppBridge → Backend 公共接口，Cli → Backend 公共接口；CommandRouter → 状态所有者；状态所有者 → 模型算法/文件存储；ProjectionService → 只读查询与布局；禁止 Backend → Frontend、禁止状态所有者 → ProjectionService、禁止投影写入权威状态、禁止任何反向依赖环。
+权威与所有权：ModelFileStore 唯一拥有磁盘模型文件与磁盘基线（内部 FileMonitor 为基线实现）；DocumentRuntime 唯一拥有当前文档的工作文本、解析快照、稳定 NodeId 目录和历史；NavigationState 唯一拥有持久选择 NodeId；WindowRuntime 唯一拥有浮动窗口集合、焦点、z-order、bounds、内容模式与 RenderSubjectId；ProjectionService 只拥有由这些权威状态按需派生的不可变投影；Frontend 的 AppBridge 是唯一 GPUI Entity 适配层，只包装 CommandRouter 并提供 IAppFacade，Cli 是唯一无窗口进程参数适配器并复用同一 CommandRouter；Shell/Display/Edit/Render 只拥有本地瞬态 UI 状态（hover、折叠、焦点环、未提交草稿）。没有任何组件持有模型文件的第二份权威副本，也没有显示 key…。FileWatcher 只作为 Frontend 平台事件源持有 notify watcher、目标路径与合并唤醒通道，不持有模型、基线、窗口、选择或投影状态，不读取或写入模型文件字节，也不依赖 Backend、CommandRouter 或 GPUI。
+
+正交与依赖环：Frontend 的 Display、Edit、Render 三者互不依赖，只分别读取自己的投影切片并经由 AppBridge/IAppFacade 发命令；Shell 只负责组合和输入路由；Cli 只依赖 CommandRouter 的命令与投影网关。依赖严格单向：Frontend 视图 → AppBridge → Backend 公共接口，Cli → Backend 公共接口；CommandRouter → 状态所有者；状态所有者 → 模型算法/文件存储；ProjectionService → 只读查询与布局；禁止 Backend → Frontend、禁止状态所有者 → ProjectionService、禁止投影写入权威状态、禁止任何反向依赖环。Frontend 内 Shell 额外依赖 FileWatcher::IFileWatch：FileWatcher 只发出合并路径变化 wake，由 Shell 事件任务去抖后经 IAppFacade 提交 Command::PollExternal，并保留 5s 低频轮询兜底；FileWatcher 不直接依赖 Backend、不读写文件内容、不持有或判断文件基线/冲突策略。
 
 私有状态聚合体：所有多状态、带守卫、跨事件的私有控制流一律使用 qmodel-1 HSM 模型并通过 Rust 代码生成工具生成（DocumentLifecycleHsm、SaveTransactionHsm、WindowSessionHsm、InputContextHsm）；生成源统一为 models/sm.qmodel（一个项目一个 qmodel，包 PrivateHsm 下含 DocumentLifecycleCtx、SaveTransactionCtx、WindowSessionCtx、InputContextCtx 四个 class），产物位于 crates/app/src/application/private_hsms/。HSM 状态和转换不暴露为跨组件接口，组件只暴露手写契约接口。数据与算法不伪装成 HSM 状态；线程数量和外部执行器策略不在本模型决定。
         ]]></note>
@@ -17,10 +19,12 @@
         <subsystem name="Frontend">
 
             <note><![CDATA[
-输入前端子系统：GPUI 桌面前端与 headless CLI 适配层的入口边界。GPUI 侧负责桌面事件入口与投影渲染层：AppBridge 是唯一 GPUI Entity 适配组件，包装 Backend 的 CommandRouter 并只暴露 IAppFacade；Shell/Display/Edit/Render 只依赖 IAppFacade 与自身本地视图状态，不持有 DocumentRuntime、NavigationState、WindowRuntime、ModelFileStore 或其他后端对象；不读写模型文件；Display、Edit、Render 彼此不直接依赖。InputRouter 与 FilesOps 作为同层平台输入/路径适配器归属本子系统。Cli 是进程参数适配组件（crates/app/src/cli.rs），只解析 `check`/`generate` 等命令行参数并通过同一 CommandRouter/ICommandGateway 执行校验与代码生成，从只读投影输出诊断和 CodegenStatus；不初始化 GPUI、不持有模型/窗口状态、不直接解析模型或读写文件，也不替代 CommandRouter 的业务分派。
+输入前端子系统：GPUI 桌面前端与 headless CLI 适配层的入口边界。GPUI 侧负责桌面事件入口与投影渲染层：AppBridge 是唯一 GPUI Entity 适配组件，包装 Backend 的 CommandRouter 并只暴露 IAppFacade；Shell/Display/Edit/Render 只依赖 IAppFacade 与自身本地视图状态（Shell 另依赖同层平台事件源 FileWatcher::IFileWatch），不持有 DocumentRuntime、NavigationState、WindowRuntime、ModelFileStore 或其他后端对象；不读写模型文件；Display、Edit、Render 彼此不直接依赖。InputRouter 与 FilesOps 作为同层平台输入/路径适配器归属本子系统。Cli 是进程参数适配组件（crates/app/src/cli.rs），只解析 `check`/`generate` 等命令行参数并通过同一 CommandRouter/ICommandGateway 执行校验与代码生成，从只读投影输出诊断和 CodegenStatus；不初始化 GPUI、不持有模型/窗口状态、不直接解析模型或读写文件，也不替代 CommandRouter 的业务分派。FileWatcher 作为同层平台文件事件源，非递归监听当前模型父目录并只按目标文件名发出合并 wake；不读取文件内容、不保留基线、不决定重载或冲突，也不依赖 Backend、GPUI 或模型状态。Shell 的事件任务收到 wake 后经 60ms 去抖再提交 PollExternal，并保留 5s 低频轮询兜底 WSL2/网络文件系统缺失事件。
             ]]></note>
 
             <component name="AppBridge">
+                <dependency to="Application::Backend::CommandRouter::ICommandGateway" label="delegates UI commands; sole GPUI-to-backend command call"/>
+                <dependency to="Application::Backend::CommandRouter::IProjectionGateway" label="delegates read-only projection queries"/>
 
                 <interface name="IAppFacade" role="provides">
                     <operation name="dispatch(command)" type="Result&lt;(), String>"/>
@@ -41,6 +45,8 @@ GPUI 适配组件（crates/app/src/ui/app_state.rs）：持有单个 CommandRout
             </component>
 
             <component name="Cli">
+                <dependency to="Application::Backend::CommandRouter::ICommandGateway" label="dispatches parsed check/generate actions; headless command entry"/>
+                <dependency to="Application::Backend::CommandRouter::IProjectionGateway" label="reads diagnostics and codegenStatus for CLI output"/>
 
                 <interface name="ICliEntry" role="provides">
                     <operation name="isCliInvocation(args)" type="bool"/>
@@ -58,13 +64,19 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
             </component>
 
             <component name="Shell">
+                <dependency to="Application::Frontend::Display" label="hosts and positions only; no shared state"/>
+                <dependency to="Application::Frontend::Edit" label="hosts and positions only; no shared state"/>
+                <dependency to="Application::Frontend::Render" label="hosts and positions only; no shared state"/>
+                <dependency to="Application::Frontend::FileWatcher::IFileWatch" label="receives coalesced path-change wake hints; Shell debounces and dispatches PollExternal with 5s fallback"/>
+                <dependency to="Application::Frontend::AppBridge::IAppFacade" label="dispatches user/input intents and reads shell/window projection"/>
 
                 <note><![CDATA[
-前端组合根与应用窗口壳：承接最小化/最大化/关闭、Open/New/Save As 原生路径选择与应用快捷输入，把原生路径选择和用户意图转换为 Command 交给 IAppFacade，并通过 IAppFacade 读取投影重绘；只承载窗口外框和视图装配，不保存模型、选择或窗口权威状态。InputRouter 把 GPUI 按键归一为 UiAction；FilesOps 只负责原生路径对话框与后缀策略。私有 InputContextHsm 由 models/sm.qmodel 的 InputContextCtx 类经 qmodel-1 HSM 代码生成（Normal、PopupOpen、DropdownOpen、Modal），当前接线模态重命名浮层与全局 Esc/Save/Undo/Redo 优先级并只产出 Command；Esc 由应用级 keystroke interceptor 在控件 keybinding 前派发全局 ClearFocus 且不吞掉事件，使下拉/菜单仍可同步关闭；GPUI 下拉/弹窗控件自身的局部生命周期仍由控件持有。外部检查由 Shell 定时发送 PollExternal 命令触发，不在这里启动后台线程。
+前端组合根与应用窗口壳：承接最小化/最大化/关闭、Open/New/Save As 原生路径选择与应用快捷输入，把原生路径选择和用户意图转换为 Command 交给 IAppFacade，并通过 IAppFacade 读取投影重绘；只承载窗口外框和视图装配，不保存模型、选择或窗口权威状态。InputRouter 把 GPUI 按键归一为 UiAction；FilesOps 只负责原生路径对话框与后缀策略。私有 InputContextHsm 由 models/sm.qmodel 的 InputContextCtx 类经 qmodel-1 HSM 代码生成（Normal、PopupOpen、DropdownOpen、Modal），当前接线模态重命名浮层与全局 Esc/Save/Undo/Redo 优先级并只产出 Command；Esc 由应用级 keystroke interceptor 在控件 keybinding 前派发全局 ClearFocus 且不吞掉事件，使下拉/菜单仍可同步关闭；GPUI 下拉/弹窗控件自身的局部生命周期仍由控件持有。外部检查由 Shell 的事件任务在收到 FileWatcher::IFileWatch 的合并 wake 后经 60ms 去抖（并清空队列提示合并）发送 PollExternal 命令触发；同时保留 5s 低频轮询兜底 WSL2/网络文件系统/监听失败，不在这里启动额外后台线程。
                 ]]></note>
             </component>
 
             <component name="Display">
+                <dependency to="Application::Frontend::AppBridge::IAppFacade" label="reads display slice; emits selection/structure commands"/>
 
                 <note><![CDATA[
 正交显示组件：通过 IAppFacade 只读取 DisplayProjection，展示模型树/大纲、层级折叠、状态栏与选择高亮；折叠、滚动、hover 等只保留本地瞬态，不修改模型或持久选择；通过 IAppFacade 发出选择与结构编辑命令。不持有模型数据、不依赖 Edit 或 Render、不读写文件。
@@ -72,6 +84,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
             </component>
 
             <component name="Edit">
+                <dependency to="Application::Frontend::AppBridge::IAppFacade" label="reads edit slice; emits field/save commands with pending drafts"/>
 
                 <note><![CDATA[
 正交编辑组件：通过 IAppFacade 只读取 EditProjection，承载 Inspector 字段编辑面；本地只保存当前输入框的未提交草稿、焦点和控件状态。提交、Ctrl-S 携带待提交字段、撤销/重做和字段级错误全部经 IAppFacade 以 Command 进入后端；不直接修改模型或文件，不依赖 Display 或 Render，不保留另一份文档正文。模型源码文本的本地输入控件视图由 Render 的 Source 视口承载，同样只发 SetSourceText Command。
@@ -79,9 +92,26 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
             </component>
 
             <component name="Render">
+                <dependency to="Application::Frontend::AppBridge::IAppFacade" label="reads render slice; emits graph/session-source/window commands"/>
 
                 <note><![CDATA[
 正交渲染组件：通过 IAppFacade 读取 RenderProjection，绘制 HSM 状态图与 UML 结构图及浮动渲染窗口；hover 高亮、折叠、滚轮缩放、拖拽/缩放指针状态和源码编辑控件的输入/光标状态均为本地瞬态，选择、分支编辑、源码变更、窗口模式与窗口几何命令经 IAppFacade 提交。QModel <file> 模板窗口由 FileEditorPane 承载本地编辑输入，变更经 FileText Command 更新 <file><text>，Ctrl-S 保存权威模型，且不显示 RenderMode 切换。不解析模型、不计算布局、不保存模型权威副本或字符串 key，不依赖 Display 或 Edit。焦点衰减策略：HSM 状态与 statechart 标签/图标及 UML 结构实体（Package/Subsystem/Component/Interface）名称与元信息保持全亮，其余行按焦点关系衰减，而轨道、层级引导线与装饰仍随焦点衰减以保留强调层次。
+                ]]></note>
+            </component>
+
+            <component name="FileWatcher">
+
+                <interface name="IFileWatch" role="provides">
+                    <operation name="setPath(path)" type="void"/>
+                    <operation name="events()" type="async_channel::Receiver&lt;()>"/>
+
+                    <note><![CDATA[
+文件监听唤醒契约：setPath(path) 仅登记当前目标路径并重定向监听；events() 返回有界容量 1 的合并 wake 接收端（Receiver<()>），只表示目标文件名可能发生变化，不携带事件内容、不读取文件字节、不写文件、不维护基线，也不决定重载或冲突。目标路径为 None、父目录不存在或监听失败时静默退化，由 Shell 低频轮询兜底。
+                    ]]></note>
+                </interface>
+
+                <note><![CDATA[
+平台文件事件源（crates/app/src/ui/file_watcher.rs）：使用 notify::RecommendedWatcher 非递归监听当前模型父目录（覆盖原子写/改名替换），配置 Config::default().with_event_kinds(EventKindMask::CORE) 忽略访问事件；回调线程只按目标文件名过滤并发送合并 wake（从 Arc<Mutex<Option<PathBuf>>> 读取当前目标，notify 错误也允许唤醒兜底）。不读取/写入模型文件、不持有模型文本、基线、投影或 UI 状态，不依赖 GPUI 或 Backend；不自行去抖或定时，去抖与 PollExternal 派发由 Shell 事件任务完成。
                 ]]></note>
             </component>
         </subsystem>
@@ -93,6 +123,15 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
             ]]></note>
 
             <component name="CommandRouter">
+                <dependency to="Application::Backend::DocumentRuntime::IDocumentControl" label="coordinates document edit/save/lifecycle commands; sole caller"/>
+                <dependency to="Application::Backend::NavigationState::INavigationControl" label="coordinates persistent NodeId selection; sole caller"/>
+                <dependency to="Application::Backend::WindowRuntime::IWindowControl" label="coordinates floating-window lifecycle and mode commands; sole caller"/>
+                <dependency to="Application::Backend::CodegenRuntime::ICodegenControl" label="dispatches code generation and codegen status updates; sole caller"/>
+                <dependency to="Application::Backend::ModelFileStore::IModelFileStore" label="owns the sole store instance and passes it to document commands; no direct I/O"/>
+                <dependency to="Application::Backend::ProjectionService::IShellProjection" label="delegates shell projection reads"/>
+                <dependency to="Application::Backend::ProjectionService::IDisplayProjection" label="delegates display projection reads"/>
+                <dependency to="Application::Backend::ProjectionService::IEditProjection" label="delegates edit projection reads"/>
+                <dependency to="Application::Backend::ProjectionService::IRenderProjection" label="delegates render projection reads"/>
 
                 <interface name="ICommandGateway" role="provides">
                     <operation name="dispatch(command)" type="Result&lt;(), String>"/>
@@ -120,6 +159,9 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
             </component>
 
             <component name="DocumentRuntime">
+                <dependency to="Application::Backend::ModelCore::IModelCore" label="parses, validates and canonicalizes model text"/>
+                <dependency to="Application::Backend::ModelEditing::IModelEditing" label="applies field and structural edits to working text"/>
+                <dependency to="Application::Backend::ModelFileStore::IModelFileStore" label="reads committed model file, checks baseline and writes atomically on Save"/>
 
                 <interface name="IDocumentControl" role="provides">
                     <operation name="open(path)" type="Result&lt;(), String>"/>
@@ -138,7 +180,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
                     <operation name="setCodegenLanguage(language)" type="Result&lt;(), String>"/>
 
                     <note><![CDATA[
-文档控制契约：所有编辑/保存入口都经此接口，写入工作文本、解析快照、NodeId 目录与历史之后再对外返回；commitPending 仅把 pendingEdits 依次应用并校验到当前工作文本/历史（失败置 field_error），不写模型文件也不触碰磁盘基线；save/saveAs 先应用 pendingEdits 并校验，任何字段失败则拒绝写入并把错误放入 EditProjection.field_error；保存前检查磁盘基线，变化/缺失/不可读一律拒绝覆盖；只有 ModelFileStore 原子写入成功并更新基线后才清除 dirty；setCodegenLanguage 仅对 qmodel 根节点更新 codegen 字段并写入当前工作文本/历史，不直接写模型文件或磁盘基线，非 qmodel 返回错误。open/newAt/pollExternal/undo/redo 只改变当前文档工作状态，不触碰 UI。
+文档控制契约：所有编辑/保存入口都经此接口，写入工作文本、解析快照、NodeId 目录与历史之后再对外返回；commitPending 仅把 pendingEdits 依次应用并校验到当前工作文本/历史（失败置 field_error），不写模型文件也不触碰磁盘基线；save/saveAs 先应用 pendingEdits 并校验，任何字段失败则拒绝写入并把错误放入 EditProjection.field_error；保存前检查磁盘基线，变化/缺失/不可读一律拒绝覆盖；检测到外部变化（save/saveAs 或 pollExternal）时外部内容优先：立即重新加载权威磁盘内容、丢弃本地编辑与撤销/重做历史，保存返回说明错误的 Err 且不改写磁盘，缺失/不可读仅拒绝；只有 ModelFileStore 原子写入成功并更新基线后才清除 dirty；setCodegenLanguage 仅对 qmodel 根节点更新 codegen 字段并写入当前工作文本/历史，不直接写模型文件或磁盘基线，非 qmodel 返回错误。open/newAt/pollExternal/undo/redo 只改变当前文档工作状态，不触碰 UI。
                     ]]></note>
                 </interface>
 
@@ -155,7 +197,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
                 </interface>
 
                 <note><![CDATA[
-单文档状态所有者：唯一拥有当前文档工作文本、解析快照、NodeCatalog（稳定 NodeId 映射）、历史栈、revision、dirty 与 field_error；目标生成语言由当前 qmodel 根节点 codegen 属性派生，非 qmodel 为 None。模型文件在磁盘上是权威，DocumentRuntime 拥有从权威文件加载出的可编辑工作副本；所有结构和字段修改调用 ModelEditing，NodeId 由 NodeCatalog 跨 canonical 重写、改名、移动、撤销/重做保持稳定，历史条目保存文本与目录快照；外部重载按元素身份重挂，无法确认则显式失效选择。私有状态聚合体 DocumentLifecycleHsm（Unloaded、Loading、Clean、Dirty、Conflict、Reloading）与 SaveTransactionHsm（Idle、CheckingExternal、Writing、Finalizing）分别由 models/sm.qmodel 的 DocumentLifecycleCtx 与 SaveTransactionCtx 类生成，状态和 Effect 不对外暴露；文件读取、写入和基线更新只通过 IModelFileStore 完成。
+单文档状态所有者：唯一拥有当前文档工作文本、解析快照、NodeCatalog（稳定 NodeId 映射）、历史栈、revision、dirty 与 field_error；目标生成语言由当前 qmodel 根节点 codegen 属性派生，非 qmodel 为 None。模型文件在磁盘上是权威，DocumentRuntime 拥有从权威文件加载出的可编辑工作副本；所有结构和字段修改调用 ModelEditing，NodeId 由 NodeCatalog 跨 canonical 重写、改名、移动、撤销/重做保持稳定，历史条目保存文本与目录快照；外部重载按元素身份重挂，无法确认则显式失效选择。外部变化优先于本地编辑：无论 clean/dirty 均经 DocumentLifecycleHsm 的 EXTERNAL_CHANGED/RELOAD_DISCARD→Reloading→RELOAD_OK/FAILED 重新加载权威磁盘内容并更新基线，成功后 Clean、dirty=false、历史与 field_error 清空、选择按 NodeId 保留；读取/UTF-8 失败保留本地文本并置 Unreadable/Conflict，可解析但校验失败的文本仍原样加载并带诊断。私有状态聚合体 DocumentLifecycleHsm（Unloaded、Loading、Clean、Dirty、Conflict、Reloading）与 SaveTransactionHsm（Idle、CheckingExternal、Writing、Finalizing）分别由 models/sm.qmodel 的 DocumentLifecycleCtx 与 SaveTransactionCtx 类生成，状态和 Effect 不对外暴露；文件读取、写入和基线更新只通过 IModelFileStore 完成。
                 ]]></note>
             </component>
 
@@ -222,6 +264,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
             </component>
 
             <component name="ModelEditing">
+                <dependency to="Application::Backend::ModelCore::IModelCore" label="uses parse and canonicalize for pure edits"/>
 
                 <interface name="IModelEditing" role="provides">
                     <operation name="apply(format, text, spec)" type="Result&lt;String, ModelEditError>"/>
@@ -232,7 +275,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
                     <operation name="editableFields(parsed, node)" type="Vec&lt;InspectorEdit>"/>
 
                     <note><![CDATA[
-结构化编辑契约：每次编辑输入当前文本、格式、结构路径/字段并返回 canonical 文本或错误；不分配 NodeId，NodeId 目录协调由 DocumentRuntime 完成；拒绝不合法字段、重复 statechart、路径碰撞和不存在目标；不写磁盘、不维护会话、历史或选择，不接触 UI。
+结构化编辑契约：每次编辑输入当前文本、格式、结构路径/字段并返回 canonical 文本或错误；不分配 NodeId，NodeId 目录协调由 DocumentRuntime 完成；拒绝不合法字段、重复 statechart、路径碰撞和不存在目标；不写磁盘、不维护会话、历史或选择，不接触 UI。UModel package/subsystem/component 元素 Kind 转换受 umodel-1 父容器、子元素与 dependency/realize 归属及目标约束（dependency 目标为 component/interface/subsystem，realize 目标仅限 interface；package/interface 不可含 realize 子元素）；仅改节点标签并保留名称、属性、子元素与 note。Interface Role 字段以 Select 提供 provides/requires，缺省展示 provides，提交仅接受这两个值。dependency 由所属 package/subsystem/component/interface 的右键动作追加，realize 只由所属 subsystem/component 追加，均为无 to 的未绑定关系，umodel-1 允许缺省 to；Target 字段以 Select 列出本文档内除所属元素自身外的合法限定目标（dependency: component/interface/subsystem；realize: interface）及未绑定选项，提交合法目标写入 to，选择未绑定或空值移除 to，非法目标（含自身、非合法类型或不存在路径）拒绝；RelationKind 字段仅在结果保持所属元素与目标类型合法时允许在 dependency 与 realize 间转换并保持关系属性/子树，package/interface 下的 dependency 或目标非 interface 的 dependency 不可转为 realize。
                     ]]></note>
                 </interface>
 
@@ -248,7 +291,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
                     <operation name="umodelLayout(doc, folded)" type="UModelLayout"/>
 
                     <note><![CDATA[
-布局投影契约：从解析模型、qmodel class/statechart 节点或 umodel 文档以及调用方折叠集合计算布局；行与关系保留稳定 XML 节点索引映射到 NodeId 的位置，不输出可被 UI 当作持久身份的显示 key；不添加只在显示时临时出现的内容标记，不持有折叠、hover、选择或窗口状态。
+布局投影契约：从解析模型、qmodel class/statechart 节点或 umodel 文档以及调用方折叠集合计算布局；行与关系保留稳定 XML 节点索引映射到 NodeId 的位置，不输出可被 UI 当作持久身份的显示 key；UModel 布局将未绑定（无 to）或目标未解析的 dependency/realize 也投影为所属元素下的关系行且不生成关系连线；不添加只在显示时临时出现的内容标记，不持有折叠、hover、选择或窗口状态。
                     ]]></note>
                 </interface>
 
@@ -314,6 +357,11 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
             </component>
 
             <component name="ProjectionService">
+                <dependency to="Application::Backend::DocumentRuntime::IDocumentQuery" label="reads document snapshot/NodeId catalog/source fallback/codegen language; never writes"/>
+                <dependency to="Application::Backend::CodegenRuntime::ICodegenQuery" label="reads codegen status and revision; never writes"/>
+                <dependency to="Application::Backend::NavigationState::INavigationQuery" label="reads persistent selection NodeId; never writes"/>
+                <dependency to="Application::Backend::WindowRuntime::IWindowQuery" label="reads floating-window metadata and render subjects; never writes"/>
+                <dependency to="Application::Backend::ModelLayout::IModelLayout" label="computes read-only render layouts from parsed document, subject and folded NodeIds"/>
 
                 <interface name="IShellProjection" role="provides">
                     <operation name="shell()" type="ShellProjection"/>
@@ -353,33 +401,4 @@ Render 投影契约：按 WindowId 与窗口 RenderSubjectId 提供解析文档�
             </component>
         </subsystem>
     </package>
-    <dependency from="Application::Frontend::Shell" to="Application::Frontend::Display" label="hosts and positions only; no shared state"/>
-    <dependency from="Application::Frontend::Shell" to="Application::Frontend::Edit" label="hosts and positions only; no shared state"/>
-    <dependency from="Application::Frontend::Shell" to="Application::Frontend::Render" label="hosts and positions only; no shared state"/>
-    <dependency from="Application::Frontend::Shell" to="Application::Frontend::AppBridge::IAppFacade" label="dispatches user/input intents and reads shell/window projection"/>
-    <dependency from="Application::Frontend::Display" to="Application::Frontend::AppBridge::IAppFacade" label="reads display slice; emits selection/structure commands"/>
-    <dependency from="Application::Frontend::Edit" to="Application::Frontend::AppBridge::IAppFacade" label="reads edit slice; emits field/save commands with pending drafts"/>
-    <dependency from="Application::Frontend::Render" to="Application::Frontend::AppBridge::IAppFacade" label="reads render slice; emits graph/session-source/window commands"/>
-    <dependency from="Application::Frontend::AppBridge" to="Application::Backend::CommandRouter::ICommandGateway" label="delegates UI commands; sole GPUI-to-backend command call"/>
-    <dependency from="Application::Frontend::AppBridge" to="Application::Backend::CommandRouter::IProjectionGateway" label="delegates read-only projection queries"/>
-    <dependency from="Application::Frontend::Cli" to="Application::Backend::CommandRouter::ICommandGateway" label="dispatches parsed check/generate actions; headless command entry"/>
-    <dependency from="Application::Frontend::Cli" to="Application::Backend::CommandRouter::IProjectionGateway" label="reads diagnostics and codegenStatus for CLI output"/>
-    <dependency from="Application::Backend::CommandRouter" to="Application::Backend::DocumentRuntime::IDocumentControl" label="coordinates document edit/save/lifecycle commands; sole caller"/>
-    <dependency from="Application::Backend::CommandRouter" to="Application::Backend::NavigationState::INavigationControl" label="coordinates persistent NodeId selection; sole caller"/>
-    <dependency from="Application::Backend::CommandRouter" to="Application::Backend::WindowRuntime::IWindowControl" label="coordinates floating-window lifecycle and mode commands; sole caller"/>
-    <dependency from="Application::Backend::CommandRouter" to="Application::Backend::CodegenRuntime::ICodegenControl" label="dispatches code generation and codegen status updates; sole caller"/>
-    <dependency from="Application::Backend::CommandRouter" to="Application::Backend::ModelFileStore::IModelFileStore" label="owns the sole store instance and passes it to document commands; no direct I/O"/>
-    <dependency from="Application::Backend::CommandRouter" to="Application::Backend::ProjectionService::IShellProjection" label="delegates shell projection reads"/>
-    <dependency from="Application::Backend::CommandRouter" to="Application::Backend::ProjectionService::IDisplayProjection" label="delegates display projection reads"/>
-    <dependency from="Application::Backend::CommandRouter" to="Application::Backend::ProjectionService::IEditProjection" label="delegates edit projection reads"/>
-    <dependency from="Application::Backend::CommandRouter" to="Application::Backend::ProjectionService::IRenderProjection" label="delegates render projection reads"/>
-    <dependency from="Application::Backend::DocumentRuntime" to="Application::Backend::ModelCore::IModelCore" label="parses, validates and canonicalizes model text"/>
-    <dependency from="Application::Backend::DocumentRuntime" to="Application::Backend::ModelEditing::IModelEditing" label="applies field and structural edits to working text"/>
-    <dependency from="Application::Backend::DocumentRuntime" to="Application::Backend::ModelFileStore::IModelFileStore" label="reads committed model file, checks baseline and writes atomically on Save"/>
-    <dependency from="Application::Backend::ModelEditing" to="Application::Backend::ModelCore::IModelCore" label="uses parse and canonicalize for pure edits"/>
-    <dependency from="Application::Backend::ProjectionService" to="Application::Backend::DocumentRuntime::IDocumentQuery" label="reads document snapshot/NodeId catalog/source fallback/codegen language; never writes"/>
-    <dependency from="Application::Backend::ProjectionService" to="Application::Backend::CodegenRuntime::ICodegenQuery" label="reads codegen status and revision; never writes"/>
-    <dependency from="Application::Backend::ProjectionService" to="Application::Backend::NavigationState::INavigationQuery" label="reads persistent selection NodeId; never writes"/>
-    <dependency from="Application::Backend::ProjectionService" to="Application::Backend::WindowRuntime::IWindowQuery" label="reads floating-window metadata and render subjects; never writes"/>
-    <dependency from="Application::Backend::ProjectionService" to="Application::Backend::ModelLayout::IModelLayout" label="computes read-only render layouts from parsed document, subject and folded NodeIds"/>
 </umodel>

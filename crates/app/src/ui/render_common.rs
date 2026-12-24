@@ -196,27 +196,6 @@ pub fn rect_fill(
     ));
 }
 
-pub fn rect_stroke(
-    window: &mut Window,
-    o: Point<Pixels>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    border_w: f32,
-    color: Rgba,
-) {
-    let bounds = Bounds::new(point(o.x + px(x), o.y + px(y)), size(px(w), px(h)));
-    window.paint_quad(quad(
-        bounds,
-        px(0.0),
-        transparent_black(),
-        px(border_w),
-        color,
-        Default::default(),
-    ));
-}
-
 pub fn circle_paint(
     window: &mut Window,
     o: Point<Pixels>,

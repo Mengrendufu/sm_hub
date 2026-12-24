@@ -17,6 +17,8 @@ pub enum ModelEditKind {
     Params,
     Target,
     History,
+    ElementKind,
+    RelationKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +42,8 @@ pub enum ElementAction {
     AddSubsystem,
     AddComponent,
     AddInterface,
+    AddDependency,
+    AddRealize,
     Delete,
 }
 
@@ -491,6 +495,335 @@ fn umodel_block(doc: &uxml::Doc, node: usize, tag: &str, label: &str) -> Inspect
     }
 }
 
+const UMODEL_CONVERTIBLE_KINDS: [&str; 3] = ["package", "subsystem", "component"];
+
+fn umodel_relation_owner_allowed(owner: &str, relation: &str) -> bool {
+    match relation {
+        umodel_core::DEPENDENCY_TAG => {
+            matches!(owner, "package" | "subsystem" | "component" | "interface")
+        }
+        umodel_core::REALIZE_TAG => matches!(owner, "subsystem" | "component"),
+        _ => false,
+    }
+}
+
+fn umodel_relation_target_allowed(relation: &str, target: &str) -> bool {
+    match relation {
+        umodel_core::DEPENDENCY_TAG => {
+            matches!(target, "component" | "interface" | "subsystem")
+        }
+        umodel_core::REALIZE_TAG => target == "interface",
+        _ => false,
+    }
+}
+
+fn umodel_allows_child(parent: &str, child: &str) -> bool {
+    match parent {
+        "umodel" => matches!(child, "package" | "subsystem" | "component" | "interface"),
+        "package" => {
+            matches!(
+                child,
+                "package" | "subsystem" | "component" | "interface" | "note"
+            ) || umodel_relation_owner_allowed(parent, child)
+        }
+        "subsystem" => {
+            matches!(child, "subsystem" | "component" | "interface" | "note")
+                || umodel_relation_owner_allowed(parent, child)
+        }
+        "component" => {
+            matches!(child, "component" | "interface" | "note")
+                || umodel_relation_owner_allowed(parent, child)
+        }
+        "interface" => {
+            matches!(child, "note" | "attribute" | "operation")
+                || umodel_relation_owner_allowed(parent, child)
+        }
+        "attribute" => child == "note",
+        "operation" => matches!(child, "note" | "code"),
+        "dependency" | "realize" => child == "note",
+        _ => false,
+    }
+}
+
+fn umodel_qualified_name(doc: &uxml::Doc, node: usize) -> Option<String> {
+    let mut segments = Vec::new();
+    let mut current = Some(node);
+    while let Some(idx) = current {
+        let n = &doc.nodes[idx];
+        if n.tag == "umodel" {
+            break;
+        }
+        if umodel_core::is_named(&n.tag) {
+            if let Some(name) = uxml::attr(doc, idx, "name").filter(|name| !name.is_empty()) {
+                segments.push(name);
+            }
+        }
+        current = n.parent;
+    }
+    segments.reverse();
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("::"))
+    }
+}
+
+fn umodel_is_relation_target(doc: &uxml::Doc, node: usize) -> bool {
+    let Some(short_name) = uxml::attr(doc, node, "name").filter(|name| !name.is_empty()) else {
+        return false;
+    };
+    let qualified_name = umodel_qualified_name(doc, node);
+    doc.nodes.iter().enumerate().any(|(idx, n)| {
+        umodel_core::is_relation(&n.tag)
+            && uxml::attr(doc, idx, "to")
+                .map(str::trim)
+                .is_some_and(|to| {
+                    to == short_name || qualified_name.as_deref() == Some(to)
+                })
+    })
+}
+
+fn umodel_kind_conversion_error(
+    doc: &uxml::Doc,
+    node: usize,
+    target: &str,
+) -> Option<String> {
+    let n = doc.nodes.get(node)?;
+    let current = n.tag.as_str();
+    if !UMODEL_CONVERTIBLE_KINDS.contains(&current) {
+        return Some(format!(
+            "element kind edit requires package, subsystem, or component (got {current})"
+        ));
+    }
+    if !UMODEL_CONVERTIBLE_KINDS.contains(&target) {
+        return Some(format!(
+            "element kind must be package, subsystem, or component (got {target})"
+        ));
+    }
+    if target == current {
+        return None;
+    }
+    match n.parent {
+        Some(parent) if umodel_allows_child(&doc.nodes[parent].tag, target) => {}
+        Some(parent) => {
+            return Some(format!(
+                "{target} is not allowed inside {}",
+                doc.nodes[parent].tag
+            ));
+        }
+        None => return Some(format!("{target} requires a container parent")),
+    }
+    for &child in &n.children {
+        let child_tag = doc.nodes[child].tag.as_str();
+        if !umodel_allows_child(target, child_tag) {
+            return Some(format!(
+                "{current} cannot become {target}: child {child_tag} is not allowed inside {target}"
+            ));
+        }
+    }
+    if target == "package" && umodel_is_relation_target(doc, node) {
+        return Some(format!(
+            "{current} cannot become package: element is a dependency/realize target"
+        ));
+    }
+    None
+}
+
+fn umodel_kind_edit(doc: &uxml::Doc, node: usize) -> InspectorEdit {
+    let current = doc.nodes[node].tag.clone();
+    let options = UMODEL_CONVERTIBLE_KINDS
+        .iter()
+        .copied()
+        .filter(|target| umodel_kind_conversion_error(doc, node, target).is_none())
+        .map(str::to_string)
+        .collect();
+    InspectorEdit {
+        label: "Kind".to_string(),
+        target: ModelEditKind::ElementKind,
+        value: current,
+        multiline: false,
+        control: InspectorEditControl::Select(options),
+    }
+}
+
+fn umodel_relation_kind_edit(doc: &uxml::Doc, node: usize) -> InspectorEdit {
+    let current = doc.nodes[node].tag.clone();
+    let options = [umodel_core::DEPENDENCY_TAG, umodel_core::REALIZE_TAG]
+        .iter()
+        .copied()
+        .filter(|target| umodel_relation_kind_conversion_error(doc, node, target).is_none())
+        .map(str::to_string)
+        .collect();
+    InspectorEdit {
+        label: "Kind".to_string(),
+        target: ModelEditKind::RelationKind,
+        value: current,
+        multiline: false,
+        control: InspectorEditControl::Select(options),
+    }
+}
+
+fn umodel_relation_kind_conversion_error(
+    doc: &uxml::Doc,
+    node: usize,
+    target: &str,
+) -> Option<String> {
+    let current = doc.nodes.get(node)?.tag.as_str();
+    if !umodel_core::is_relation(current) {
+        return Some(format!(
+            "relation kind edit requires dependency or realize (got {current})"
+        ));
+    }
+    if !matches!(
+        target,
+        umodel_core::DEPENDENCY_TAG | umodel_core::REALIZE_TAG
+    ) {
+        return Some(format!(
+            "relation kind must be dependency or realize (got {target})"
+        ));
+    }
+    if target == current {
+        return None;
+    }
+    let owner = doc.nodes[node].parent;
+    let Some(owner_tag) = owner.map(|parent| doc.nodes[parent].tag.as_str()) else {
+        return Some(format!("{target} requires an owner element"));
+    };
+    if !umodel_relation_owner_allowed(owner_tag, target) {
+        return Some(format!("{target} is not allowed inside {owner_tag}"));
+    }
+    if let Some(raw) = uxml::attr(doc, node, "to") {
+        if raw.trim().is_empty() {
+            return Some(format!(
+                "cannot convert relation to {target}: empty to is invalid"
+            ));
+        }
+        if let Some(message) = umodel_relation_target_error_for(doc, node, target, raw) {
+            return Some(message);
+        }
+    }
+    None
+}
+
+const UMODEL_UNASSIGNED_TARGET: &str = "(none)";
+
+fn umodel_legal_relation_targets(
+    doc: &uxml::Doc,
+    owner: Option<usize>,
+    relation: &str,
+) -> Vec<(usize, String)> {
+    if !umodel_core::is_relation(relation) {
+        return Vec::new();
+    }
+    (0..doc.nodes.len())
+        .filter(|&idx| Some(idx) != owner)
+        .filter_map(|idx| {
+            let tag = doc.nodes[idx].tag.as_str();
+            if !umodel_relation_target_allowed(relation, tag) {
+                return None;
+            }
+            let name = uxml::attr(doc, idx, "name")?;
+            if name.is_empty() {
+                return None;
+            }
+            umodel_qualified_name(doc, idx).map(|qualified| (idx, qualified))
+        })
+        .collect()
+}
+
+fn umodel_relation_target_error_for(
+    doc: &uxml::Doc,
+    node: usize,
+    relation: &str,
+    raw: &str,
+) -> Option<String> {
+    let raw = raw.trim();
+    let owner = doc.nodes[node].parent;
+    let targets = umodel_legal_relation_targets(doc, owner, relation);
+    if targets.iter().any(|(_, qualified)| qualified == raw) {
+        return None;
+    }
+    if !raw.contains("::") {
+        let matches = targets
+            .iter()
+            .filter(|(_, qualified)| qualified.rsplit("::").next() == Some(raw))
+            .count();
+        if matches == 1 {
+            return None;
+        }
+        if matches > 1 {
+            return Some(format!(
+                "ambiguous relation target {raw} (use qualified path)"
+            ));
+        }
+    }
+    let expected = if relation == umodel_core::REALIZE_TAG {
+        "an interface other than the owner"
+    } else {
+        "a component, interface, or subsystem other than the owner"
+    };
+    Some(format!(
+        "{raw} is not a valid {relation} target (must be {expected})"
+    ))
+}
+
+fn umodel_relation_target_error(
+    doc: &uxml::Doc,
+    node: usize,
+    raw: &str,
+) -> Option<String> {
+    let relation = doc.nodes.get(node)?.tag.as_str();
+    umodel_relation_target_error_for(doc, node, relation, raw)
+}
+
+fn umodel_relation_target_edit(doc: &uxml::Doc, node: usize) -> InspectorEdit {
+    let owner = doc.nodes[node].parent;
+    let relation = doc.nodes[node].tag.as_str();
+    let targets = umodel_legal_relation_targets(doc, owner, relation);
+    let current = uxml::attr(doc, node, "to")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let value = match current {
+        None => UMODEL_UNASSIGNED_TARGET.to_string(),
+        Some(raw) if targets.iter().any(|(_, qualified)| qualified == raw) => raw.to_string(),
+        Some(raw) if !raw.contains("::") => {
+            let matches: Vec<&str> = targets
+                .iter()
+                .filter(|(_, qualified)| qualified.rsplit("::").next() == Some(raw))
+                .map(|(_, qualified)| qualified.as_str())
+                .collect();
+            if matches.len() == 1 {
+                matches[0].to_string()
+            } else {
+                raw.to_string()
+            }
+        }
+        Some(raw) => raw.to_string(),
+    };
+    let mut options = vec![UMODEL_UNASSIGNED_TARGET.to_string()];
+    options.extend(targets.into_iter().map(|(_, qualified)| qualified));
+    InspectorEdit {
+        label: "Target".to_string(),
+        target: ModelEditKind::Attribute("to"),
+        value,
+        multiline: false,
+        control: InspectorEditControl::Select(options),
+    }
+}
+
+fn umodel_interface_role_edit(doc: &uxml::Doc, node: usize) -> InspectorEdit {
+    let role = uxml::attr(doc, node, "role")
+        .filter(|role| matches!(*role, "provides" | "requires"))
+        .unwrap_or("provides");
+    InspectorEdit {
+        label: "Role".to_string(),
+        target: ModelEditKind::Attribute("role"),
+        value: role.to_string(),
+        multiline: false,
+        control: InspectorEditControl::Select(vec!["provides".into(), "requires".into()]),
+    }
+}
+
 fn umodel_editable_fields(doc: &uxml::Doc, node: usize) -> Vec<InspectorEdit> {
     let Some(n) = doc.nodes.get(node) else {
         return Vec::new();
@@ -498,11 +831,12 @@ fn umodel_editable_fields(doc: &uxml::Doc, node: usize) -> Vec<InspectorEdit> {
     match n.tag.as_str() {
         "package" | "subsystem" | "component" => vec![
             umodel_attr(doc, node, "name", "Name"),
+            umodel_kind_edit(doc, node),
             umodel_block(doc, node, "note", "Note"),
         ],
         "interface" => vec![
             umodel_attr(doc, node, "name", "Name"),
-            umodel_attr(doc, node, "role", "Role"),
+            umodel_interface_role_edit(doc, node),
             umodel_block(doc, node, "note", "Note"),
         ],
         "attribute" | "operation" => vec![
@@ -510,11 +844,12 @@ fn umodel_editable_fields(doc: &uxml::Doc, node: usize) -> Vec<InspectorEdit> {
             umodel_attr(doc, node, "type", "Type"),
             umodel_block(doc, node, "note", "Note"),
         ],
-        "dependency" => vec![
+        "dependency" | "realize" => vec![
+            umodel_relation_kind_edit(doc, node),
+            umodel_relation_target_edit(doc, node),
             umodel_attr(doc, node, "label", "Label"),
             umodel_block(doc, node, "note", "Note"),
         ],
-        "realize" => vec![umodel_attr(doc, node, "label", "Label")],
         _ => Vec::new(),
     }
 }
@@ -528,6 +863,7 @@ fn static_attr_name(name: &str) -> &'static str {
         "modifiers" => "modifiers",
         "role" => "role",
         "label" => "label",
+        "to" => "to",
         "super" => "super",
         "path" => "path",
         _ => "",
@@ -585,7 +921,7 @@ impl ModelEditing {
         }
         match format {
             ModelFormat::QModel => move_qmodel_sibling(text, target_path, delta),
-            ModelFormat::UModel => Err(edit_error("structural qmodel move on umodel")),
+            ModelFormat::UModel => move_umodel_sibling(text, target_path, delta),
         }
     }
 
@@ -621,7 +957,13 @@ impl ModelEditing {
                     qmodel_sibling_swap(&doc, node, delta).map(|_| ())
                 })
                 .is_some(),
-            ModelFormat::UModel => false,
+            ModelFormat::UModel => uxml::parse(text)
+                .ok()
+                .and_then(|doc| {
+                    let node = u_node_at_path(&doc, target_path).ok()?;
+                    umodel_sibling_swap(&doc, node, delta).map(|_| ())
+                })
+                .is_some(),
         }
     }
 
@@ -859,6 +1201,12 @@ fn apply_qmodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
                 doc.nodes[node].children.push(child);
             }
         }
+        ModelEditKind::ElementKind => {
+            return Err(edit_error("element kind edit is not supported for qmodel"));
+        }
+        ModelEditKind::RelationKind => {
+            return Err(edit_error("relation kind edit is not supported for qmodel"));
+        }
     }
     Ok(qxml::write(&doc))
 }
@@ -868,7 +1216,31 @@ fn apply_umodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
     let node = u_node_at_path(&doc, &spec.path)?;
     match spec.target {
         ModelEditKind::Attribute(name) => {
-            set_attribute(&mut doc.nodes[node].attrs, name, &spec.value)?;
+            if name == "to" {
+                if !umodel_core::is_relation(&doc.nodes[node].tag) {
+                    return Err(edit_error("target edit requires a dependency or realize relation"));
+                }
+                let raw = normalize_attribute_value(&spec.value);
+                if raw.is_empty() || raw == UMODEL_UNASSIGNED_TARGET {
+                    set_attribute(&mut doc.nodes[node].attrs, "to", "")?;
+                } else {
+                    if let Some(message) = umodel_relation_target_error(&doc, node, &raw) {
+                        return Err(edit_error(message));
+                    }
+                    set_attribute(&mut doc.nodes[node].attrs, "to", &raw)?;
+                }
+            } else if name == "role" {
+                if doc.nodes[node].tag != "interface" {
+                    return Err(edit_error("role edit requires an interface"));
+                }
+                let raw = normalize_attribute_value(&spec.value);
+                if !matches!(raw.as_str(), "provides" | "requires") {
+                    return Err(edit_error("interface role must be provides or requires"));
+                }
+                set_attribute(&mut doc.nodes[node].attrs, "role", &raw)?;
+            } else {
+                set_attribute(&mut doc.nodes[node].attrs, name, &spec.value)?;
+            }
         }
         ModelEditKind::Params => {
             return Err(edit_error("params edit is not supported for umodel"));
@@ -881,6 +1253,24 @@ fn apply_umodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
         }
         ModelEditKind::FileText => {
             return Err(edit_error("file text edit is not supported for umodel"));
+        }
+        ModelEditKind::ElementKind => {
+            let target = spec.value.trim();
+            if let Some(message) = umodel_kind_conversion_error(&doc, node, target) {
+                return Err(edit_error(message));
+            }
+            if doc.nodes[node].tag != target {
+                doc.nodes[node].tag = target.to_string();
+            }
+        }
+        ModelEditKind::RelationKind => {
+            let target = spec.value.trim();
+            if let Some(message) = umodel_relation_kind_conversion_error(&doc, node, target) {
+                return Err(edit_error(message));
+            }
+            if doc.nodes[node].tag != target {
+                doc.nodes[node].tag = target.to_string();
+            }
         }
         ModelEditKind::Block(tag) => {
             if tag.is_empty() {
@@ -1532,6 +1922,12 @@ fn apply_qmodel_action(
         ElementAction::AddInterface => {
             return Err(edit_error("interface can only be added to umodel"));
         }
+        ElementAction::AddDependency => {
+            return Err(edit_error("dependency can only be added to umodel"));
+        }
+        ElementAction::AddRealize => {
+            return Err(edit_error("realize can only be added to umodel"));
+        }
         ElementAction::Delete => {
             if target_tag == "model" {
                 return Err(edit_error("cannot delete model root"));
@@ -1580,6 +1976,31 @@ fn apply_qmodel_action(
         }
     }
     Ok(qxml::write(&doc))
+}
+
+fn append_umodel_relation(
+    doc: &mut uxml::Doc,
+    target: usize,
+    relation_tag: &str,
+) -> Result<(), ModelEditError> {
+    let owner_tag = doc.nodes[target].tag.clone();
+    if !umodel_relation_owner_allowed(&owner_tag, relation_tag) {
+        let message = match relation_tag {
+            umodel_core::DEPENDENCY_TAG => {
+                "dependency can only be added under package, subsystem, component, or interface"
+            }
+            umodel_core::REALIZE_TAG => {
+                "realize can only be added under subsystem or component"
+            }
+            _ => "unsupported relation kind",
+        };
+        return Err(edit_error(message));
+    }
+    let child = doc.nodes.len();
+    doc.nodes
+        .push(new_u_node(relation_tag, Vec::new(), Some(target), true));
+    doc.nodes[target].children.push(child);
+    Ok(())
 }
 
 fn apply_umodel_action(
@@ -1689,6 +2110,12 @@ fn apply_umodel_action(
                 true,
             ));
             doc.nodes[target].children.push(child);
+        }
+        ElementAction::AddDependency => {
+            append_umodel_relation(&mut doc, target, umodel_core::DEPENDENCY_TAG)?;
+        }
+        ElementAction::AddRealize => {
+            append_umodel_relation(&mut doc, target, umodel_core::REALIZE_TAG)?;
         }
         ElementAction::Delete => {
             if target == doc.root || target_tag == "umodel" {
@@ -1822,11 +2249,45 @@ fn move_qmodel_sibling(
     Ok(qxml::write(&doc))
 }
 
+fn umodel_sibling_swap(doc: &uxml::Doc, node: usize, delta: i32) -> Option<(usize, usize, usize)> {
+    let parent = doc.nodes[node].parent?;
+    let tag = doc.nodes[node].tag.as_str();
+    let positions: Vec<usize> = doc.nodes[parent]
+        .children
+        .iter()
+        .enumerate()
+        .filter(|&(_, &child)| doc.nodes[child].tag == tag)
+        .map(|(pos, _)| pos)
+        .collect();
+    let current = positions
+        .iter()
+        .position(|&pos| doc.nodes[parent].children[pos] == node)?;
+    let target = current as i32 + delta;
+    if target < 0 || target as usize >= positions.len() {
+        return None;
+    }
+    Some((parent, positions[current], positions[target as usize]))
+}
+
+fn move_umodel_sibling(
+    text: &str,
+    target_path: &[usize],
+    delta: i32,
+) -> Result<String, ModelEditError> {
+    let mut doc = uxml::parse(text).map_err(|error| edit_error(error.to_string()))?;
+    let node = u_node_at_path(&doc, target_path)?;
+    let Some((parent, from, to)) = umodel_sibling_swap(&doc, node, delta) else {
+        return Ok(text.to_string());
+    };
+    doc.nodes[parent].children.swap(from, to);
+    Ok(uxml::write(&doc))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ElementAction, InspectorEditControl, ModelEditKind, ModelEditSpec, ModelEditing,
-        branch_info, editable_fields, path_for_node,
+        ElementAction, InspectorEdit, InspectorEditControl, ModelEditKind, ModelEditSpec,
+        ModelEditing, branch_info, editable_fields, path_for_node,
     };
     use crate::application::model_core::{ModelCore, ModelFormat};
 
@@ -1876,6 +2337,355 @@ mod tests {
             .filter(|d| d.severity == crate::application::model_core::DiagnosticSeverity::Error)
             .collect();
         assert!(errors.is_empty(), "{errors:?}\n{text}");
+    }
+
+    fn umodel_kind_fixture() -> &'static str {
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="Root">
+        <package name="NestedPkg">
+            <component name="DeepComp"/>
+        </package>
+        <component name="OuterComp">
+            <dependency to="RefTarget" label="short"/>
+            <realize to="Root::QualifiedIface" label="qualified"/>
+            <note><![CDATA[outer note]]></note>
+            <component name="InnerComp"/>
+        </component>
+        <subsystem name="OuterSub">
+            <subsystem name="InnerSub"/>
+        </subsystem>
+        <interface name="Api" role="provides"/>
+        <interface name="QualifiedIface" role="provides"/>
+        <component name="RefTarget"/>
+    </package>
+</umodel>
+"#
+    }
+
+    fn umodel_kind_field(
+        parsed: &crate::application::model_core::ParsedModel,
+        node: usize,
+    ) -> InspectorEdit {
+        editable_fields(parsed, node)
+            .into_iter()
+            .find(|edit| edit.target == ModelEditKind::ElementKind)
+            .expect("element kind field")
+    }
+
+    fn assert_umodel_kind_options(
+        parsed: &crate::application::model_core::ParsedModel,
+        node: usize,
+        expected: &[&str],
+    ) {
+        let options = match umodel_kind_field(parsed, node).control {
+            InspectorEditControl::Select(options) => options,
+            InspectorEditControl::Text => panic!("Kind field must use Select"),
+        };
+        let expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        assert_eq!(options, expected);
+    }
+
+    #[test]
+    fn umodel_kind_options_reflect_parent_child_and_relation_constraints() {
+        let text = umodel_kind_fixture();
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        assert_valid_model(ModelFormat::UModel, text);
+
+        let root = named_node_u(&doc, "package", "Root");
+        let root_kind = umodel_kind_field(&parsed, root);
+        assert_eq!(root_kind.label, "Kind");
+        assert_eq!(root_kind.target, ModelEditKind::ElementKind);
+        assert_eq!(root_kind.value, "package");
+        assert!(!root_kind.multiline);
+        assert_umodel_kind_options(&parsed, root, &["package"]);
+
+        let nested_pkg = named_node_u(&doc, "package", "NestedPkg");
+        assert_umodel_kind_options(
+            &parsed,
+            nested_pkg,
+            &["package", "subsystem", "component"],
+        );
+
+        let outer_comp = named_node_u(&doc, "component", "OuterComp");
+        assert_umodel_kind_options(&parsed, outer_comp, &["subsystem", "component"]);
+
+        let inner_comp = named_node_u(&doc, "component", "InnerComp");
+        assert_umodel_kind_options(&parsed, inner_comp, &["component"]);
+
+        let outer_sub = named_node_u(&doc, "subsystem", "OuterSub");
+        assert_umodel_kind_options(&parsed, outer_sub, &["package", "subsystem"]);
+
+        let inner_sub = named_node_u(&doc, "subsystem", "InnerSub");
+        assert_umodel_kind_options(&parsed, inner_sub, &["subsystem", "component"]);
+
+        let short_target = named_node_u(&doc, "component", "RefTarget");
+        assert_umodel_kind_options(&parsed, short_target, &["subsystem", "component"]);
+
+        let interface = named_node_u(&doc, "interface", "Api");
+        assert!(!editable_fields(&parsed, interface)
+            .iter()
+            .any(|edit| edit.target == ModelEditKind::ElementKind));
+        let qualified_interface = named_node_u(&doc, "interface", "QualifiedIface");
+        assert!(!editable_fields(&parsed, qualified_interface)
+            .iter()
+            .any(|edit| edit.target == ModelEditKind::ElementKind));
+    }
+
+    #[test]
+    fn umodel_kind_conversions_preserve_content_and_validate() {
+        let text = umodel_kind_fixture();
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let path = |node: usize| path_for_node(&parsed, node).unwrap();
+
+        let outer_comp = named_node_u(&doc, "component", "OuterComp");
+        let converted = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: path(outer_comp),
+                target: ModelEditKind::ElementKind,
+                value: "subsystem".into(),
+            },
+        )
+        .unwrap();
+        assert_valid_model(ModelFormat::UModel, &converted);
+        assert!(converted.contains("<subsystem name=\"OuterComp\">"));
+        assert!(converted.contains("<component name=\"InnerComp\"/>"));
+        assert!(converted.contains("outer note"));
+        let converted_doc = match &ModelCore::parse(ModelFormat::UModel, &converted).unwrap() {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let converted_outer = named_node_u(&converted_doc, "subsystem", "OuterComp");
+        assert_eq!(
+            umodel_core::xml::attr(&converted_doc, converted_outer, "name"),
+            Some("OuterComp")
+        );
+        assert_eq!(
+            umodel_core::xml::block_text(&converted_doc, converted_outer, "note").as_deref(),
+            Some("outer note")
+        );
+        let child_tags: Vec<_> = converted_doc.nodes[converted_outer]
+            .children
+            .iter()
+            .map(|&child| converted_doc.nodes[child].tag.as_str())
+            .collect();
+        assert_eq!(
+            child_tags,
+            vec!["dependency", "realize", "note", "component"]
+        );
+
+        let deep_comp = named_node_u(&doc, "component", "DeepComp");
+        let converted = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: path(deep_comp),
+                target: ModelEditKind::ElementKind,
+                value: "package".into(),
+            },
+        )
+        .unwrap();
+        assert_valid_model(ModelFormat::UModel, &converted);
+        assert!(converted.contains("<package name=\"DeepComp\"/>"));
+
+        let nested_pkg = named_node_u(&doc, "package", "NestedPkg");
+        let converted = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: path(nested_pkg),
+                target: ModelEditKind::ElementKind,
+                value: "subsystem".into(),
+            },
+        )
+        .unwrap();
+        assert_valid_model(ModelFormat::UModel, &converted);
+        assert!(converted.contains("<subsystem name=\"NestedPkg\">"));
+        assert!(converted.contains("<component name=\"DeepComp\"/>"));
+
+        let inner_sub = named_node_u(&doc, "subsystem", "InnerSub");
+        let converted = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: path(inner_sub),
+                target: ModelEditKind::ElementKind,
+                value: "component".into(),
+            },
+        )
+        .unwrap();
+        assert_valid_model(ModelFormat::UModel, &converted);
+        assert!(converted.contains("<component name=\"InnerSub\"/>"));
+
+        let relation_target = named_node_u(&doc, "component", "RefTarget");
+        let converted = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: path(relation_target),
+                target: ModelEditKind::ElementKind,
+                value: "subsystem".into(),
+            },
+        )
+        .unwrap();
+        assert_valid_model(ModelFormat::UModel, &converted);
+        assert!(converted.contains("<subsystem name=\"RefTarget\"/>"));
+        assert!(converted.contains("to=\"RefTarget\""));
+    }
+
+    #[test]
+    fn umodel_kind_conversion_rejects_invalid_constraints() {
+        let text = umodel_kind_fixture();
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let kind_spec = |node: usize, kind: &str| ModelEditSpec {
+            path: path_for_node(&parsed, node).unwrap(),
+            target: ModelEditKind::ElementKind,
+            value: kind.into(),
+        };
+
+        let inner_comp = named_node_u(&doc, "component", "InnerComp");
+        for blocked in ["package", "subsystem"] {
+            let error =
+                ModelEditing::apply(ModelFormat::UModel, text, &kind_spec(inner_comp, blocked))
+                    .unwrap_err();
+            assert!(
+                error.message.contains("not allowed inside component"),
+                "{error}"
+            );
+        }
+
+        let outer_sub = named_node_u(&doc, "subsystem", "OuterSub");
+        let error = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &kind_spec(outer_sub, "component"),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("cannot become component"), "{error}");
+        assert!(error.message.contains("subsystem"), "{error}");
+
+        let relation_target = named_node_u(&doc, "component", "RefTarget");
+        let error = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &kind_spec(relation_target, "package"),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("cannot become package"), "{error}");
+        assert!(error.message.contains("target"), "{error}");
+
+        let outer_comp = named_node_u(&doc, "component", "OuterComp");
+        let error = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &kind_spec(outer_comp, "package"),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("cannot become package"), "{error}");
+        assert!(error.message.contains("realize"), "{error}");
+
+        let error = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &kind_spec(outer_comp, "interface"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("must be package, subsystem, or component"),
+            "{error}"
+        );
+
+        let interface = named_node_u(&doc, "interface", "Api");
+        let error = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &kind_spec(interface, "component"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("requires package, subsystem, or component"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn umodel_kind_same_kind_is_noop_and_qmodel_rejects_kind_edit() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+
+    <package name="App">
+
+        <component name="Window"/>
+    </package>
+</umodel>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let window = named_node_u(&doc, "component", "Window");
+        let unchanged = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed, window).unwrap(),
+                target: ModelEditKind::ElementKind,
+                value: "component".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(unchanged, text);
+        assert_valid_model(ModelFormat::UModel, &unchanged);
+
+        let qmodel_text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo"/>
+</model>
+"#;
+        let parsed_q = ModelCore::parse(ModelFormat::QModel, qmodel_text).unwrap();
+        let doc_q = match &parsed_q {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let package = named_node_q(&doc_q, "package", "Demo");
+        assert!(!editable_fields(&parsed_q, package)
+            .iter()
+            .any(|edit| edit.target == ModelEditKind::ElementKind));
+        let error = ModelEditing::apply(
+            ModelFormat::QModel,
+            qmodel_text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed_q, package).unwrap(),
+                target: ModelEditKind::ElementKind,
+                value: "component".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("not supported for qmodel"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2694,9 +3504,10 @@ mod tests {
 <umodel format="umodel-1">
     <package name="App">
         <interface name="IContract" role="provides"/>
-        <component name="Window"/>
+        <component name="Window">
+            <dependency to="App::IContract" label="lends"/>
+        </component>
     </package>
-    <dependency from="App::Window" to="App::IContract" label="lends"/>
 </umodel>
 "#;
         let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
@@ -2710,7 +3521,15 @@ mod tests {
         );
         let path = path_for_node(&parsed, interface).unwrap();
         let edits = editable_fields(&parsed, interface);
-        assert!(edits.iter().any(|edit| edit.label == "Role"));
+        let role_edit = edits
+            .iter()
+            .find(|edit| edit.label == "Role")
+            .expect("Role edit");
+        assert_eq!(role_edit.value, "provides");
+        assert_eq!(
+            role_edit.control,
+            InspectorEditControl::Select(vec!["provides".into(), "requires".into()])
+        );
         let role = ModelEditSpec {
             path: path.clone(),
             target: ModelEditKind::Attribute("role"),
@@ -2718,6 +3537,17 @@ mod tests {
         };
         let edited = ModelEditing::apply(ModelFormat::UModel, text, &role).unwrap();
         assert!(edited.contains("<interface name=\"IContract\" role=\"requires\"/>"));
+        let invalid_role = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: path.clone(),
+                target: ModelEditKind::Attribute("role"),
+                value: "provider".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(invalid_role.message.contains("provides or requires"));
         let note = ModelEditSpec {
             path,
             target: ModelEditKind::Block("note"),
@@ -3185,15 +4015,449 @@ mod tests {
     }
 
     #[test]
+    fn umodel_relation_actions_add_unbound_relations_without_target() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Window"/>
+        <interface name="IContract" role="provides"/>
+    </package>
+</umodel>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let package = named_node_u(doc, "package", "App");
+        let package_path = path_for_node(&parsed, package).unwrap();
+        let component = named_node_u(doc, "component", "Window");
+        let component_path = path_for_node(&parsed, component).unwrap();
+        let interface = named_node_u(doc, "interface", "IContract");
+        let interface_path = path_for_node(&parsed, interface).unwrap();
+
+        let with_dep = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            text,
+            &package_path,
+            ElementAction::AddDependency,
+        )
+        .unwrap();
+        assert!(with_dep.contains("<dependency/>"));
+        assert!(!with_dep.contains("<dependency to="));
+        assert_valid_model(ModelFormat::UModel, &with_dep);
+
+        let interface_dep = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            text,
+            &interface_path,
+            ElementAction::AddDependency,
+        )
+        .unwrap();
+        assert!(interface_dep.contains("<dependency/>"));
+        assert_valid_model(ModelFormat::UModel, &interface_dep);
+
+        let with_realize = ModelEditing::apply_action(
+            ModelFormat::UModel,
+            &with_dep,
+            &component_path,
+            ElementAction::AddRealize,
+        )
+        .unwrap();
+        assert!(with_realize.contains("<realize/>"));
+        assert!(!with_realize.contains("<realize to="));
+        assert_valid_model(ModelFormat::UModel, &with_realize);
+
+        for owner in [&package_path, &interface_path] {
+            let error = ModelEditing::apply_action(
+                ModelFormat::UModel,
+                text,
+                owner,
+                ElementAction::AddRealize,
+            )
+            .unwrap_err();
+            assert!(
+                error.message.contains("subsystem or component"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn umodel_unbound_relation_target_edit_lists_legal_targets_and_clears() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Window">
+            <interface name="IContract" role="provides"/>
+            <dependency label="calls"/>
+        </component>
+        <component name="Panel"/>
+        <subsystem name="Core"/>
+    </package>
+</umodel>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        assert_valid_model(ModelFormat::UModel, text);
+
+        let relation = (0..doc.nodes.len())
+            .find(|&i| doc.nodes[i].tag == "dependency")
+            .unwrap();
+        let relation_path = path_for_node(&parsed, relation).unwrap();
+        let target = editable_fields(&parsed, relation)
+            .into_iter()
+            .find(|edit| edit.target == ModelEditKind::Attribute("to"))
+            .expect("relation target edit");
+        assert_eq!(target.label, "Target");
+        assert_eq!(target.value, "(none)");
+        assert!(!target.multiline);
+        assert_eq!(
+            target.control,
+            InspectorEditControl::Select(vec![
+                "(none)".into(),
+                "App::Window::IContract".into(),
+                "App::Panel".into(),
+                "App::Core".into(),
+            ])
+        );
+        assert!(!target.value.is_empty());
+
+        let assigned = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: relation_path.clone(),
+                target: ModelEditKind::Attribute("to"),
+                value: "App::Panel".into(),
+            },
+        )
+        .unwrap();
+        assert!(assigned.contains("<dependency to=\"App::Panel\" label=\"calls\"/>"));
+        assert_valid_model(ModelFormat::UModel, &assigned);
+
+        let parsed_assigned = ModelCore::parse(ModelFormat::UModel, &assigned).unwrap();
+        let doc_assigned = match &parsed_assigned {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let assigned_relation = (0..doc_assigned.nodes.len())
+            .find(|&i| doc_assigned.nodes[i].tag == "dependency")
+            .unwrap();
+        let assigned_target = editable_fields(&parsed_assigned, assigned_relation)
+            .into_iter()
+            .find(|edit| edit.target == ModelEditKind::Attribute("to"))
+            .expect("assigned target edit");
+        assert_eq!(assigned_target.value, "App::Panel");
+
+        // A component may depend on an interface nested inside itself.
+        let own_interface = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: relation_path.clone(),
+                target: ModelEditKind::Attribute("to"),
+                value: "App::Window::IContract".into(),
+            },
+        )
+        .unwrap();
+        assert!(own_interface.contains("<dependency to=\"App::Window::IContract\""));
+
+        for invalid in ["App::Window", "App", "App::Missing"] {
+            let error = ModelEditing::apply(
+                ModelFormat::UModel,
+                &assigned,
+                &ModelEditSpec {
+                    path: relation_path.clone(),
+                    target: ModelEditKind::Attribute("to"),
+                    value: invalid.into(),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.message.contains(invalid),
+                "invalid target {invalid}: {error}"
+            );
+        }
+
+        let cleared = ModelEditing::apply(
+            ModelFormat::UModel,
+            &assigned,
+            &ModelEditSpec {
+                path: relation_path,
+                target: ModelEditKind::Attribute("to"),
+                value: "(none)".into(),
+            },
+        )
+        .unwrap();
+        assert!(cleared.contains("<dependency label=\"calls\"/>"));
+        assert!(!cleared.contains("to="));
+        assert_valid_model(ModelFormat::UModel, &cleared);
+    }
+
+    #[test]
+    fn umodel_relation_kind_edit_converts_dependency_and_realize() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Provider">
+            <dependency to="App::IContract" label="uses"/>
+        </component>
+        <interface name="IContract" role="provides"/>
+    </package>
+</umodel>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let relation = (0..doc.nodes.len())
+            .find(|&i| doc.nodes[i].tag == "dependency")
+            .unwrap();
+        let relation_path = path_for_node(&parsed, relation).unwrap();
+        let kind = editable_fields(&parsed, relation)
+            .into_iter()
+            .find(|edit| edit.target == ModelEditKind::RelationKind)
+            .expect("relation inspector kind edit");
+        assert_eq!(kind.label, "Kind");
+        assert_eq!(kind.value, "dependency");
+        assert_eq!(
+            kind.control,
+            InspectorEditControl::Select(vec!["dependency".into(), "realize".into()])
+        );
+
+        let converted = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: relation_path.clone(),
+                target: ModelEditKind::RelationKind,
+                value: "realize".into(),
+            },
+        )
+        .unwrap();
+        assert!(converted.contains("<realize to=\"App::IContract\" label=\"uses\"/>"));
+        assert_valid_model(ModelFormat::UModel, &converted);
+
+        let parsed_realize = ModelCore::parse(ModelFormat::UModel, &converted).unwrap();
+        let doc_realize = match &parsed_realize {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc,
+            _ => unreachable!(),
+        };
+        let realize = (0..doc_realize.nodes.len())
+            .find(|&i| doc_realize.nodes[i].tag == "realize")
+            .unwrap();
+        let realize_path = path_for_node(&parsed_realize, realize).unwrap();
+        let back_to_dependency = ModelEditing::apply(
+            ModelFormat::UModel,
+            &converted,
+            &ModelEditSpec {
+                path: realize_path,
+                target: ModelEditKind::RelationKind,
+                value: "dependency".into(),
+            },
+        )
+        .unwrap();
+        assert!(back_to_dependency.contains("<dependency to=\"App::IContract\" label=\"uses\"/>"));
+        assert_valid_model(ModelFormat::UModel, &back_to_dependency);
+    }
+
+    #[test]
+    fn umodel_relation_kind_edit_blocks_illegal_conversions() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <dependency to="App::IContract" label="pkg"/>
+        <component name="Provider">
+            <dependency to="App::Consumer" label="component target"/>
+            <dependency to="App::IContract" label="interface target"/>
+            <dependency label="unbound"/>
+        </component>
+        <interface name="IUser" role="provides">
+            <dependency to="App::IContract" label="interface owner"/>
+        </interface>
+        <interface name="IContract" role="provides"/>
+        <component name="Consumer"/>
+    </package>
+</umodel>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        assert_valid_model(ModelFormat::UModel, text);
+        let relation_named = |label: &str| {
+            (0..doc.nodes.len())
+                .find(|&i| {
+                    doc.nodes[i].tag == "dependency"
+                        && umodel_core::xml::attr(&doc, i, "label") == Some(label)
+                })
+                .unwrap()
+        };
+        let kind_options = |label: &str| {
+            let node = relation_named(label);
+            let edit = editable_fields(&parsed, node)
+                .into_iter()
+                .find(|edit| edit.target == ModelEditKind::RelationKind)
+                .expect("relation kind edit");
+            match edit.control {
+                InspectorEditControl::Select(options) => options,
+                InspectorEditControl::Text => panic!("relation kind must use Select"),
+            }
+        };
+        let convert = |label: &str, target: &str| {
+            ModelEditing::apply(
+                ModelFormat::UModel,
+                text,
+                &ModelEditSpec {
+                    path: path_for_node(&parsed, relation_named(label)).unwrap(),
+                    target: ModelEditKind::RelationKind,
+                    value: target.into(),
+                },
+            )
+        };
+
+        for (label, reason) in [
+            ("component target", "Consumer"),
+            ("pkg", "package"),
+            ("interface owner", "interface"),
+        ] {
+            assert_eq!(kind_options(label), vec!["dependency".to_string()]);
+            let error = convert(label, "realize").unwrap_err();
+            assert!(error.message.contains(reason), "{label}: {error}");
+        }
+
+        for label in ["interface target", "unbound"] {
+            assert_eq!(
+                kind_options(label),
+                vec!["dependency".to_string(), "realize".to_string()]
+            );
+        }
+        let converted = convert("unbound", "realize").unwrap();
+        assert!(converted.contains("<realize label=\"unbound\"/>"));
+        assert_valid_model(ModelFormat::UModel, &converted);
+    }
+
+    #[test]
+    fn umodel_realize_target_restricted_to_interfaces_and_unbound_options() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Provider">
+            <realize label="implements"/>
+        </component>
+        <component name="Panel"/>
+        <subsystem name="Core"/>
+        <interface name="IContract" role="provides"/>
+        <interface name="IOther" role="provides"/>
+    </package>
+</umodel>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        assert_valid_model(ModelFormat::UModel, text);
+        let realize = (0..doc.nodes.len())
+            .find(|&i| doc.nodes[i].tag == "realize")
+            .unwrap();
+        let realize_path = path_for_node(&parsed, realize).unwrap();
+        let target = editable_fields(&parsed, realize)
+            .into_iter()
+            .find(|edit| edit.target == ModelEditKind::Attribute("to"))
+            .expect("realize target edit");
+        assert_eq!(target.value, "(none)");
+        assert_eq!(
+            target.control,
+            InspectorEditControl::Select(vec![
+                "(none)".into(),
+                "App::IContract".into(),
+                "App::IOther".into(),
+            ])
+        );
+
+        for invalid in ["App::Panel", "App::Core", "App::Provider", "App::Missing"] {
+            let error = ModelEditing::apply(
+                ModelFormat::UModel,
+                text,
+                &ModelEditSpec {
+                    path: realize_path.clone(),
+                    target: ModelEditKind::Attribute("to"),
+                    value: invalid.into(),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.message.contains(invalid) && error.message.contains("realize target"),
+                "invalid realize target {invalid}: {error}"
+            );
+        }
+
+        let assigned = ModelEditing::apply(
+            ModelFormat::UModel,
+            text,
+            &ModelEditSpec {
+                path: realize_path.clone(),
+                target: ModelEditKind::Attribute("to"),
+                value: "App::IContract".into(),
+            },
+        )
+        .unwrap();
+        assert!(assigned.contains("<realize to=\"App::IContract\" label=\"implements\"/>"));
+        assert_valid_model(ModelFormat::UModel, &assigned);
+
+        let invalid_assigned = ModelEditing::apply(
+            ModelFormat::UModel,
+            &assigned,
+            &ModelEditSpec {
+                path: realize_path.clone(),
+                target: ModelEditKind::Attribute("to"),
+                value: "App::Panel".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            invalid_assigned.message.contains("realize target"),
+            "{invalid_assigned}"
+        );
+
+        let cleared = ModelEditing::apply(
+            ModelFormat::UModel,
+            &assigned,
+            &ModelEditSpec {
+                path: realize_path,
+                target: ModelEditKind::Attribute("to"),
+                value: "(none)".into(),
+            },
+        )
+        .unwrap();
+        assert!(cleared.contains("<realize label=\"implements\"/>"));
+        assert!(!cleared.contains("to="));
+        assert_valid_model(ModelFormat::UModel, &cleared);
+    }
+
+    #[test]
     fn umodel_add_actions_and_delete_produce_valid_models() {
         let text = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 <umodel format="umodel-1">
     <package name="App">
         <interface name="IContract" role="provides"/>
-        <component name="Window"/>
+        <component name="Window">
+            <dependency to="App::IContract" label="lends"/>
+        </component>
     </package>
-    <dependency from="App::Window" to="App::IContract" label="lends"/>
 </umodel>
 "#;
         let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
@@ -3533,6 +4797,107 @@ mod tests {
         assert_eq!(u_attribute_edits[0].label, "Name");
         assert_eq!(u_attribute_edits[0].target, ModelEditKind::Attribute("name"));
         assert_eq!(u_attribute_edits[0].value, "id");
+    }
+
+    #[test]
+    fn umodel_sibling_move_swaps_same_tag_siblings() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="First"/>
+        <interface name="Marker" role="provides"/>
+        <component name="Second"/>
+        <component name="Third"/>
+    </package>
+</umodel>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::UModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let first = named_node_u(&doc, "component", "First");
+        let first_path = path_for_node(&parsed, first).unwrap();
+        let third = named_node_u(&doc, "component", "Third");
+        let third_path = path_for_node(&parsed, third).unwrap();
+        let package = named_node_u(&doc, "package", "App");
+        let package_path = path_for_node(&parsed, package).unwrap();
+
+        assert!(ModelEditing::can_move_sibling(
+            ModelFormat::UModel,
+            text,
+            &first_path,
+            1
+        ));
+        assert!(!ModelEditing::can_move_sibling(
+            ModelFormat::UModel,
+            text,
+            &first_path,
+            -1
+        ));
+        assert!(!ModelEditing::can_move_sibling(
+            ModelFormat::UModel,
+            text,
+            &third_path,
+            1
+        ));
+        assert!(!ModelEditing::can_move_sibling(
+            ModelFormat::UModel,
+            text,
+            &package_path,
+            1
+        ));
+        assert!(!ModelEditing::can_move_sibling(ModelFormat::UModel, text, &[], 1));
+
+        let moved =
+            ModelEditing::move_sibling(ModelFormat::UModel, text, &first_path, 1).unwrap();
+        assert_valid_model(ModelFormat::UModel, &moved);
+        let second_pos = moved.find("name=\"Second\"").unwrap();
+        let marker_pos = moved.find("name=\"Marker\"").unwrap();
+        let first_pos = moved.find("name=\"First\"").unwrap();
+        let third_pos = moved.find("name=\"Third\"").unwrap();
+        assert!(second_pos < marker_pos && marker_pos < first_pos && first_pos < third_pos);
+
+        let parsed_moved = ModelCore::parse(ModelFormat::UModel, &moved).unwrap();
+        let doc_moved = match &parsed_moved {
+            crate::application::model_core::ParsedModel::UModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let moved_first = named_node_u(&doc_moved, "component", "First");
+        let moved_first_path = path_for_node(&parsed_moved, moved_first).unwrap();
+        let moved_back =
+            ModelEditing::move_sibling(ModelFormat::UModel, &moved, &moved_first_path, -1)
+                .unwrap();
+        assert_valid_model(ModelFormat::UModel, &moved_back);
+        let first_pos = moved_back.find("name=\"First\"").unwrap();
+        let second_pos = moved_back.find("name=\"Second\"").unwrap();
+        assert!(first_pos < second_pos);
+
+        let moved_up =
+            ModelEditing::move_sibling(ModelFormat::UModel, text, &third_path, -1).unwrap();
+        assert_valid_model(ModelFormat::UModel, &moved_up);
+        assert!(moved_up.find("name=\"Third\"").unwrap() < moved_up.find("name=\"Second\"").unwrap());
+
+        assert_eq!(
+            ModelEditing::move_sibling(ModelFormat::UModel, text, &first_path, -1).unwrap(),
+            text
+        );
+        assert_eq!(
+            ModelEditing::move_sibling(ModelFormat::UModel, text, &third_path, 1).unwrap(),
+            text
+        );
+        assert_eq!(
+            ModelEditing::move_sibling(ModelFormat::UModel, text, &package_path, -1).unwrap(),
+            text
+        );
+        assert_eq!(
+            ModelEditing::move_sibling(ModelFormat::UModel, text, &[], 1).unwrap(),
+            text
+        );
+        assert_eq!(
+            ModelEditing::move_sibling(ModelFormat::UModel, text, &first_path, 0).unwrap(),
+            text
+        );
     }
 
     #[test]

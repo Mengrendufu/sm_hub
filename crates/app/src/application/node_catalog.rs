@@ -303,6 +303,39 @@ fn align_children(
         }
     }
 
+    // Pass A2 (UModel only): package/subsystem/component kind conversion keeps
+    // identity when the sibling name is unchanged.
+    if matches!(old_parsed, ParsedModel::UModel(_))
+        && matches!(new_parsed, ParsedModel::UModel(_))
+    {
+        let old_remaining: Vec<usize> = old_children
+            .iter()
+            .copied()
+            .filter(|&child| old_to_new[child].is_none())
+            .collect();
+        let new_remaining: Vec<usize> = new_children
+            .iter()
+            .copied()
+            .filter(|&child| new_to_old[child].is_none())
+            .collect();
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        for &old_child in &old_remaining {
+            for &new_child in &new_remaining {
+                if umodel_kind_conversion_match(old_parsed, new_parsed, old_child, new_child) {
+                    candidates.push((old_child, new_child));
+                }
+            }
+        }
+        candidates.sort_unstable();
+        for (old_child, new_child) in candidates {
+            if old_to_new[old_child].is_none() && new_to_old[new_child].is_none() {
+                old_to_new[old_child] = Some(new_child);
+                new_to_old[new_child] = Some(old_child);
+                queue.push_back((old_child, new_child));
+            }
+        }
+    }
+
     // Pass B: rename/attribute-edit fallback among still-unmatched siblings.
     let old_remaining: Vec<usize> = old_children
         .iter()
@@ -349,6 +382,59 @@ fn align_children(
             queue.push_back((old_child, new_child));
         }
     }
+}
+
+const UMODEL_KIND_TAGS: [&str; 3] = ["package", "subsystem", "component"];
+
+fn umodel_kind_name<'a>(parsed: &'a ParsedModel, node: usize) -> Option<&'a str> {
+    node_attrs(parsed, node)
+        .iter()
+        .find(|(key, _)| key == "name")
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty())
+}
+
+fn umodel_kind_conversion_match(
+    old_parsed: &ParsedModel,
+    new_parsed: &ParsedModel,
+    old_child: usize,
+    new_child: usize,
+) -> bool {
+    let old_tag = node_tag(old_parsed, old_child);
+    let new_tag = node_tag(new_parsed, new_child);
+    if old_tag == new_tag {
+        return false;
+    }
+    if matches!(
+        (old_tag, new_tag),
+        ("dependency", "realize") | ("realize", "dependency")
+    ) {
+        return same_node_attrs(old_parsed, old_child, new_parsed, new_child)
+            && children_tags_equal(old_parsed, old_child, new_parsed, new_child);
+    }
+    if !UMODEL_KIND_TAGS.contains(&old_tag) || !UMODEL_KIND_TAGS.contains(&new_tag) {
+        return false;
+    }
+    matches!(
+        (
+            umodel_kind_name(old_parsed, old_child),
+            umodel_kind_name(new_parsed, new_child)
+        ),
+        (Some(old_name), Some(new_name)) if old_name == new_name
+    )
+}
+
+fn same_node_attrs(
+    old_parsed: &ParsedModel,
+    old_node: usize,
+    new_parsed: &ParsedModel,
+    new_node: usize,
+) -> bool {
+    let mut old_attrs: Vec<(String, String)> = node_attrs(old_parsed, old_node).to_vec();
+    let mut new_attrs: Vec<(String, String)> = node_attrs(new_parsed, new_node).to_vec();
+    old_attrs.sort();
+    new_attrs.sort();
+    old_attrs == new_attrs
 }
 
 const MUTABLE_IDENTITY_ATTRS: &[&str] = &[

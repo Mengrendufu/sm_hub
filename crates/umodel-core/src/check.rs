@@ -19,25 +19,52 @@ fn allowed_attrs(tag: &str) -> &'static [&'static str] {
         "package" | "subsystem" | "component" => &["name"],
         "interface" => &["name", "role"],
         "attribute" | "operation" => &["name", "type"],
-        "dependency" | "realize" => &["from", "to", "label"],
+        "dependency" | "realize" => &["to", "label"],
         "note" => &[],
         _ => &[],
     }
 }
 
+fn relation_owner_allowed(relation: &str, owner: &str) -> bool {
+    match relation {
+        "dependency" => matches!(owner, "package" | "subsystem" | "component" | "interface"),
+        "realize" => matches!(owner, "subsystem" | "component"),
+        _ => false,
+    }
+}
+
+fn relation_target_allowed(relation: &str, target: &str) -> bool {
+    match relation {
+        "dependency" => matches!(target, "component" | "interface" | "subsystem"),
+        "realize" => target == "interface",
+        _ => false,
+    }
+}
+
 fn allowed_child(parent: &str, child: &str) -> bool {
     match parent {
-        "umodel" => ELEMENT_TAGS.contains(&child) || RELATION_TAGS.contains(&child),
-        "package" => matches!(
-            child,
-            "package" | "subsystem" | "component" | "interface" | "note"
-        ),
-        "subsystem" => matches!(child, "subsystem" | "component" | "interface" | "note"),
-        "component" => matches!(child, "component" | "interface" | "note"),
-        "interface" => matches!(child, "note" | "attribute" | "operation"),
+        "umodel" => ELEMENT_TAGS.contains(&child),
+        "package" => {
+            matches!(
+                child,
+                "package" | "subsystem" | "component" | "interface" | "note"
+            ) || relation_owner_allowed(child, parent)
+        }
+        "subsystem" => {
+            matches!(child, "subsystem" | "component" | "interface" | "note")
+                || relation_owner_allowed(child, parent)
+        }
+        "component" => {
+            matches!(child, "component" | "interface" | "note")
+                || relation_owner_allowed(child, parent)
+        }
+        "interface" => {
+            matches!(child, "note" | "attribute" | "operation")
+                || relation_owner_allowed(child, parent)
+        }
         "attribute" => child == "note",
         "operation" => matches!(child, "note" | "code"),
-        "dependency" => child == "note",
+        "dependency" | "realize" => child == "note",
         _ => false,
     }
 }
@@ -169,20 +196,14 @@ pub fn check(text: &str) -> Vec<Problem> {
                 }
             }
             if RELATION_TAGS.contains(&tag) {
-                for req in ["from", "to"] {
-                    match attr(doc, node, req) {
-                        None => probs.push(Problem {
-                            sev: Severity::Error,
-                            line: n.line,
-                            msg: format!("<{}> requires {}", tag, req),
-                        }),
-                        Some(v) if v.trim().is_empty() => probs.push(Problem {
-                            sev: Severity::Error,
-                            line: n.line,
-                            msg: format!("<{}> has empty {}", tag, req),
-                        }),
-                        _ => {}
-                    }
+                match attr(doc, node, "to") {
+                    None => {}
+                    Some(v) if v.trim().is_empty() => probs.push(Problem {
+                        sev: Severity::Error,
+                        line: n.line,
+                        msg: format!("<{}> has empty to", tag),
+                    }),
+                    _ => {}
                 }
             }
         }
@@ -237,33 +258,46 @@ pub fn check(text: &str) -> Vec<Problem> {
     for i in 0..doc.nodes.len() {
         let n = &doc.nodes[i];
         if RELATION_TAGS.contains(&n.tag.as_str()) {
-            let from = attr(&doc, i, "from");
-            let to = attr(&doc, i, "to");
-            let mut resolved_from: Option<String> = None;
-            let mut resolved_to: Option<String> = None;
-            if let Some(f) = from {
-                match resolve_ref(&refs, f) {
-                    Ok(p) => resolved_from = Some(p),
-                    Err(e) => probs.push(Problem {
-                        sev: Severity::Error,
-                        line: n.line,
-                        msg: format!("{} from: {}", n.tag, e),
-                    }),
-                }
+            let owner_allowed = n.parent.is_some_and(|parent| {
+                relation_owner_allowed(&n.tag, &doc.nodes[parent].tag)
+            });
+            let resolved_from = if owner_allowed {
+                n.parent.map(|parent| crate::node_key(&doc, parent))
+            } else {
+                None
+            };
+            if !owner_allowed {
+                let expected = if n.tag == "realize" {
+                    "a subsystem/component"
+                } else {
+                    "a package/subsystem/component/interface"
+                };
+                probs.push(Problem {
+                    sev: Severity::Error,
+                    line: n.line,
+                    msg: format!("<{}> must be owned by {}", n.tag, expected),
+                });
             }
+            let to = attr(&doc, i, "to");
+            let mut resolved_to: Option<String> = None;
             if let Some(t) = to {
                 match resolve_ref(&refs, t) {
                     Ok(p) => {
                         resolved_to = Some(p.clone());
                         if let Some(&target_node) = refs.by_path.get(&p) {
                             let target_tag = doc.nodes[target_node].tag.as_str();
-                            if !matches!(target_tag, "component" | "interface" | "subsystem") {
+                            if !relation_target_allowed(&n.tag, target_tag) {
+                                let expected = if n.tag == "realize" {
+                                    "interface"
+                                } else {
+                                    "component/interface/subsystem"
+                                };
                                 probs.push(Problem {
                                     sev: Severity::Error,
                                     line: n.line,
                                     msg: format!(
-                                        "{} target must be component/interface/subsystem (got {})",
-                                        n.tag, target_tag
+                                        "{} target must be {} (got {})",
+                                        n.tag, expected, target_tag
                                     ),
                                 });
                             }
@@ -286,4 +320,133 @@ pub fn check(text: &str) -> Vec<Problem> {
         }
     }
     probs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn errors(text: &str) -> Vec<String> {
+        check(text)
+            .into_iter()
+            .filter(|problem| problem.sev == Severity::Error)
+            .map(|problem| problem.msg)
+            .collect()
+    }
+
+    fn model(body: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<umodel format=\"umodel-1\">\n{body}\n</umodel>\n"
+        )
+    }
+
+    #[test]
+    fn relation_ownership_depends_on_relation_kind() {
+        let legal = model(
+            r#"    <package name="P">
+        <component name="C">
+            <dependency to="P::I" label="uses"/>
+            <realize to="P::I" label="implements"/>
+            <realize label="unbound"/>
+        </component>
+        <subsystem name="S">
+            <dependency to="P::C" label="uses"/>
+            <realize to="P::I" label="implements"/>
+        </subsystem>
+        <interface name="I" role="provides">
+            <dependency to="P::C" label="uses"/>
+        </interface>
+    </package>"#,
+        );
+        assert!(errors(&legal).is_empty(), "{:?}", errors(&legal));
+
+        for (owner, relation) in [
+            ("package", "<package name=\"P\">\n    <interface name=\"I\" role=\"provides\"/>\n    <realize to=\"P::I\"/>\n</package>"),
+            ("interface", "<package name=\"P\">\n    <interface name=\"I\" role=\"provides\">\n        <realize to=\"P::I\"/>\n    </interface>\n</package>"),
+        ] {
+            let errs = errors(&model(relation));
+            assert!(
+                errs.iter()
+                    .any(|msg| msg.contains(&format!("<realize> is not allowed inside <{owner}>"))),
+                "{owner}: {errs:?}"
+            );
+            assert!(
+                errs.iter()
+                    .any(|msg| msg.contains("<realize> must be owned by a subsystem/component")),
+                "{owner}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relation_target_kind_depends_on_relation_kind() {
+        let bad_realize = model(
+            r#"    <package name="P">
+        <component name="C">
+            <realize to="P::S" label="implements"/>
+        </component>
+        <subsystem name="S"/>
+    </package>"#,
+        );
+        let errs = errors(&bad_realize);
+        assert!(
+            errs.iter()
+                .any(|msg| msg.contains("realize target must be interface (got subsystem)")),
+            "{errs:?}"
+        );
+
+        let legal_dependency = model(
+            r#"    <package name="P">
+        <component name="C">
+            <dependency to="P::S" label="uses"/>
+        </component>
+        <subsystem name="S"/>
+    </package>"#,
+        );
+        assert!(
+            errors(&legal_dependency).is_empty(),
+            "{:?}",
+            errors(&legal_dependency)
+        );
+
+        let bad_dependency = model(
+            r#"    <package name="P">
+        <component name="C">
+            <dependency to="P::Sub" label="uses"/>
+        </component>
+        <package name="Sub"/>
+    </package>"#,
+        );
+        let errs = errors(&bad_dependency);
+        assert!(
+            errs.iter()
+                .any(|msg| msg.contains("dependency target must be component/interface/subsystem (got package)")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn unbound_relations_are_valid_but_empty_target_is_invalid() {
+        let unbound = model(
+            r#"    <package name="P">
+        <component name="C">
+            <dependency label="uses"/>
+            <realize label="implements"/>
+        </component>
+    </package>"#,
+        );
+        assert!(errors(&unbound).is_empty(), "{:?}", errors(&unbound));
+
+        let empty = model(
+            r#"    <package name="P">
+        <component name="C">
+            <dependency to="" label="uses"/>
+            <realize to="" label="implements"/>
+        </component>
+    </package>"#,
+        );
+        let errs = errors(&empty);
+        assert!(errs.iter().any(|msg| msg.contains("<dependency> has empty to")), "{errs:?}");
+        assert!(errs.iter().any(|msg| msg.contains("<realize> has empty to")), "{errs:?}");
+    }
 }

@@ -9,7 +9,8 @@ use crate::application::contracts::{
     RenderProjection, RenderSubjectId, SelectionOrigin, WindowKind,
 };
 use crate::application::file_monitor::FileStatus;
-use crate::application::model_editing::ModelEditKind;
+use crate::application::model_editing::{InspectorEditControl, ModelEditKind};
+use crate::application::model_layout::{RelKind, UModelRowKind};
 use crate::application::model_file_store::ModelFileStore;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
@@ -621,16 +622,76 @@ fn select_qmodel_statecharts_opens_one_window_per_subject() {
 }
 
 #[test]
+fn umodel_nested_relation_owner_and_realize_link_projection() {
+    let path = temp_path("umodel");
+    let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Provider">
+            <realize to="App::Consumer::IContract" label="implements"/>
+        </component>
+        <component name="Consumer">
+            <interface name="IContract" role="requires"/>
+        </component>
+    </package>
+</umodel>
+"#;
+    write_fixture(&path, text);
+    let mut router = CommandRouter::new();
+    router
+        .dispatch(Command::OpenModel(path.to_path_buf()))
+        .unwrap();
+    let window = router.shell_projection().windows[0].clone();
+    match router.render_projection(window.id, &HashSet::new()) {
+        RenderProjection::UModelLayout { layout, .. } => {
+            let provider_row = layout
+                .rows
+                .iter()
+                .position(|row| row.label == "Provider")
+                .expect("provider row");
+            let target_row = layout
+                .rows
+                .iter()
+                .position(|row| row.label == "IContract")
+                .expect("interface row");
+            let realize_row = layout
+                .rows
+                .iter()
+                .position(|row| row.kind == UModelRowKind::Realize)
+                .expect("realize row");
+            assert_eq!(
+                layout.rows[realize_row].parent_row,
+                Some(provider_row),
+                "realize row must be owned by its enclosing Provider component"
+            );
+            assert_eq!(layout.rows[realize_row].target, "App::Consumer::IContract");
+            let link = layout
+                .links
+                .iter()
+                .find(|link| link.kind == RelKind::Realize)
+                .expect("realize relation line");
+            assert_eq!(link.source_row, realize_row);
+            assert_eq!(link.target_row, target_row);
+            assert_eq!(link.label, "implements");
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    }
+    cleanup(&path);
+}
+
+#[test]
 fn select_outline_umodel_root_subject_and_component_render_selection() {
     let path = temp_path("umodel");
     let text = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 <umodel format="umodel-1">
     <package name="App">
-        <component name="Window"/>
+        <component name="Window">
+            <dependency to="App::Panel" label="calls"/>
+        </component>
         <component name="Panel"/>
     </package>
-    <dependency from="App::Window" to="App::Panel" label="calls"/>
 </umodel>
 "#;
     write_fixture(&path, text);
@@ -680,6 +741,673 @@ fn select_outline_umodel_root_subject_and_component_render_selection() {
             assert_eq!(selected, Some(component_id));
             assert!(node_ids.contains(&component_id));
             assert!(!layout.rows.is_empty());
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    }
+
+    cleanup(&path);
+}
+
+#[test]
+fn umodel_kind_conversion_keeps_selection_and_restores_on_undo() {
+    let path = temp_path("umodel");
+    let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Window">
+            <component name="Inner"/>
+        </component>
+        <component name="Panel">
+            <dependency to="App::Window" label="calls"/>
+        </component>
+    </package>
+</umodel>
+"#;
+    write_fixture(&path, text);
+    let mut router = CommandRouter::new();
+    router
+        .dispatch(Command::OpenModel(path.to_path_buf()))
+        .unwrap();
+
+    let outline = router.display_projection().outline;
+    let window_id = find_row(&outline, "Window").unwrap().id;
+    let inner_id = find_row(&outline, "Inner").unwrap().id;
+    router
+        .dispatch(Command::SelectNode {
+            node: window_id,
+            origin: SelectionOrigin::Outline,
+        })
+        .unwrap();
+    let window = router.shell_projection().windows[0].clone();
+    let selected = router.display_projection().selection;
+    assert_eq!(selected.selected, Some(window_id));
+    assert_eq!(selected.outline, Some(window_id));
+    assert_eq!(selected.render, Some(window_id));
+
+    router
+        .dispatch(Command::CommitField {
+            node: window_id,
+            target: ModelEditKind::ElementKind,
+            value: "subsystem".into(),
+        })
+        .unwrap();
+
+    let edit = router.edit_projection();
+    assert_eq!(edit.selected, Some(window_id));
+    assert!(edit.source_text.contains("<subsystem name=\"Window\">"));
+    let info = edit.info.expect("inspector info");
+    assert_eq!(info.title, "subsystem Window");
+    assert!(info
+        .fields
+        .iter()
+        .any(|(label, value)| label == "Kind" && value == "subsystem"));
+    let kind = info
+        .edits
+        .iter()
+        .find(|edit| edit.target == ModelEditKind::ElementKind)
+        .expect("Kind edit");
+    assert_eq!(kind.value, "subsystem");
+    assert_eq!(
+        kind.control,
+        InspectorEditControl::Select(vec!["subsystem".into(), "component".into()])
+    );
+
+    let display = router.display_projection();
+    assert_eq!(display.selection.selected, Some(window_id));
+    assert_eq!(display.selection.outline, Some(window_id));
+    assert_eq!(display.selection.render, Some(window_id));
+    let window_row = find_row(&display.outline, "Window").unwrap();
+    assert_eq!(window_row.id, window_id);
+    assert_eq!(window_row.kind, OutlineKind::Subsystem);
+    assert_eq!(find_row(&display.outline, "Inner").unwrap().id, inner_id);
+    match router.render_projection(window.id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            selected,
+            node_ids,
+            ..
+        } => {
+            assert_eq!(selected, Some(window_id));
+            assert!(node_ids.contains(&window_id));
+            assert!(node_ids.contains(&inner_id));
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    }
+
+    router.dispatch(Command::Undo).unwrap();
+
+    let edit = router.edit_projection();
+    assert_eq!(edit.selected, Some(window_id));
+    assert!(edit.source_text.contains("<component name=\"Window\">"));
+    let info = edit.info.expect("inspector info after undo");
+    assert_eq!(info.title, "component Window");
+    assert!(info
+        .fields
+        .iter()
+        .any(|(label, value)| label == "Kind" && value == "component"));
+    let kind = info
+        .edits
+        .iter()
+        .find(|edit| edit.target == ModelEditKind::ElementKind)
+        .expect("Kind edit after undo");
+    assert_eq!(kind.value, "component");
+    assert_eq!(
+        kind.control,
+        InspectorEditControl::Select(vec!["subsystem".into(), "component".into()])
+    );
+
+    let display = router.display_projection();
+    assert_eq!(display.selection.selected, Some(window_id));
+    assert_eq!(display.selection.outline, Some(window_id));
+    assert_eq!(display.selection.render, Some(window_id));
+    let window_row = find_row(&display.outline, "Window").unwrap();
+    assert_eq!(window_row.id, window_id);
+    assert_eq!(window_row.kind, OutlineKind::Component);
+    assert_eq!(find_row(&display.outline, "Inner").unwrap().id, inner_id);
+    match router.render_projection(window.id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            selected,
+            node_ids,
+            ..
+        } => {
+            assert_eq!(selected, Some(window_id));
+            assert!(node_ids.contains(&window_id));
+            assert!(node_ids.contains(&inner_id));
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    }
+
+    cleanup(&path);
+}
+
+#[test]
+fn umodel_relation_kind_conversion_keeps_selected_relation_and_updates_layout() {
+    let path = temp_path("umodel");
+    let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Window">
+            <dependency to="App::IContract" label="calls"/>
+        </component>
+        <interface name="IContract" role="provides"/>
+    </package>
+</umodel>
+"#;
+    write_fixture(&path, text);
+    let mut router = CommandRouter::new();
+    router
+        .dispatch(Command::OpenModel(path.to_path_buf()))
+        .unwrap();
+    let window_id = router.shell_projection().windows[0].id;
+    let relation_id = match router.render_projection(window_id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            node_ids, layout, ..
+        } => {
+            let row = layout
+                .rows
+                .iter()
+                .find(|row| row.kind == UModelRowKind::Dependency)
+                .expect("dependency row");
+            node_ids[row.node]
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    };
+
+    router
+        .dispatch(Command::SelectNode {
+            node: relation_id,
+            origin: SelectionOrigin::Render,
+        })
+        .unwrap();
+    let edit = router.edit_projection();
+    assert_eq!(edit.selected, Some(relation_id));
+    let info = edit.info.expect("inspector info");
+    assert_eq!(info.title, "dependency");
+    let kind = info
+        .edits
+        .iter()
+        .find(|edit| edit.target == ModelEditKind::RelationKind)
+        .expect("relation kind edit");
+    assert_eq!(kind.value, "dependency");
+    assert_eq!(
+        kind.control,
+        InspectorEditControl::Select(vec!["dependency".into(), "realize".into()])
+    );
+
+    router
+        .dispatch(Command::CommitField {
+            node: relation_id,
+            target: ModelEditKind::RelationKind,
+            value: "realize".into(),
+        })
+        .unwrap();
+
+    let edit = router.edit_projection();
+    assert_eq!(edit.selected, Some(relation_id));
+    assert!(edit
+        .source_text
+        .contains("<realize to=\"App::IContract\" label=\"calls\"/>"));
+    let info = edit.info.expect("inspector info after conversion");
+    assert_eq!(info.title, "realize");
+    assert!(info
+        .fields
+        .iter()
+        .any(|(label, value)| label == "Kind" && value == "realize"));
+    match router.render_projection(window_id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            selected,
+            node_ids,
+            layout,
+            ..
+        } => {
+            assert_eq!(selected, Some(relation_id));
+            assert!(node_ids.contains(&relation_id));
+            assert!(layout
+                .rows
+                .iter()
+                .any(|row| row.kind == UModelRowKind::Realize));
+            assert!(!layout
+                .rows
+                .iter()
+                .any(|row| row.kind == UModelRowKind::Dependency));
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    }
+
+    router.dispatch(Command::Undo).unwrap();
+    let edit = router.edit_projection();
+    assert_eq!(edit.selected, Some(relation_id));
+    assert!(edit
+        .source_text
+        .contains("<dependency to=\"App::IContract\" label=\"calls\"/>"));
+    match router.render_projection(window_id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            selected,
+            node_ids,
+            layout,
+            ..
+        } => {
+            assert_eq!(selected, Some(relation_id));
+            assert!(node_ids.contains(&relation_id));
+            assert!(layout
+                .rows
+                .iter()
+                .any(|row| row.kind == UModelRowKind::Dependency));
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    }
+
+    cleanup(&path);
+}
+
+#[test]
+fn umodel_relation_kind_conversion_rejects_interface_owner_and_non_interface_target() {
+    let path = temp_path("umodel");
+    let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Provider">
+            <dependency to="App::Consumer" label="component target"/>
+        </component>
+        <interface name="IUser" role="provides">
+            <dependency to="App::IContract" label="interface owner"/>
+        </interface>
+        <interface name="IContract" role="provides"/>
+        <component name="Consumer"/>
+    </package>
+</umodel>
+"#;
+    write_fixture(&path, text);
+    let mut router = CommandRouter::new();
+    router
+        .dispatch(Command::OpenModel(path.to_path_buf()))
+        .unwrap();
+    let window_id = router.shell_projection().windows[0].id;
+    let mut relations = Vec::new();
+    match router.render_projection(window_id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            node_ids, layout, ..
+        } => {
+            for row in layout
+                .rows
+                .iter()
+                .filter(|row| row.kind == UModelRowKind::Dependency)
+            {
+                relations.push((node_ids[row.node], row.meta.clone()));
+            }
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    }
+    assert_eq!(relations.len(), 2);
+    let before = router.edit_projection().source_text;
+    for (relation_id, meta) in relations {
+        assert!(
+            meta.contains("component target") || meta.contains("interface owner"),
+            "{meta}"
+        );
+        router
+            .dispatch(Command::SelectNode {
+                node: relation_id,
+                origin: SelectionOrigin::Render,
+            })
+            .unwrap();
+        let kind = router
+            .edit_projection()
+            .info
+            .expect("inspector info")
+            .edits
+            .into_iter()
+            .find(|edit| edit.target == ModelEditKind::RelationKind)
+            .expect("relation kind edit");
+        assert_eq!(
+            kind.control,
+            InspectorEditControl::Select(vec!["dependency".into()])
+        );
+        let result = router.dispatch(Command::CommitField {
+            node: relation_id,
+            target: ModelEditKind::RelationKind,
+            value: "realize".into(),
+        });
+        assert!(result.is_err(), "{meta}");
+        let edit = router.edit_projection();
+        assert_eq!(edit.source_text, before);
+        assert_eq!(
+            edit.field_error.as_ref().map(|error| error.target),
+            Some(ModelEditKind::RelationKind)
+        );
+    }
+    cleanup(&path);
+}
+
+#[test]
+fn umodel_realize_owner_actions_target_options_and_invalid_target_rejection() {
+    let path = temp_path("umodel");
+    let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Window"/>
+        <component name="Panel"/>
+        <subsystem name="Core"/>
+        <interface name="IContract" role="provides"/>
+    </package>
+</umodel>
+"#;
+    write_fixture(&path, text);
+    let mut router = CommandRouter::new();
+    router
+        .dispatch(Command::OpenModel(path.to_path_buf()))
+        .unwrap();
+    let outline = router.display_projection().outline;
+    let window_id = find_row(&outline, "Window").unwrap().id;
+    let package_id = find_row(&outline, "App").unwrap().id;
+    let interface_id = find_row(&outline, "IContract").unwrap().id;
+    let window = router.shell_projection().windows[0].clone();
+
+    router
+        .dispatch(Command::ApplyElementAction {
+            node: window_id,
+            action: crate::application::model_editing::ElementAction::AddRealize,
+        })
+        .unwrap();
+    let edit = router.edit_projection();
+    assert!(edit.source_text.contains("<realize/>"));
+    assert!(!edit.source_text.contains("to="));
+    assert!(router.display_projection().diagnostics.is_empty());
+
+    let before_invalid_actions = router.edit_projection().source_text;
+    for owner_id in [package_id, interface_id] {
+        let result = router.dispatch(Command::ApplyElementAction {
+            node: owner_id,
+            action: crate::application::model_editing::ElementAction::AddRealize,
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            router.edit_projection().source_text,
+            before_invalid_actions
+        );
+    }
+
+    let relation_id = match router.render_projection(window.id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            node_ids, layout, ..
+        } => {
+            let row = layout
+                .rows
+                .iter()
+                .find(|row| row.kind == UModelRowKind::Realize)
+                .expect("unbound realize row");
+            assert!(row.target.is_empty());
+            assert!(row.meta.contains("no target"), "{}", row.meta);
+            assert!(!layout.links.iter().any(|link| link.kind == RelKind::Realize));
+            node_ids[row.node]
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    };
+
+    router
+        .dispatch(Command::SelectNode {
+            node: relation_id,
+            origin: SelectionOrigin::Render,
+        })
+        .unwrap();
+    let info = router.edit_projection().info.expect("inspector info");
+    let target = info
+        .edits
+        .into_iter()
+        .find(|edit| edit.target == ModelEditKind::Attribute("to"))
+        .expect("Target edit");
+    assert_eq!(target.value, "(none)");
+    assert_eq!(
+        target.control,
+        InspectorEditControl::Select(vec![
+            "(none)".into(),
+            "App::IContract".into(),
+        ])
+    );
+
+    let before_invalid_target = router.edit_projection().source_text;
+    for invalid in ["App::Panel", "App::Core", "App::Window", "App::Missing"] {
+        let result = router.dispatch(Command::CommitField {
+            node: relation_id,
+            target: ModelEditKind::Attribute("to"),
+            value: invalid.into(),
+        });
+        assert!(result.is_err(), "invalid realize target {invalid}");
+        let edit = router.edit_projection();
+        assert_eq!(edit.source_text, before_invalid_target);
+        assert_eq!(
+            edit.field_error.as_ref().map(|error| error.target),
+            Some(ModelEditKind::Attribute("to"))
+        );
+    }
+    router
+        .dispatch(Command::CommitField {
+            node: relation_id,
+            target: ModelEditKind::Attribute("to"),
+            value: "App::IContract".into(),
+        })
+        .unwrap();
+    assert!(router
+        .edit_projection()
+        .source_text
+        .contains("<realize to=\"App::IContract\"/>"));
+    match router.render_projection(window.id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            node_ids, layout, ..
+        } => {
+            let relation_row = layout
+                .rows
+                .iter()
+                .position(|row| row.kind == UModelRowKind::Realize)
+                .expect("realize row");
+            let interface_row = layout
+                .rows
+                .iter()
+                .position(|row| row.label == "IContract")
+                .expect("interface row");
+            assert_eq!(node_ids[layout.rows[relation_row].node], relation_id);
+            assert_eq!(layout.rows[relation_row].target, "App::IContract");
+            let link = layout
+                .links
+                .iter()
+                .find(|link| link.kind == RelKind::Realize)
+                .expect("realize link");
+            assert_eq!(link.source_row, relation_row);
+            assert_eq!(link.target_row, interface_row);
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    }
+
+    let before_retarget = router.edit_projection().source_text;
+    for invalid in ["App::Panel", "App::Core"] {
+        let result = router.dispatch(Command::CommitField {
+            node: relation_id,
+            target: ModelEditKind::Attribute("to"),
+            value: invalid.into(),
+        });
+        assert!(result.is_err(), "realize retarget {invalid}");
+        assert_eq!(router.edit_projection().source_text, before_retarget);
+    }
+
+    router
+        .dispatch(Command::CommitField {
+            node: relation_id,
+            target: ModelEditKind::Attribute("to"),
+            value: "(none)".into(),
+        })
+        .unwrap();
+    let edit = router.edit_projection();
+    assert!(edit.source_text.contains("<realize/>"));
+    assert!(!edit.source_text.contains("to="));
+
+    cleanup(&path);
+}
+
+#[test]
+fn umodel_unbound_relation_layout_inspector_target_and_clear() {
+    let path = temp_path("umodel");
+    let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+
+<umodel format="umodel-1">
+    <package name="App">
+        <component name="Window"/>
+        <component name="Panel"/>
+        <interface name="IContract" role="provides"/>
+    </package>
+</umodel>
+"#;
+    write_fixture(&path, text);
+    let mut router = CommandRouter::new();
+    router
+        .dispatch(Command::OpenModel(path.to_path_buf()))
+        .unwrap();
+    let window_id = find_row(&router.display_projection().outline, "Window")
+        .unwrap()
+        .id;
+    router
+        .dispatch(Command::ApplyElementAction {
+            node: window_id,
+            action: crate::application::model_editing::ElementAction::AddDependency,
+        })
+        .unwrap();
+    let edit = router.edit_projection();
+    assert!(edit.source_text.contains("<dependency/>"));
+    assert!(!edit.source_text.contains("to="));
+    assert!(router.display_projection().diagnostics.is_empty());
+
+    let window = router.shell_projection().windows[0].clone();
+    let relation_id = match router.render_projection(window.id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            node_ids,
+            layout,
+            ..
+        } => {
+            let row = layout
+                .rows
+                .iter()
+                .find(|row| row.kind == UModelRowKind::Dependency)
+                .expect("unbound dependency row");
+            assert!(row.target.is_empty());
+            assert!(row.meta.contains("no target"), "{}", row.meta);
+            assert!(!layout.links.iter().any(|link| link.kind == RelKind::Dependency));
+            node_ids[row.node]
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    };
+
+    router
+        .dispatch(Command::SelectNode {
+            node: relation_id,
+            origin: SelectionOrigin::Render,
+        })
+        .unwrap();
+    let edit = router.edit_projection();
+    assert_eq!(edit.selected, Some(relation_id));
+    let info = edit.info.expect("inspector info");
+    assert_eq!(info.title, "dependency");
+    assert!(!info.fields.iter().any(|(label, _)| label == "To"));
+    let target = info
+        .edits
+        .iter()
+        .find(|edit| edit.target == ModelEditKind::Attribute("to"))
+        .expect("Target edit");
+    assert_eq!(target.label, "Target");
+    assert_eq!(target.value, "(none)");
+    assert_eq!(
+        target.control,
+        InspectorEditControl::Select(vec![
+            "(none)".into(),
+            "App::Panel".into(),
+            "App::IContract".into(),
+        ])
+    );
+
+    router
+        .dispatch(Command::CommitField {
+            node: relation_id,
+            target: ModelEditKind::Attribute("to"),
+            value: "App::Panel".into(),
+        })
+        .unwrap();
+    assert!(router
+        .edit_projection()
+        .source_text
+        .contains("<dependency to=\"App::Panel\"/>"));
+    let edit = router.edit_projection();
+    let target = edit
+        .info
+        .expect("inspector info after target edit")
+        .edits
+        .into_iter()
+        .find(|edit| edit.target == ModelEditKind::Attribute("to"))
+        .expect("Target edit after commit");
+    assert_eq!(target.value, "App::Panel");
+    match router.render_projection(window.id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            node_ids, layout, ..
+        } => {
+            let relation_row = layout
+                .rows
+                .iter()
+                .position(|row| row.kind == UModelRowKind::Dependency)
+                .expect("dependency row");
+            let panel_row = layout
+                .rows
+                .iter()
+                .position(|row| row.label == "Panel")
+                .expect("panel row");
+            assert_eq!(node_ids[layout.rows[relation_row].node], relation_id);
+            assert_eq!(layout.rows[relation_row].target, "App::Panel");
+            let link = layout
+                .links
+                .iter()
+                .find(|link| link.kind == RelKind::Dependency)
+                .expect("dependency link");
+            assert_eq!(link.source_row, relation_row);
+            assert_eq!(link.target_row, panel_row);
+        }
+        other => panic!("unexpected projection: {other:?}"),
+    }
+
+    let before_invalid = router.edit_projection().source_text;
+    let result = router.dispatch(Command::CommitField {
+        node: relation_id,
+        target: ModelEditKind::Attribute("to"),
+        value: "App::Window".into(),
+    });
+    assert!(result.is_err());
+    assert_eq!(router.edit_projection().source_text, before_invalid);
+    assert_eq!(
+        router.edit_projection().field_error.as_ref().map(|e| e.target),
+        Some(ModelEditKind::Attribute("to"))
+    );
+
+    router
+        .dispatch(Command::CommitField {
+            node: relation_id,
+            target: ModelEditKind::Attribute("to"),
+            value: "(none)".into(),
+        })
+        .unwrap();
+    let edit = router.edit_projection();
+    assert!(edit.source_text.contains("<dependency/>"));
+    assert!(!edit.source_text.contains("to="));
+    match router.render_projection(window.id, &HashSet::new()) {
+        RenderProjection::UModelLayout {
+            node_ids, layout, ..
+        } => {
+            let relation_row = layout
+                .rows
+                .iter()
+                .find(|row| row.kind == UModelRowKind::Dependency)
+                .expect("cleared dependency row");
+            assert!(relation_row.target.is_empty());
+            assert!(relation_row.meta.contains("no target"));
+            assert_eq!(node_ids[relation_row.node], relation_id);
+            assert!(!layout.links.iter().any(|link| link.kind == RelKind::Dependency));
         }
         other => panic!("unexpected projection: {other:?}"),
     }
@@ -767,15 +1495,42 @@ fn save_pending_is_atomic_and_keeps_selection_and_render_ids() {
     );
     assert_eq!(read_fixture(&path), saved_text);
 
-    // External conflict rejects save without overwriting disk.
+    // External conflict rejects save without overwriting disk, then loads the
+    // authoritative external content and discards local edits (including
+    // pending edits applied before the baseline check).
     let external = saved_text.replace("u16", "u32");
     write_fixture(&path, &external);
     let result = router.dispatch(Command::Save {
-        pending: Vec::new(),
+        pending: vec![PendingEdit {
+            node: attribute_id,
+            target: ModelEditKind::Attribute("type"),
+            value: "u64".into(),
+        }],
     });
-    assert!(result.is_err());
-    assert_eq!(router.display_projection().file_status, FileStatus::Changed);
+    let message = result.unwrap_err();
+    assert!(
+        message.contains("external content loaded") && message.contains("local edits discarded"),
+        "{message}"
+    );
+    assert_eq!(router.display_projection().file_status, FileStatus::Current);
+    assert_eq!(router.edit_projection().source_text, external);
+    assert!(!router.display_projection().dirty);
+    assert_eq!(router.display_projection().selection, before_selection);
+    assert_eq!(router.edit_projection().selected, Some(state_id));
+    assert_eq!(
+        router.display_projection().error.as_deref(),
+        Some(message.as_str())
+    );
+    assert!(router.edit_projection().field_error.is_none());
+    assert!(!router.shell_projection().can_undo);
+    assert!(!router.shell_projection().can_redo);
     assert_eq!(read_fixture(&path), external);
+    assert!(
+        find_row(&router.display_projection().outline, "mode")
+            .unwrap()
+            .id
+            == attribute_id
+    );
 
     cleanup(&path);
 }
@@ -866,7 +1621,15 @@ fn poll_external_reloads_clean_and_keeps_identity() {
         attribute_id
     );
 
-    // Dirty local edit + external change only updates status, not text.
+    // Dirty local edit + external change: external content wins, local edit
+    // and history are discarded while selection/NodeId stays stable.
+    router
+        .dispatch(Command::CommitField {
+            node: attribute_id,
+            target: ModelEditKind::Attribute("type"),
+            value: "u32".into(),
+        })
+        .unwrap();
     router
         .dispatch(Command::CommitField {
             node: attribute_id,
@@ -874,14 +1637,84 @@ fn poll_external_reloads_clean_and_keeps_identity() {
             value: "u64".into(),
         })
         .unwrap();
-    let local_text = router.edit_projection().source_text;
+    router.dispatch(Command::Undo).unwrap();
     let local_revision = router.edit_projection().revision;
-    let external2 = external.replace("u16", "u32");
+    assert!(router.display_projection().dirty);
+    assert!(router.shell_projection().can_undo);
+    assert!(router.shell_projection().can_redo);
+    let external2 = external.replace("u16", "u128");
     write_fixture(&path, &external2);
     router.dispatch(Command::PollExternal).unwrap();
-    assert_eq!(router.display_projection().file_status, FileStatus::Changed);
+    assert_eq!(router.edit_projection().source_text, external2);
+    assert!(!router.display_projection().dirty);
+    assert_eq!(router.display_projection().file_status, FileStatus::Current);
+    assert!(router.edit_projection().revision > local_revision);
+    assert_eq!(router.edit_projection().selected, Some(attribute_id));
+    assert_eq!(
+        find_row(&router.display_projection().outline, "mode")
+            .unwrap()
+            .id,
+        attribute_id
+    );
+    assert!(!router.shell_projection().can_undo);
+    assert!(!router.shell_projection().can_redo);
+    assert!(router.edit_projection().field_error.is_none());
+    assert_eq!(read_fixture(&path), external2);
+
+    cleanup(&path);
+}
+
+#[test]
+fn poll_external_loads_parse_invalid_text_authoritatively() {
+    let path = temp_path("qmodel");
+    let original = model_text();
+    let mut router = open_qmodel(&path, original);
+
+    let broken =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model format=\"qmodel-1\"><unclosed>";
+    write_fixture(&path, broken);
+    router.dispatch(Command::PollExternal).unwrap();
+
+    assert_eq!(router.edit_projection().source_text, broken);
+    assert_eq!(router.display_projection().file_status, FileStatus::Current);
+    assert!(!router.display_projection().dirty);
+    assert!(!router.display_projection().diagnostics.is_empty());
+    assert!(router.display_projection().error.is_some());
+    assert_eq!(read_fixture(&path), broken);
+
+    cleanup(&path);
+}
+
+#[test]
+fn poll_external_unreadable_preserves_local_text_and_allows_recovery() {
+    let path = temp_path("qmodel");
+    let original = model_text();
+    let mut router = open_qmodel(&path, original);
+    let attribute_id = find_row(&router.display_projection().outline, "mode")
+        .unwrap()
+        .id;
+    router
+        .dispatch(Command::CommitField {
+            node: attribute_id,
+            target: ModelEditKind::Attribute("type"),
+            value: "u16".into(),
+        })
+        .unwrap();
+    let local_text = router.edit_projection().source_text;
+
+    fs::write(&path, [0xff_u8, 0xfe, 0xfd]).unwrap();
+    router.dispatch(Command::PollExternal).unwrap();
+    assert_eq!(router.display_projection().file_status, FileStatus::Unreadable);
     assert_eq!(router.edit_projection().source_text, local_text);
-    assert_eq!(router.edit_projection().revision, local_revision);
+    assert!(router.display_projection().dirty);
+
+    let external = original.replace("type=\"u8\"", "type=\"u32\"");
+    write_fixture(&path, &external);
+    router.dispatch(Command::PollExternal).unwrap();
+    assert_eq!(router.edit_projection().source_text, external);
+    assert_eq!(router.display_projection().file_status, FileStatus::Current);
+    assert!(!router.display_projection().dirty);
+    assert!(!router.shell_projection().can_undo);
 
     cleanup(&path);
 }

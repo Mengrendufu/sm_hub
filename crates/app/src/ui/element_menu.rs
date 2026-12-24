@@ -220,6 +220,7 @@ impl ElementMenuKind {
                 Command("New Subsystem", Execute(ElementAction::AddSubsystem)),
                 Command("New Component", Execute(ElementAction::AddComponent)),
                 Command("New Interface", Execute(ElementAction::AddInterface)),
+                Command("New Dependency", Execute(ElementAction::AddDependency)),
                 Separator,
                 DangerCommand("Delete Package", Execute(ElementAction::Delete)),
             ],
@@ -227,17 +228,22 @@ impl ElementMenuKind {
                 Command("New Subsystem", Execute(ElementAction::AddSubsystem)),
                 Command("New Component", Execute(ElementAction::AddComponent)),
                 Command("New Interface", Execute(ElementAction::AddInterface)),
+                Command("New Dependency", Execute(ElementAction::AddDependency)),
+                Command("New Realize", Execute(ElementAction::AddRealize)),
                 Separator,
                 DangerCommand("Delete Subsystem", Execute(ElementAction::Delete)),
             ],
             Self::UModelComponent => &[
                 Command("New Interface", Execute(ElementAction::AddInterface)),
+                Command("New Dependency", Execute(ElementAction::AddDependency)),
+                Command("New Realize", Execute(ElementAction::AddRealize)),
                 Separator,
                 DangerCommand("Delete Component", Execute(ElementAction::Delete)),
             ],
             Self::UModelInterface => &[
                 Command("New Attribute", Execute(ElementAction::AddAttribute)),
                 Command("New Operation", Execute(ElementAction::AddOperation)),
+                Command("New Dependency", Execute(ElementAction::AddDependency)),
                 Separator,
                 DangerCommand("Delete Interface", Execute(ElementAction::Delete)),
             ],
@@ -556,6 +562,35 @@ mod tests {
             "New Interface",
             ElementMenuAction::Execute(ElementAction::AddInterface)
         )));
+        for kind in [
+            ElementMenuKind::UModelPackage,
+            ElementMenuKind::UModelSubsystem,
+            ElementMenuKind::UModelComponent,
+            ElementMenuKind::UModelInterface,
+        ] {
+            assert!(kind.entries().contains(&Command(
+                "New Dependency",
+                ElementMenuAction::Execute(ElementAction::AddDependency)
+            )));
+        }
+        for kind in [
+            ElementMenuKind::UModelSubsystem,
+            ElementMenuKind::UModelComponent,
+        ] {
+            assert!(kind.entries().contains(&Command(
+                "New Realize",
+                ElementMenuAction::Execute(ElementAction::AddRealize)
+            )));
+        }
+        for kind in [
+            ElementMenuKind::UModelPackage,
+            ElementMenuKind::UModelInterface,
+        ] {
+            assert!(!kind.entries().contains(&Command(
+                "New Realize",
+                ElementMenuAction::Execute(ElementAction::AddRealize)
+            )));
+        }
         assert!(
             ElementMenuKind::UModelPackage
                 .entries()

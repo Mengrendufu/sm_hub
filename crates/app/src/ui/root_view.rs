@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState};
@@ -19,6 +18,7 @@ use crate::ui::files_ops::FilesOps;
 use crate::ui::input_router::{RoutedUiAction, UiAction};
 
 use super::action_bar::{ActionBar, ActionBarEvent};
+use super::file_watcher::{EVENT_DEBOUNCE, FALLBACK_POLL_INTERVAL, FileWatcher};
 use super::inspector_pane::InspectorPane;
 use super::outline_pane::{OutlineEvent, OutlinePane};
 use super::status_bar::StatusBar;
@@ -83,6 +83,7 @@ pub struct RootView {
     rename_input: Entity<InputState>,
     rename_target: Option<NodeId>,
     input_context: InputContextHsm,
+    file_watcher: FileWatcher,
     focus_handle: FocusHandle,
     _app_sub: Subscription,
     _outline_sub: Subscription,
@@ -95,6 +96,8 @@ impl RootView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let app = cx.new(|_| AppState::new());
+        let file_watcher = FileWatcher::new();
+        let watcher_events = file_watcher.events();
         let action_bar = cx.new(|cx| ActionBar::new(window, cx));
         let outline = cx.new(|cx| OutlinePane::new(app.clone(), cx));
         let window_space = cx.new(|cx| WindowSpace::new(app.clone(), window, cx));
@@ -102,6 +105,8 @@ impl RootView {
         let status_bar = cx.new(|cx| StatusBar::new(app.clone(), cx));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let app_sub = cx.observe(&app, |this, app, cx| {
+            let path = app.read(cx).display_projection().path;
+            this.file_watcher.set_path(path.as_deref());
             let shell = app.read(cx).shell_projection();
             this.action_bar.update(cx, |bar, cx| {
                 bar.set_history_state(shell.can_undo, shell.can_redo, cx);
@@ -170,13 +175,27 @@ impl RootView {
                 }
             },
         );
-        let poll_app = app.clone();
+        let event_app = app.clone();
+        cx.spawn(async move |_this, cx| {
+            loop {
+                if watcher_events.recv().await.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(EVENT_DEBOUNCE).await;
+                while watcher_events.try_recv().is_ok() {}
+                let _ = event_app.update(cx, |app, cx| app.dispatch(Command::PollExternal, cx));
+            }
+        })
+        .detach();
+
+        let fallback_app = app.clone();
         cx.spawn(async move |_this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(500))
+                    .timer(FALLBACK_POLL_INTERVAL)
                     .await;
-                let _ = poll_app.update(cx, |app, cx| app.dispatch(Command::PollExternal, cx));
+                let _ =
+                    fallback_app.update(cx, |app, cx| app.dispatch(Command::PollExternal, cx));
             }
         })
         .detach();
@@ -191,6 +210,7 @@ impl RootView {
             rename_input,
             rename_target: None,
             input_context: InputContextHsm::new(),
+            file_watcher,
             focus_handle,
             _app_sub: app_sub,
             _outline_sub: outline_sub,

@@ -20,7 +20,7 @@ use crate::ui::render_common::{
     fold_color, fold_hit_overlay, fold_tri, guide_color, guide_width, history_radius,
     hollow_border_width, interface_color, line_stroke, link_metrics, measure_line, orphan_color,
     paint_arrow_head, paint_row_selection, poly_fill, polyline_stroke, rail_width, realize_color,
-    rect_fill, rect_stroke, row_hit_overlay, selected_text_color, state_rail_color, text_color,
+    rect_fill, row_hit_overlay, selected_text_color, state_rail_color, text_color,
 };
 use crate::ui::render_focus::RenderFocus;
 
@@ -504,23 +504,28 @@ fn paint_interface_icon(
     r: f32,
     selected: bool,
     color: Rgba,
-    background: Rgba,
 ) {
     match role {
         InterfaceRole::Provides => circle_paint(window, o, x, y, r, color, 0.0, color),
         InterfaceRole::Requires => {
-            rect_fill(
-                window,
-                o,
-                x - r,
-                y - r * 0.65,
-                r * 2.0,
-                r * 1.3,
-                0.0,
-                background,
-            );
             let bw = hollow_border_width(selected);
-            rect_stroke(window, o, x - r, y - r * 0.65, r * 2.0, r * 1.3, bw, color);
+            let cx = x + r * 0.5;
+            let k = r * 0.552_284_8;
+            let mut path = PathBuilder::stroke(px(bw));
+            path.move_to(point(o.x + px(cx), o.y + px(y - r)));
+            path.cubic_bezier_to(
+                point(o.x + px(cx - r), o.y + px(y)),
+                point(o.x + px(cx - k), o.y + px(y - r)),
+                point(o.x + px(cx - r), o.y + px(y - k)),
+            );
+            path.cubic_bezier_to(
+                point(o.x + px(cx), o.y + px(y + r)),
+                point(o.x + px(cx - r), o.y + px(y + k)),
+                point(o.x + px(cx - k), o.y + px(y + r)),
+            );
+            if let Ok(p) = path.build() {
+                window.paint_path(p, color);
+            }
         }
     }
 }
@@ -648,7 +653,6 @@ fn paint_umodel(
                     5.0,
                     r.selected,
                     kc,
-                    background,
                 );
             }
             _ => {}

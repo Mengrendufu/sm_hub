@@ -881,36 +881,45 @@ impl DocumentRuntime {
     fn check_baseline_for_save(
         &mut self,
         path: &Path,
-        store: &ModelFileStore,
+        store: &mut ModelFileStore,
     ) -> Result<(), String> {
-        let result = match store.check_baseline_detailed(path) {
+        match store.check_baseline_detailed(path) {
             Ok(FileStatus::Changed) => {
                 self.file_status = FileStatus::Changed;
-                Err("external change detected; not overwriting".to_string())
+                let _ = self
+                    .save_transaction
+                    .dispatch(&SaveTransactionEvt::CONFLICT_SIG);
+                let reloaded = if self.path.as_deref() == Some(path) {
+                    self.reload_external_discard(path, store)
+                } else {
+                    false
+                };
+                let message = if reloaded {
+                    "external change detected; external content loaded and local edits discarded"
+                        .to_string()
+                } else {
+                    "external change detected; external reload failed, local edits preserved and not written"
+                        .to_string()
+                };
+                return self.save_error(message);
             }
             Ok(FileStatus::Missing) => {
                 self.file_status = FileStatus::Missing;
-                Err("file missing; not overwriting".to_string())
+                let _ = self
+                    .save_transaction
+                    .dispatch(&SaveTransactionEvt::CONFLICT_SIG);
+                return self.save_error("file missing; not overwriting".to_string());
             }
             Ok(status) => {
                 self.file_status = status;
-                Ok(())
             }
             Err(error) => {
                 self.file_status = FileStatus::Unreadable;
-                Err(format!("cannot check file before save: {error}"))
-            }
-        };
-        if let Err(message) = result {
-            let _ = self
-                .save_transaction
-                .dispatch(&SaveTransactionEvt::CONFLICT_SIG);
-            if self.file_status == FileStatus::Changed {
                 let _ = self
-                    .lifecycle
-                    .dispatch(&DocumentLifecycleEvt::EXTERNAL_CHANGED_SIG);
+                    .save_transaction
+                    .dispatch(&SaveTransactionEvt::CONFLICT_SIG);
+                return self.save_error(format!("cannot check file before save: {error}"));
             }
-            return self.save_error(message);
         }
         let effects = self
             .save_transaction
@@ -1032,36 +1041,50 @@ impl DocumentRuntime {
         };
         let status = store.check_baseline(&path);
         let status_changed = self.file_status != status;
-        self.file_status = status;
 
-        if status == FileStatus::Changed && !self.dirty {
-            let _ = self
-                .lifecycle
-                .dispatch(&DocumentLifecycleEvt::EXTERNAL_CHANGED_SIG);
-            let reloaded = self.reload_from_disk(&path, store);
-            if reloaded {
-                let _ = self
-                    .lifecycle
-                    .dispatch(&DocumentLifecycleEvt::RELOAD_OK_SIG);
-            } else {
-                let _ = self
-                    .lifecycle
-                    .dispatch(&DocumentLifecycleEvt::RELOAD_FAILED_SIG);
-            }
+        if status == FileStatus::Changed {
+            self.file_status = status;
+            let reloaded = self.reload_external_discard(&path, store);
             return reloaded || status_changed;
         }
-        if status == FileStatus::Changed && self.dirty {
-            let _ = self
-                .lifecycle
-                .dispatch(&DocumentLifecycleEvt::EXTERNAL_CHANGED_SIG);
-            return status_changed;
-        }
-        if self.lifecycle.phase() == DocumentPhase::Conflict && status != FileStatus::Changed {
+
+        self.file_status = status;
+        if self.lifecycle.phase() == DocumentPhase::Conflict
+            && status == FileStatus::Current
+        {
             let _ = self
                 .lifecycle
                 .dispatch(&DocumentLifecycleEvt::EXTERNAL_CURRENT_SIG);
         }
         status_changed
+    }
+
+    /// External disk content wins over local edits: always reload the
+    /// authoritative file, discarding local temporary edits and history.
+    fn reload_external_discard(&mut self, path: &Path, store: &mut ModelFileStore) -> bool {
+        if matches!(
+            self.lifecycle.phase(),
+            DocumentPhase::Clean | DocumentPhase::Dirty
+        ) {
+            let _ = self
+                .lifecycle
+                .dispatch(&DocumentLifecycleEvt::EXTERNAL_CHANGED_SIG);
+        }
+        if self.lifecycle.phase() == DocumentPhase::Conflict {
+            let _ = self
+                .lifecycle
+                .dispatch(&DocumentLifecycleEvt::RELOAD_DISCARD_SIG);
+        }
+        let reloaded = self.reload_from_disk(path, store);
+        if self.lifecycle.phase() == DocumentPhase::Reloading {
+            let event = if reloaded {
+                DocumentLifecycleEvt::RELOAD_OK_SIG
+            } else {
+                DocumentLifecycleEvt::RELOAD_FAILED_SIG
+            };
+            let _ = self.lifecycle.dispatch(&event);
+        }
+        reloaded
     }
 
     fn reload_from_disk(&mut self, path: &Path, store: &mut ModelFileStore) -> bool {
@@ -1070,11 +1093,11 @@ impl DocumentRuntime {
         };
         let Ok(bytes) = store.read_model(path) else {
             self.file_status = FileStatus::Unreadable;
-            return true;
+            return false;
         };
         let Ok(text) = String::from_utf8(bytes.clone()) else {
             self.file_status = FileStatus::Unreadable;
-            return true;
+            return false;
         };
         store.observe_baseline(path, &bytes);
         self.clear_history();
@@ -1773,12 +1796,6 @@ fn umodel_inspector_info(doc: &uxml::Doc, node: usize) -> Option<InspectorInfo> 
         }
     }
     if matches!(tag, "dependency" | "realize") {
-        if let Some(from) = uxml::attr(doc, node, "from") {
-            push_inspector_field(&mut fields, "From", from);
-        }
-        if let Some(to) = uxml::attr(doc, node, "to") {
-            push_inspector_field(&mut fields, "To", to);
-        }
         if let Some(label) = uxml::attr(doc, node, "label") {
             push_inspector_field(&mut fields, "Label", label);
         }

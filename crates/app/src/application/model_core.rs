@@ -159,9 +159,10 @@ mod tests {
     const BAD_UMODEL_REF: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <umodel format="umodel-1">
 <package name="P">
-<component name="A"/>
+<component name="A">
+<dependency to="P::Missing" label="calls"/>
+</component>
 </package>
-<dependency from="P::A" to="P::Missing" label="calls"/>
 </umodel>
 "#;
 
@@ -220,6 +221,27 @@ mod tests {
             diagnostics
                 .iter()
                 .all(|diagnostic| diagnostic.severity != DiagnosticSeverity::Error),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn umodel_rejects_root_level_relation() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<umodel format="umodel-1">
+    <package name="P">
+        <component name="A"/>
+        <component name="B"/>
+    </package>
+    <dependency to="P::B" label="calls"/>
+</umodel>
+"#;
+        let diagnostics = ModelCore::validate(ModelFormat::UModel, text);
+        assert!(
+            diagnostics.iter().any(|d| {
+                d.severity == DiagnosticSeverity::Error
+                    && d.message.contains("<dependency> is not allowed inside <umodel>")
+            }),
             "{diagnostics:?}"
         );
     }
