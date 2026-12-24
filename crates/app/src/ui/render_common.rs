@@ -156,6 +156,38 @@ pub fn polyline_stroke(
     }
 }
 
+/// A connected polyline whose elbow corners are rounded and joined in one
+/// path, avoiding butt-cap seams between separate horizontal/vertical strokes.
+pub fn rounded_polyline_stroke(
+    window: &mut Window,
+    o: Point<Pixels>,
+    pts: &[(f32, f32)],
+    w: f32,
+    color: Rgba,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let style = PathStyle::Stroke(StrokeOptions {
+        line_width: w,
+        line_cap: LineCap::Butt,
+        line_join: LineJoin::Round,
+        miter_limit: 4.0,
+    });
+    let mut b = PathBuilder::stroke(px(w)).with_style(style);
+    for (i, (x, y)) in pts.iter().enumerate() {
+        let p = point(o.x + px(*x), o.y + px(*y));
+        if i == 0 {
+            b.move_to(p);
+        } else {
+            b.line_to(p);
+        }
+    }
+    if let Ok(p) = b.build() {
+        window.paint_path(p, color);
+    }
+}
+
 pub fn poly_fill(window: &mut Window, o: Point<Pixels>, pts: &[(f32, f32)], color: Rgba) {
     if pts.len() < 3 {
         return;

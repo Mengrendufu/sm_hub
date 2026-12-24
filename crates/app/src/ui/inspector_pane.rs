@@ -6,6 +6,7 @@ use gpui_kit::*;
 
 use crate::ui::app_state::AppState;
 use crate::application::contracts::{Command, FieldError, InspectorInfo, NodeId, PendingEdit};
+use crate::application::model_core::{DiagnosticSeverity, ModelDiagnostic};
 use crate::application::model_editing::{InspectorEdit, InspectorEditControl, ModelEditKind};
 
 enum EditorControl {
@@ -38,6 +39,14 @@ impl EditorControl {
         }
     }
 
+    fn focus(&self, window: &mut Window, cx: &mut Context<InspectorPane>) {
+        match self {
+            Self::Single(state) => state.update(cx, |state, cx| state.focus(window, cx)),
+            Self::Multi(state) => state.update(cx, |state, cx| state.focus(window, cx)),
+            Self::Select { .. } => {}
+        }
+    }
+
     fn matches_edit(&self, edit: &InspectorEdit) -> bool {
         match (self, &edit.control) {
             (Self::Single(_), InspectorEditControl::Text) => !edit.multiline,
@@ -58,6 +67,12 @@ struct FieldEditor {
     _sub: Subscription,
 }
 
+#[derive(Clone)]
+struct PendingFieldFocus {
+    node: NodeId,
+    label: String,
+}
+
 /// Right dock: properties of the selected model element, including editable
 /// fields provided by the backend model-editing layer.
 pub struct InspectorPane {
@@ -65,6 +80,7 @@ pub struct InspectorPane {
     editors: Vec<FieldEditor>,
     editor_selection: Option<NodeId>,
     editor_revision: u64,
+    pending_focus: Option<PendingFieldFocus>,
     _observe: Subscription,
 }
 
@@ -76,8 +92,14 @@ impl InspectorPane {
             editors: Vec::new(),
             editor_selection: None,
             editor_revision: 0,
+            pending_focus: None,
             _observe: observe,
         }
+    }
+
+    pub fn request_focus(&mut self, node: NodeId, label: String, cx: &mut Context<Self>) {
+        self.pending_focus = Some(PendingFieldFocus { node, label });
+        cx.notify();
     }
 
     fn commit_field(
@@ -291,6 +313,46 @@ impl InspectorPane {
             }
             self.editor_revision = revision;
         }
+    }
+
+    fn apply_pending_focus(
+        &mut self,
+        selected: Option<NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_focus.clone() else {
+            return;
+        };
+        if selected != Some(pending.node) {
+            self.pending_focus = None;
+            return;
+        }
+        if self.editor_selection != Some(pending.node) {
+            return;
+        }
+        if !self
+            .editors
+            .iter()
+            .any(|editor| editor.label == pending.label)
+        {
+            self.pending_focus = None;
+            return;
+        }
+        self.pending_focus = None;
+        cx.defer_in(window, move |this, window, cx| {
+            if !this.selection_is_current(pending.node, cx) {
+                return;
+            }
+            let Some(editor) = this
+                .editors
+                .iter()
+                .find(|editor| editor.label == pending.label)
+            else {
+                return;
+            };
+            editor.control.focus(window, cx);
+        });
     }
 }
 
@@ -580,6 +642,77 @@ fn render_info(
     content
 }
 
+fn render_info_panel(
+    diagnostics: &[ModelDiagnostic],
+    theme: &gpui_kit::component::Theme,
+) -> Div {
+    let header = h_flex()
+        .flex_none()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.muted_foreground)
+        .child("INFO")
+        .child(div().flex_1().h(px(1.0)).bg(theme.border.opacity(0.28)))
+        .child(format!("Diagnostics: {}", diagnostics.len()));
+
+    let mut list = v_flex()
+        .id("inspector-info-scroll")
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .w_full()
+        .overflow_scroll()
+        .p_2()
+        .gap_1();
+    if diagnostics.is_empty() {
+        list = list.child(
+            div()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("No diagnostics"),
+        );
+    } else {
+        let warning_color: gpui_kit::Hsla = rgb(0xe0b878).into();
+        for diagnostic in diagnostics {
+            let (label, color) = match diagnostic.severity {
+                DiagnosticSeverity::Error => ("ERROR", theme.danger),
+                DiagnosticSeverity::Warning => ("WARN", warning_color),
+            };
+            list = list.child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .whitespace_nowrap()
+                    .child(div().flex_none().text_xs().text_color(color).child(label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(color)
+                            .child(format!("L{}: {}", diagnostic.line, diagnostic.message)),
+                    ),
+            );
+        }
+    }
+
+    v_flex()
+        .flex_none()
+        .w_full()
+        .h(px(140.0))
+        .border_t_1()
+        .border_color(theme.border.opacity(0.28))
+        .child(header)
+        .child(list)
+}
+
 impl Render for InspectorPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let projection = self.app.read(cx).edit_projection();
@@ -589,7 +722,9 @@ impl Render for InspectorPane {
         let dirty = projection.dirty;
         let revision = projection.revision;
         let field_error = projection.field_error;
+        let diagnostics = projection.diagnostics;
         self.sync_editors(selected, info.as_ref(), revision, window, cx);
+        self.apply_pending_focus(selected, window, cx);
         let theme = cx.theme().clone();
 
         let scroll = v_flex()
@@ -601,41 +736,35 @@ impl Render for InspectorPane {
             .p_2()
             .gap_3();
 
-        match info {
-            Some(info) => {
-                let content = render_info(
-                    &info,
-                    &self.editors,
-                    field_error.as_ref(),
-                    dirty,
-                    &theme,
-                );
-                v_flex()
-                    .size_full()
-                    .bg(theme.sidebar)
-                    .rounded(theme.radius_lg)
-                    .child(scroll.child(content))
-            }
+        let body = match info {
+            Some(info) => scroll.child(render_info(
+                &info,
+                &self.editors,
+                field_error.as_ref(),
+                dirty,
+                &theme,
+            )),
             None => {
                 let hint = if has_document {
                     "Select a node in the Outline."
                 } else {
                     "No model open — use New… or Open…"
                 };
-                v_flex()
-                    .size_full()
-                    .bg(theme.sidebar)
-                    .rounded(theme.radius_lg)
-                    .child(
-                        scroll.child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(hint),
-                        ),
-                    )
+                scroll.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(hint),
+                )
             }
-        }
+        };
+
+        v_flex()
+            .size_full()
+            .bg(theme.sidebar)
+            .rounded(theme.radius_lg)
+            .child(body)
+            .child(render_info_panel(&diagnostics, &theme))
     }
 }
 

@@ -9,9 +9,11 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::ui::app_state::AppState;
-use crate::application::contracts::{Command, FloatingBounds, RenderMode, WindowId, WindowKind};
+use crate::application::contracts::{
+    Command, FloatingBounds, NodeId, RenderMode, WindowId, WindowKind,
+};
 use crate::ui::file_editor_pane::FileEditorPane;
-use crate::ui::render_pane::RenderPane;
+use crate::ui::render_pane::{RenderPane, RenderPaneEvent};
 
 const MIN_WINDOW_W: f32 = 240.0;
 const MIN_WINDOW_H: f32 = 150.0;
@@ -39,6 +41,11 @@ struct ResizeState {
     edges: ResizeEdges,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowSpaceEvent {
+    FocusInspectorField { node: NodeId, field: String },
+}
+
 /// Central workspace canvas hosting multiple floating windows.
 /// Window collection, z-order, focus, and bounds belong to `AppState`;
 /// only transient pointer gesture state lives here.
@@ -46,6 +53,7 @@ pub struct WindowSpace {
     app: Entity<AppState>,
     editor: Entity<EditorState>,
     render_views: HashMap<WindowId, Entity<RenderPane>>,
+    render_subscriptions: HashMap<WindowId, Subscription>,
     file_views: HashMap<WindowId, Entity<FileEditorPane>>,
     canvas_size: Rc<Cell<(f32, f32)>>,
     drag: Option<DragState>,
@@ -54,6 +62,8 @@ pub struct WindowSpace {
     _observe: Subscription,
     _editor_sub: Subscription,
 }
+
+impl EventEmitter<WindowSpaceEvent> for WindowSpace {}
 
 impl WindowSpace {
     pub fn new(
@@ -78,6 +88,7 @@ impl WindowSpace {
             app,
             editor,
             render_views: HashMap::new(),
+            render_subscriptions: HashMap::new(),
             file_views: HashMap::new(),
             canvas_size: Rc::new(Cell::new((0.0, 0.0))),
             drag: None,
@@ -328,6 +339,8 @@ impl Render for WindowSpace {
         let active_ids: HashSet<WindowId> =
             windows.iter().map(|window_view| window_view.id).collect();
         self.render_views.retain(|id, _| active_ids.contains(id));
+        self.render_subscriptions
+            .retain(|id, _| active_ids.contains(id));
         self.file_views.retain(|id, _| active_ids.contains(id));
         let canvas_size = self.canvas_size.clone();
 
@@ -496,7 +509,20 @@ impl Render for WindowSpace {
                             let app = self.app.clone();
                             let window_id = window_view.id;
                             let view = cx.new(|cx| RenderPane::new(app, window_id, cx));
+                            let sub = cx.subscribe_in(
+                                &view,
+                                window,
+                                |_this, _view, event: &RenderPaneEvent, _window, cx| {
+                                    let RenderPaneEvent::FocusInspectorField { node, field } =
+                                        event;
+                                    cx.emit(WindowSpaceEvent::FocusInspectorField {
+                                        node: *node,
+                                        field: field.clone(),
+                                    });
+                                },
+                            );
                             self.render_views.insert(window_id, view.clone());
+                            self.render_subscriptions.insert(window_id, sub);
                             view
                         };
                         div()

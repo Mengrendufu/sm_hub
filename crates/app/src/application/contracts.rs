@@ -240,6 +240,7 @@ pub struct EditProjection {
     pub revision: u64,
     pub source_text: String,
     pub field_error: Option<FieldError>,
+    pub diagnostics: Vec<ModelDiagnostic>,
 }
 
 /// Read-only projection for one floating render window. Layout row/relation
@@ -253,6 +254,7 @@ pub enum RenderProjection {
         selected: Option<NodeId>,
         fallback: String,
         layout: QModelLayout,
+        diagnostics: Vec<ModelDiagnostic>,
     },
     UModelLayout {
         node_ids: Vec<NodeId>,

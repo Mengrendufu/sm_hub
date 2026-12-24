@@ -67,6 +67,7 @@ impl ProjectionService {
             revision: document.revision(),
             source_text: document.text().to_string(),
             field_error: document.field_error().cloned(),
+            diagnostics: document.diagnostics().to_vec(),
         }
     }
 
@@ -108,6 +109,7 @@ impl ProjectionService {
                             selected,
                             fallback,
                             layout,
+                            diagnostics: document.diagnostics().to_vec(),
                         }
                     }
                     None => RenderProjection::Text {

@@ -9,6 +9,7 @@ use crate::ui::app_state::AppState;
 use crate::application::contracts::{
     Command, NodeId, RenderProjection, SelectionOrigin, WindowId,
 };
+use crate::application::model_core::{DiagnosticSeverity, ModelDiagnostic};
 use crate::application::model_layout::{
     InterfaceRole, PartStyle, QModelLayout as QLayout, QModelPart, QModelRowKind as QRowKind,
     RelKind, UModelLayout as ULayout, UModelRowKind as URowKind,
@@ -20,7 +21,8 @@ use crate::ui::render_common::{
     fold_color, fold_hit_overlay, fold_tri, guide_color, guide_width, history_radius,
     hollow_border_width, interface_color, line_stroke, link_metrics, measure_line, orphan_color,
     paint_arrow_head, paint_row_selection, poly_fill, polyline_stroke, rail_width, realize_color,
-    rect_fill, row_hit_overlay, selected_text_color, state_rail_color, text_color,
+    rect_fill, rounded_polyline_stroke, row_hit_overlay, selected_text_color, state_rail_color,
+    text_color,
 };
 use crate::ui::render_focus::RenderFocus;
 
@@ -75,6 +77,11 @@ fn u_label_dimmed(kind: URowKind, dimmed: bool) -> bool {
         )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderPaneEvent {
+    FocusInspectorField { node: NodeId, field: String },
+}
+
 pub struct RenderPane {
     app: Entity<AppState>,
     window_id: WindowId,
@@ -82,6 +89,8 @@ pub struct RenderPane {
     folded: HashSet<NodeId>,
     _observe_app: Subscription,
 }
+
+impl EventEmitter<RenderPaneEvent> for RenderPane {}
 
 impl RenderPane {
     pub fn new(app: Entity<AppState>, window_id: WindowId, cx: &mut Context<Self>) -> Self {
@@ -122,6 +131,18 @@ impl RenderPane {
             )
         });
         cx.notify();
+    }
+
+    fn focus_inspector_field(
+        &mut self,
+        node: NodeId,
+        field: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(RenderPaneEvent::FocusInspectorField {
+            node,
+            field: field.to_string(),
+        });
     }
 
     fn toggle_fold(&mut self, node: NodeId, cx: &mut Context<Self>) {
@@ -210,6 +231,8 @@ fn kind_color(kind: URowKind) -> Rgba {
 struct QRowVis {
     node: usize,
     id: NodeId,
+    select_id: NodeId,
+    focus_field: Option<&'static str>,
     y: f32,
     x: f32,
     text_x: f32,
@@ -227,6 +250,7 @@ struct QRowVis {
     selected: bool,
     dimmed: bool,
     orphan: bool,
+    error: bool,
     history_label: Option<String>,
     parts: Vec<QModelPart>,
 }
@@ -241,6 +265,7 @@ struct QLinkVis {
     hist_type: Option<String>,
     focused: bool,
     dimmed: bool,
+    error: bool,
 }
 
 #[derive(Clone)]
@@ -252,6 +277,50 @@ struct DotVis {
     dimmed: bool,
 }
 
+fn dashed_line_stroke(
+    window: &mut Window,
+    o: Point<Pixels>,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    w: f32,
+    color: Rgba,
+) {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 0.0 {
+        return;
+    }
+    let dash = 5.0;
+    let gap = 4.0;
+    let mut pos = 0.0;
+    while pos < len {
+        let end = (pos + dash).min(len);
+        let t0 = pos / len;
+        let t1 = end / len;
+        line_stroke(
+            window,
+            o,
+            x1 + dx * t0,
+            y1 + dy * t0,
+            x1 + dx * t1,
+            y1 + dy * t1,
+            w,
+            color,
+        );
+        pos += dash + gap;
+    }
+}
+
+fn is_q_transition_row(kind: QRowKind) -> bool {
+    matches!(
+        kind,
+        QRowKind::Initial | QRowKind::History | QRowKind::Tran | QRowKind::Branch
+    )
+}
+
 fn paint_qmodel(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -261,6 +330,7 @@ fn paint_qmodel(
     width: f32,
     selected_row: Option<usize>,
     background: Rgba,
+    error_color: Rgba,
 ) {
     let o = bounds.origin;
     let right = width;
@@ -288,7 +358,11 @@ fn paint_qmodel(
 
     for r in rows {
         let row_dim = q_row_dim_opacity(r.kind);
-        let tc = dim_color_at(if r.selected { focus } else { blue }, r.dimmed, row_dim);
+        let tc = if r.error {
+            error_color
+        } else {
+            dim_color_at(if r.selected { focus } else { blue }, r.dimmed, row_dim)
+        };
         let fold = dim_color_at(fold, r.dimmed, row_dim);
         match r.kind {
             QRowKind::State => {
@@ -323,7 +397,7 @@ fn paint_qmodel(
                 if r.has_choice {
                     poly_fill(window, o, &fold_tri(r.folded, r.x, r.y), fold);
                 }
-                if r.internal || r.unresolved {
+                if !r.error && (r.internal || r.unresolved) {
                     line_stroke(
                         window,
                         o,
@@ -368,8 +442,35 @@ fn paint_qmodel(
         }
     }
 
+    for (ri, r) in rows.iter().enumerate() {
+        if !r.error
+            || !is_q_transition_row(r.kind)
+            || links.iter().any(|link| link.row == ri)
+        {
+            continue;
+        }
+        let start = if matches!(r.kind, QRowKind::Initial | QRowKind::History) {
+            r.text_x
+        } else {
+            r.label_end + 6.0
+        };
+        dashed_line_stroke(
+            window,
+            o,
+            start,
+            r.y,
+            start + 44.0,
+            r.y,
+            link_metrics(r.selected).line_width,
+            error_color,
+        );
+    }
+
     // A background-colored halo under each lane leaves clean gaps at crossings.
     for l in links {
+        if l.error {
+            continue;
+        }
         let dir = if l.target_y > l.row_y { 1.0 } else { -1.0 };
         let metrics = link_metrics(l.focused);
         let halo = metrics.halo_width;
@@ -388,7 +489,7 @@ fn paint_qmodel(
     // Draw focused links on top of dimmed/unrelated ones so focus stays visible.
     for focused_pass in [false, true] {
         for l in links {
-            if l.focused != focused_pass {
+            if l.focused != focused_pass || l.error {
                 continue;
             }
             let r = &rows[l.row];
@@ -403,12 +504,17 @@ fn paint_qmodel(
             let w = metrics.line_width;
             let ah = metrics.arrow_half_width;
             let alen = metrics.arrow_length;
-            line_stroke(window, o, start_x, l.row_y, l.x, l.row_y, w, color);
             if l.via_history {
                 let radius = history_radius(l.focused);
                 let tip = l.target_y - dir * radius;
                 let base = tip - dir * alen;
-                line_stroke(window, o, l.x, l.row_y, l.x, base, w, color);
+                rounded_polyline_stroke(
+                    window,
+                    o,
+                    &[(start_x, l.row_y), (l.x, l.row_y), (l.x, base)],
+                    w,
+                    color,
+                );
                 paint_arrow_head(window, o, l.x, base, tip, ah, color, background, false, 0.0);
                 circle_paint(
                     window,
@@ -422,7 +528,13 @@ fn paint_qmodel(
                 );
             } else {
                 let base = l.target_y - dir * (alen + 1.0);
-                line_stroke(window, o, l.x, l.row_y, l.x, base, w, color);
+                rounded_polyline_stroke(
+                    window,
+                    o,
+                    &[(start_x, l.row_y), (l.x, l.row_y), (l.x, base)],
+                    w,
+                    color,
+                );
                 paint_arrow_head(
                     window,
                     o,
@@ -439,12 +551,42 @@ fn paint_qmodel(
         }
     }
 
-    for d in dots {
-        let color = dim_color_at(
-            if d.selected { focus } else { blue },
-            d.dimmed,
-            DIM_TRANSITION,
+    for l in links.iter().filter(|link| link.error) {
+        let r = &rows[l.row];
+        let metrics = link_metrics(r.selected || l.focused);
+        let w = metrics.line_width;
+        dashed_line_stroke(
+            window,
+            o,
+            r.label_end + 6.0,
+            l.row_y,
+            l.x,
+            l.row_y,
+            w,
+            error_color,
         );
+        dashed_line_stroke(
+            window,
+            o,
+            l.x,
+            l.row_y,
+            l.x,
+            l.target_y,
+            w,
+            error_color,
+        );
+    }
+
+    for d in dots {
+        let color = if links.get(d.link).map(|l| l.error).unwrap_or(false) {
+            error_color
+        } else {
+            dim_color_at(
+                if d.selected { focus } else { blue },
+                d.dimmed,
+                DIM_TRANSITION,
+            )
+        };
         circle_paint(
             window,
             o,
@@ -705,8 +847,13 @@ fn paint_umodel(
             let ah = metrics.arrow_half_width;
             let alen = metrics.arrow_length;
             let base = l.target_y - dir * (alen + 1.0);
-            line_stroke(window, o, l.start_x, l.source_y, l.x, l.source_y, w, tc);
-            line_stroke(window, o, l.x, l.source_y, l.x, base, w, tc);
+            rounded_polyline_stroke(
+                window,
+                o,
+                &[(l.start_x, l.source_y), (l.x, l.source_y), (l.x, base)],
+                w,
+                tc,
+            );
             let tip = l.target_y - dir;
             let hollow = l.kind == RelKind::Realize;
             paint_arrow_head(
@@ -731,12 +878,21 @@ fn paint_umodel(
     }
 }
 
+fn q_error_lines(diagnostics: &[ModelDiagnostic]) -> HashSet<usize> {
+    diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+        .map(|diagnostic| diagnostic.line)
+        .collect()
+}
+
 fn q_layout_rows(
     doc: &qxml::Doc,
     layout: &QLayout,
     node_ids: &[NodeId],
     selected: Option<NodeId>,
     hover_focus: Option<NodeId>,
+    diagnostics: &[ModelDiagnostic],
     window: &Window,
 ) -> (
     Vec<QRowVis>,
@@ -746,6 +902,7 @@ fn q_layout_rows(
     f32,
     Option<usize>,
 ) {
+    let error_lines = q_error_lines(diagnostics);
     let mut rows = Vec::new();
     let mut label_ends = Vec::new();
     let mut selected_row = None;
@@ -760,6 +917,23 @@ fn q_layout_rows(
         let label_end = text_x + w;
         label_ends.push(label_end);
         let id = node_ids[r.node];
+        let (select_id, focus_field) = match r.kind {
+            QRowKind::Entry => (
+                doc.nodes[r.node]
+                    .parent
+                    .map(|parent| node_ids[parent])
+                    .unwrap_or(id),
+                Some("Entry"),
+            ),
+            QRowKind::Exit => (
+                doc.nodes[r.node]
+                    .parent
+                    .map(|parent| node_ids[parent])
+                    .unwrap_or(id),
+                Some("Exit"),
+            ),
+            _ => (id, None),
+        };
         let row_selected = selected == Some(id);
         if row_selected {
             selected_row = Some(i);
@@ -786,6 +960,8 @@ fn q_layout_rows(
         rows.push(QRowVis {
             node: r.node,
             id,
+            select_id,
+            focus_field,
             y: MARGIN + 10.0 + i as f32 * ROW,
             x,
             text_x,
@@ -803,6 +979,7 @@ fn q_layout_rows(
             selected: row_selected,
             dimmed: false,
             orphan: r.orphan,
+            error: error_lines.contains(&doc.nodes[r.node].line),
             history_label,
             parts: r.parts.clone(),
         });
@@ -829,6 +1006,7 @@ fn q_layout_rows(
             hist_type: l.hist_type.clone(),
             focused: false,
             dimmed: false,
+            error: rows[l.row].error,
         });
     }
     let mut dots = Vec::new();
@@ -1045,6 +1223,7 @@ fn q_model_inner(
     selected_row: Option<usize>,
     app: Entity<AppState>,
     render_bg: Rgba,
+    error_color: Rgba,
     cx: &mut Context<RenderPane>,
 ) -> impl IntoElement {
     let rows_v = rows.to_vec();
@@ -1060,20 +1239,25 @@ fn q_model_inner(
             content_w,
             selected_row,
             render_bg,
+            error_color,
         );
     });
     let mut inner = render_common::diagram_base(content_w, content_h, canvas_el);
     for r in rows {
         if r.kind == QRowKind::Statechart {
-            let icon_color = dim_color_at(
-                if r.selected {
-                    focus_color()
-                } else {
-                    state_rail_color()
-                },
-                q_label_dimmed(r.kind, r.dimmed),
-                DIM_STRUCTURE,
-            );
+            let icon_color = if r.error {
+                error_color
+            } else {
+                dim_color_at(
+                    if r.selected {
+                        focus_color()
+                    } else {
+                        state_rail_color()
+                    },
+                    q_label_dimmed(r.kind, r.dimmed),
+                    DIM_STRUCTURE,
+                )
+            };
             let icon_slot = 14.0;
             // The state hierarchy guide for top-level states is drawn at
             // x = row.x + 4. Center the statechart glyph on that guide.
@@ -1111,7 +1295,11 @@ fn q_model_inner(
             };
             let mut sp = div()
                 .text_size(px(FONT_SIZE))
-                .text_color(part_color(part.style, r.selected, r.orphan, label_dim))
+                .text_color(if r.error {
+                    error_color
+                } else {
+                    part_color(part.style, r.selected, r.orphan, label_dim)
+                })
                 .child(part.text.clone());
             if bold {
                 sp = sp.font_weight(FontWeight::BOLD);
@@ -1123,15 +1311,19 @@ fn q_model_inner(
         }
         inner = inner.child(lab);
         if let Some(history) = &r.history_label {
-            let color = dim_color_at(
-                if r.selected {
-                    focus_color()
-                } else {
-                    dependency_color()
-                },
-                r.dimmed,
-                DIM_TRANSITION,
-            );
+            let color = if r.error {
+                error_color
+            } else {
+                dim_color_at(
+                    if r.selected {
+                        focus_color()
+                    } else {
+                        dependency_color()
+                    },
+                    r.dimmed,
+                    DIM_TRANSITION,
+                )
+            };
             inner = inner.child(
                 div()
                     .absolute()
@@ -1163,15 +1355,19 @@ fn q_model_inner(
             Some(_) => "H",
             None => "?",
         };
-        let color = dim_color_at(
-            if l.focused {
-                focus_color()
-            } else {
-                dependency_color()
-            },
-            l.dimmed,
-            DIM_TRANSITION,
-        );
+        let color = if l.error {
+            error_color
+        } else {
+            dim_color_at(
+                if l.focused {
+                    focus_color()
+                } else {
+                    dependency_color()
+                },
+                l.dimmed,
+                DIM_TRANSITION,
+            )
+        };
         inner = inner.child(
             div()
                 .absolute()
@@ -1190,6 +1386,8 @@ fn q_model_inner(
     }
     for (row_index, r) in rows.iter().enumerate() {
         let node = r.id;
+        let select_id = r.select_id;
+        let focus_field = r.focus_field;
         let hover_node = r.id;
         let hover_token = row_index;
         let hoverable = q_row_hoverable(r.kind);
@@ -1201,7 +1399,10 @@ fn q_model_inner(
             content_w,
             r.selected,
             cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                this.select_node(node, cx);
+                this.select_node(select_id, cx);
+                if let Some(field) = focus_field {
+                    this.focus_inspector_field(select_id, field, cx);
+                }
                 cx.stop_propagation();
             }),
         );
@@ -1569,6 +1770,7 @@ impl Render for RenderPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let render_bg: Rgba = theme.background.into();
+        let error_color: Rgba = theme.danger.into();
         let scroll = div()
             .id("render-pane-scroll")
             .size_full()
@@ -1606,7 +1808,7 @@ impl Render for RenderPane {
                 selected,
                 fallback,
                 layout,
-                ..
+                diagnostics,
             } => {
                 if layout.rows.is_empty() {
                     return scroll.child(
@@ -1623,6 +1825,7 @@ impl Render for RenderPane {
                     &node_ids,
                     selected,
                     hover,
+                    &diagnostics,
                     window,
                 );
                 let inner = q_model_inner(
@@ -1634,6 +1837,7 @@ impl Render for RenderPane {
                     selected_row,
                     self.app.clone(),
                     render_bg,
+                    error_color,
                     cx,
                 );
                 scroll.child(inner)
@@ -1680,9 +1884,11 @@ impl Render for RenderPane {
 mod tests {
     use super::{
         DotVis, QLinkVis, QRowVis, ULinkVis, URowVis, apply_qmodel_focus, apply_umodel_focus,
-        q_focus_scope, q_label_dimmed, q_row_menu_kind, u_focus_scope, u_label_dimmed,
+        q_error_lines, q_focus_scope, q_label_dimmed, q_row_menu_kind, u_focus_scope,
+        u_label_dimmed,
     };
     use crate::application::contracts::NodeId;
+    use crate::application::model_core::{DiagnosticSeverity, ModelDiagnostic};
     use crate::application::model_layout::{
         QModelRowKind as QRowKind, RelKind, UModelRowKind as URowKind,
     };
@@ -1693,6 +1899,8 @@ mod tests {
         QRowVis {
             node,
             id: NodeId(node as u64),
+            select_id: NodeId(node as u64),
+            focus_field: None,
             y: 0.0,
             x: 0.0,
             text_x: 0.0,
@@ -1710,6 +1918,7 @@ mod tests {
             selected: false,
             dimmed: false,
             orphan: false,
+            error: false,
             history_label: None,
             parts: Vec::new(),
         }
@@ -1725,6 +1934,7 @@ mod tests {
             hist_type: None,
             focused: false,
             dimmed: false,
+            error: false,
         }
     }
 
@@ -2227,5 +2437,30 @@ mod tests {
             u_label_dimmed(rows[9].kind, rows[9].dimmed),
             "unrelated relation label dims"
         );
+    }
+
+    #[test]
+    fn q_error_lines_marks_only_error_severity_diagnostics() {
+        let diagnostics = vec![
+            ModelDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                line: 11,
+                message: "unknown target".into(),
+            },
+            ModelDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                line: 20,
+                message: "not in canonical form".into(),
+            },
+            ModelDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                line: 37,
+                message: "duplicate trigger".into(),
+            },
+        ];
+        let lines = q_error_lines(&diagnostics);
+        assert!(lines.contains(&11));
+        assert!(lines.contains(&37));
+        assert!(!lines.contains(&20));
     }
 }

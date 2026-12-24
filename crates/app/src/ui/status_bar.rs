@@ -1,6 +1,7 @@
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::*;
 
+use crate::application::model_core::DiagnosticSeverity;
 use crate::ui::app_state::AppState;
 
 /// Bottom status strip: document path, format/dirty state, file status and errors.
@@ -56,20 +57,22 @@ impl Render for StatusBar {
                         "File: {}",
                         projection.file_status.label()
                     )),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .child(format!("Diagnostics: {}", projection.diagnostics.len())),
                 );
+            let first_error = projection
+                .diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+                .map(|diagnostic| format!("line {}: {}", diagnostic.line, diagnostic.message));
             if let Some(error) = projection.error {
-                bar = bar.child(
-                    div()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_color(theme.danger)
-                        .child(error),
-                );
+                if first_error.as_deref() != Some(error.as_str()) {
+                    bar = bar.child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_color(theme.danger)
+                            .child(error),
+                    );
+                }
             }
         } else {
             bar = bar.child(div().child("No model open"));

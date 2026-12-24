@@ -79,7 +79,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
                 <dependency to="Application::Frontend::AppBridge::IAppFacade" label="reads display slice; emits selection/structure commands"/>
 
                 <note><![CDATA[
-正交显示组件：通过 IAppFacade 只读取 DisplayProjection，展示模型树/大纲、层级折叠、状态栏与选择高亮；折叠、滚动、hover 等只保留本地瞬态，不修改模型或持久选择；通过 IAppFacade 发出选择与结构编辑命令。不持有模型数据、不依赖 Edit 或 Render、不读写文件。
+正交显示组件：通过 IAppFacade 只读取 DisplayProjection，展示模型树/大纲、层级折叠、状态栏与选择高亮；折叠、滚动、hover 等只保留本地瞬态，不修改模型或持久选择；通过 IAppFacade 发出选择与结构编辑命令。状态栏展示文档路径/格式/dirty/文件状态与非诊断操作错误；模型诊断统一由 Inspector INFO 栏展示，底部不再重复诊断计数或模型诊断错误文本。不持有模型数据、不依赖 Edit 或 Render、不读写文件。
                 ]]></note>
             </component>
 
@@ -87,7 +87,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
                 <dependency to="Application::Frontend::AppBridge::IAppFacade" label="reads edit slice; emits field/save commands with pending drafts"/>
 
                 <note><![CDATA[
-正交编辑组件：通过 IAppFacade 只读取 EditProjection，承载 Inspector 字段编辑面；本地只保存当前输入框的未提交草稿、焦点和控件状态。提交、Ctrl-S 携带待提交字段、撤销/重做和字段级错误全部经 IAppFacade 以 Command 进入后端；不直接修改模型或文件，不依赖 Display 或 Render，不保留另一份文档正文。模型源码文本的本地输入控件视图由 Render 的 Source 视口承载，同样只发 SetSourceText Command。
+正交编辑组件：通过 IAppFacade 只读取 EditProjection，承载 Inspector 字段编辑面与底部固定 INFO 诊断栏；本地只保存当前输入框的未提交草稿、焦点和控件状态。底部 INFO 栏读取该投影的 diagnostics，单条消息不自动换行并可滚动查看，空诊断显示无诊断提示。提交、Ctrl-S 携带待提交字段、撤销/重做和字段级错误全部经 IAppFacade 以 Command 进入后端；不直接修改模型或文件，不依赖 Display 或 Render，不保留另一份文档正文。模型源码文本的本地输入控件视图由 Render 的 Source 视口承载，同样只发 SetSourceText Command。
                 ]]></note>
             </component>
 
@@ -95,7 +95,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
                 <dependency to="Application::Frontend::AppBridge::IAppFacade" label="reads render slice; emits graph/session-source/window commands"/>
 
                 <note><![CDATA[
-正交渲染组件：通过 IAppFacade 读取 RenderProjection，绘制 HSM 状态图与 UML 结构图及浮动渲染窗口；hover 高亮、折叠、滚轮缩放、拖拽/缩放指针状态和源码编辑控件的输入/光标状态均为本地瞬态，选择、分支编辑、源码变更、窗口模式与窗口几何命令经 IAppFacade 提交。QModel <file> 模板窗口由 FileEditorPane 承载本地编辑输入，变更经 FileText Command 更新 <file><text>，Ctrl-S 保存权威模型，且不显示 RenderMode 切换。不解析模型、不计算布局、不保存模型权威副本或字符串 key，不依赖 Display 或 Edit。焦点衰减策略：HSM 状态与 statechart 标签/图标及 UML 结构实体（Package/Subsystem/Component/Interface）名称与元信息保持全亮，其余行按焦点关系衰减，而轨道、层级引导线与装饰仍随焦点衰减以保留强调层次。
+正交渲染组件：通过 IAppFacade 读取 RenderProjection，绘制 HSM 状态图与 UML 结构图及浮动渲染窗口；hover 高亮、折叠、滚轮缩放、拖拽/缩放指针状态和源码编辑控件的输入/光标状态均为本地瞬态，选择、分支编辑、源码变更、窗口模式与窗口几何命令经 IAppFacade 提交。QModel Entry/Exit 行点击时选择落到其所属 state（保持状态选择/高亮语义），并向 Shell 发出字段聚焦事件，由 Shell 驱动 Inspector 聚焦对应 Entry/Exit 编辑框；Render 不直接依赖 Inspector。QModel 渲染投影携带 diagnostics；Statechart 渲染将 Error 诊断对应 XML 行的 transition/initial/history/branch 标记为错误并绘制为红色虚线（无目标链接时绘制红色 dashed 占位线，有链接时链接分段改为红色虚线），行文本使用错误色；Warning 不标红。QModel <file> 模板窗口由 FileEditorPane 承载本地编辑输入，变更经 FileText Command 更新 <file><text>，Ctrl-S 保存权威模型，且不显示 RenderMode 切换。不解析模型、不计算布局、不保存模型权威副本或字符串 key，不依赖 Display 或 Edit。焦点衰减策略：HSM 状态与 statechart 标签/图标及 UML 结构实体（Package/Subsystem/Component/Interface）名称与元信息保持全亮，其余行按焦点关系衰减，而轨道、层级引导线与装饰仍随焦点衰减以保留强调层次。
                 ]]></note>
             </component>
 
@@ -383,7 +383,7 @@ Display 投影契约：只读大纲行/层级/NodeId、当前 SelectionProjectio
                     <operation name="edit()" type="EditProjection"/>
 
                     <note><![CDATA[
-Edit 投影契约：按当前选中 NodeId 提供 Inspector 字段/当前值/可编辑性、dirty、revision、源码文本与字段错误；字段未提交草稿仅保留在 Edit/Render 本地，提交失败后才进入投影错误。
+Edit 投影契约：按当前选中 NodeId 提供 Inspector 字段/当前值/可编辑性、dirty、revision、源码文本、字段错误与当前文档 diagnostics；字段未提交草稿仅保留在 Edit/Render 本地，提交失败后才进入投影错误；diagnostics 供 Inspector 底部 INFO 栏只读展示。
                     ]]></note>
                 </interface>
 
@@ -391,7 +391,7 @@ Edit 投影契约：按当前选中 NodeId 提供 Inspector 字段/当前值/可
                     <operation name="render(window, folded)" type="RenderProjection"/>
 
                     <note><![CDATA[
-Render 投影契约：按 WindowId 与窗口 RenderSubjectId 提供解析文档、NodeId 映射、当前 render 选择、fallback 文本和布局；新建渲染窗口初次打开时 render 选择为 None（等价 Esc 无聚焦/无衰减），仅显式选择后写入；File 窗口投影为 RenderProjection::File { node, path, text }（目录不提供模板）；只读，不包含模型文件正文副本或持久渲染 key；缺失主体回退到首个 statechart/umodel 文档视图，不因旧字符串 key 输出空渲染。
+Render 投影契约：按 WindowId 与窗口 RenderSubjectId 提供解析文档、NodeId 映射、当前 render 选择、fallback 文本和布局；QModel Statechart 投影同时携带当前文档 diagnostics 供 Render 标注错误转换；新建渲染窗口初次打开时 render 选择为 None（等价 Esc 无聚焦/无衰减），仅显式选择后写入；File 窗口投影为 RenderProjection::File { node, path, text }（目录不提供模板）；只读，不包含模型文件正文副本或持久渲染 key；缺失主体回退到首个 statechart/umodel 文档视图，不因旧字符串 key 输出空渲染。
                     ]]></note>
                 </interface>
 

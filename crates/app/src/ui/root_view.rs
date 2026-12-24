@@ -22,7 +22,7 @@ use super::file_watcher::{EVENT_DEBOUNCE, FALLBACK_POLL_INTERVAL, FileWatcher};
 use super::inspector_pane::InspectorPane;
 use super::outline_pane::{OutlineEvent, OutlinePane};
 use super::status_bar::StatusBar;
-use super::window_space::WindowSpace;
+use super::window_space::{WindowSpace, WindowSpaceEvent};
 
 fn dock_resize_handle_appearance() -> ResizeHandleRenderer {
     Rc::new(
@@ -88,6 +88,7 @@ pub struct RootView {
     _app_sub: Subscription,
     _outline_sub: Subscription,
     _action_bar_sub: Subscription,
+    _window_space_sub: Subscription,
     _rename_sub: Subscription,
 }
 
@@ -166,6 +167,15 @@ impl RootView {
                 }
             },
         );
+        let window_space_sub = cx.subscribe_in(
+            &window_space,
+            window,
+            |this, _, event: &WindowSpaceEvent, _window, cx| {
+                let WindowSpaceEvent::FocusInspectorField { node, field } = event;
+                this.inspector
+                    .update(cx, |pane, cx| pane.request_focus(*node, field.clone(), cx));
+            },
+        );
         let rename_sub = cx.subscribe_in(
             &rename_input,
             window,
@@ -215,6 +225,7 @@ impl RootView {
             _app_sub: app_sub,
             _outline_sub: outline_sub,
             _action_bar_sub: action_bar_sub,
+            _window_space_sub: window_space_sub,
             _rename_sub: rename_sub,
         }
     }
