@@ -12,6 +12,7 @@ use crate::ui::app_state::AppState;
 use crate::application::contracts::{
     Command, FloatingBounds, NodeId, RenderMode, WindowId, WindowKind,
 };
+use crate::ui::editor_sync::sync_editor_text;
 use crate::ui::file_editor_pane::FileEditorPane;
 use crate::ui::render_pane::{RenderPane, RenderPaneEvent};
 
@@ -329,8 +330,9 @@ impl Render for WindowSpace {
         let has_document = edit.has_document;
         if edit.revision != self.last_edit_revision {
             self.last_edit_revision = edit.revision;
-            self.editor
-                .update(cx, |state, cx| state.set_value(edit.source_text, window, cx));
+            self.editor.update(cx, |state, cx| {
+                sync_editor_text(state, &edit.source_text, window, cx);
+            });
         }
         let shell = self.app.read(cx).shell_projection();
         let (canvas_w, canvas_h) = self.canvas_size.get();

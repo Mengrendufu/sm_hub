@@ -30,12 +30,12 @@ pub enum SaveTransactionEvt {
     COMMIT_FAILED_SIG,
 }
 
-// vvvvvvvvvvvvvv $declare_ao${PrivateHsm::SaveTransactionCtx} vvvvvvvvvvvvvvv
+// vvvvvvvvvvvvv $declare_class${PrivateHsm::SaveTransactionCtx} vvvvvvvvvvvvv
 pub struct SaveTransactionCtx {
     phase: SavePhase,
     effects: Vec<SaveEffect>,
 }
-// ^^^^^^^^^^^^^^ $declare_ao${PrivateHsm::SaveTransactionCtx} ^^^^^^^^^^^^^^^
+// ^^^^^^^^^^^^^ $declare_class${PrivateHsm::SaveTransactionCtx} ^^^^^^^^^^^^^
 
 // vvvvvvvvvvvvvvv $define_sm${PrivateHsm::SaveTransactionCtx} vvvvvvvvvvvvvvv
 impl HsmTrait for SaveTransactionCtx {

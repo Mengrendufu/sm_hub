@@ -22,12 +22,12 @@ pub enum WindowSessionEvt {
     FINALIZE_SIG,
 }
 
-// vvvvvvvvvvvvvvv $declare_ao${PrivateHsm::WindowSessionCtx} vvvvvvvvvvvvvvvv
+// vvvvvvvvvvvvvv $declare_class${PrivateHsm::WindowSessionCtx} vvvvvvvvvvvvvv
 pub struct WindowSessionCtx {
     phase: WindowPhase,
     effects: Vec<WindowEffect>,
 }
-// ^^^^^^^^^^^^^^^ $declare_ao${PrivateHsm::WindowSessionCtx} ^^^^^^^^^^^^^^^^
+// ^^^^^^^^^^^^^^ $declare_class${PrivateHsm::WindowSessionCtx} ^^^^^^^^^^^^^^
 
 // vvvvvvvvvvvvvvvv $define_sm${PrivateHsm::WindowSessionCtx} vvvvvvvvvvvvvvvv
 impl HsmTrait for WindowSessionCtx {

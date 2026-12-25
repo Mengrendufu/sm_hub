@@ -32,7 +32,7 @@ QTimeEvt_ctorX(&me->timeout, &me->super, TIMEOUT_SIG, 0U);
     ]]></code>
 </operation>
 
-<operation name="isFlashOn" type="bool" visibility="private" modifiers="const">
+<operation name="isFlashOn" type="bool" visibility="private" receiver="ref">
     <code><![CDATA[
 return (me->flashCtr & 1U) == 0U;
     ]]></code>

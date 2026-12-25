@@ -17,50 +17,52 @@
 
 | 原语 | C | Rust |
 |---|---|---|
-| `$declare_ao${Pkg::Class}` | 按模型顺序生成 struct 及 class operation 原型 | 生成 struct、attribute 字段与 history 字段 |
-| `$define_ao${Pkg::Class}` | 生成 class operation 定义，使用 `<code>` | 生成 `impl Class` 及 operation 方法，使用 `<code>` |
+| `$declare_class${Pkg::Class}` | 按模型顺序生成 struct 及 class operation 原型 | 生成 struct、attribute 字段与 history 字段 |
+| `$define_class${Pkg::Class}` | 生成 class operation 定义，使用 `<code>` | 生成 `impl Class` 及 operation 方法，使用 `<code>` |
 | `$declare_sm${Pkg::Class}` | 生成 statechart 前向声明，要求 class 有 statechart | 空输出 |
 | `$define_sm${Pkg::Class}` | 生成完整 statechart 实现，要求 class 有 statechart | 生成 `impl HsmTrait for Class` 及状态机实现 |
-| `$declare${Pkg::Class}` | 等价于 `$declare_ao` + `$declare_sm` | 等价于 `$declare_ao` |
-| `$define${Pkg::Class}` | 等价于 `$define_ao` + `$define_sm` | 等价于 `$define_ao` + `$define_sm` |
+| `$declare${Pkg::Class}` | 等价于 `$declare_class` + `$declare_sm` | 等价于 `$declare_class` |
+| `$define${Pkg::Class}` | 等价于 `$define_class` + `$define_sm` | 等价于 `$define_class` + `$define_sm` |
 | `$declare${Pkg::Attribute}` | 公开属性 `extern` 声明，私有属性 `static` 声明 | 空输出 |
 | `$define${Pkg::Attribute}` | 生成属性定义，`<code>` 作为初始化表达式 | 生成 `pub`/私有属性定义，要求 `type` 与非空 `<code>` |
 | `$declare${Pkg::Operation}` | 公开函数外部原型，私有函数 `static` 原型 | 空输出 |
 | `$define${Pkg::Operation}` | 生成函数定义，使用 `<param>` 与 `<code>` | 生成函数定义，使用 `<param>` 与 `<code>` |
 
-`$declare${...}` / `$define${...}` 按对象类型分派：class 走 AO + SM；package attribute / operation 必须写完整成员路径。`$declare_ao`、`$define_ao`、`$declare_sm`、`$define_sm` 只接受 class；`$declare_sm` / `$define_sm` 只生成 statechart 部分，不输出 class operation。需要 class operation 定义时，模板中必须包含 `$define_ao`。
+`$declare${...}` / `$define${...}` 按对象类型分派：class 走 class 原语 + SM 原语；package attribute / operation 必须写完整成员路径。`$declare_class`、`$define_class`、`$declare_sm`、`$define_sm` 只接受 class；`$declare_sm` / `$define_sm` 只生成 statechart 部分，不输出 class operation。需要 class operation 定义时，模板中必须包含 `$define_class`。
 
-所有原语都可用于模板，只是拆分粒度不同：`$declare${...}` / `$define${...}` 用一条原语完成组合声明或定义，`$declare_ao`、`$define_ao`、`$declare_sm`、`$define_sm` 可分别控制 AO（结构体 + operation）和状态机的生成位置。
+所有原语都可用于模板，只是拆分粒度不同：`$declare${...}` / `$define${...}` 用一条原语完成组合声明或定义，`$declare_class`、`$define_class`、`$declare_sm`、`$define_sm` 可分别控制 class 部分（结构体 + operation）和状态机的生成位置。
 
-## visibility 与 modifiers
+## visibility、receiver 与 modifiers
 
-`visibility` 控制访问/链接性，`modifiers` 控制只读、可变、内联等声明行为；两者正交。私有统一用 `visibility="private"`，不要把 `static` 当作 modifier。
+`visibility` 只控制访问/链接性，`receiver` 只描述 class operation 是否有隐式实例参数及其形态，`modifiers` 只保留内联（以及 package operation 的 `const fn`）等声明行为。三者正交，不再用 `static`/`const`/`move` modifier 表达 receiver。
 
 ### C
 
-| 元素 | visibility | 支持的 modifiers | 生成效果 |
-|---|---|---|---|
-| `class` | `public`（缺省）/ `private` | 不支持 | C 没有类型访问控制，visibility 不改变语法 |
-| class `attribute` | `public`（缺省）/ `private` | 不支持 | 结构体字段，visibility 不改变语法 |
-| class `operation` | `public`（缺省）/ `private` | `const`、`inline` | `public` 外部函数，`private` 加 `static`；`const` 将隐式首参改为 `Class const * const me`，否则 `Class * const me`；`inline` 加 `inline` |
-| package `attribute` | `public`（缺省）/ `private` | `const`、`mut` | `public` 声明 `extern`、定义普通变量，`private` 加 `static`；`const` 加 `const`；`mut` 无额外关键字；`<code>` 作为初始化表达式 |
-| package `operation` | `public`（缺省）/ `private` | `inline` | `public` 外部函数，`private` 加 `static`；`inline` 加 `inline`；`const` 不支持 |
+| 元素 | visibility | receiver | 支持的 modifiers | 生成效果 |
+|---|---|---|---|---|
+| `class` | `public`（缺省）/ `private` | 不适用 | 不支持 | C 没有类型访问控制，visibility 不改变语法 |
+| class `attribute` | `public`（缺省）/ `private` | 不适用 | 不支持 | 结构体字段，visibility 不改变语法 |
+| class `operation` | `public`（缺省）/ `private` | `ref_mut`（缺省）、`ref`、`value`、`none` | `inline` | `public` 外部函数，`private` 加 `static`；`ref_mut`/`value` 首参 `Class * const me`，`ref` 首参 `Class const * const me`，`none` 省略首参；`inline` 加 `inline` |
+| package `attribute` | `public`（缺省）/ `private` | 不适用 | `const`、`mut` | `public` 声明 `extern`、定义普通变量，`private` 加 `static`；`const` 加 `const`；`mut` 无额外关键字；`<code>` 作为初始化表达式 |
+| package `operation` | `public`（缺省）/ `private` | 不适用 | `inline` | `public` 外部函数，`private` 加 `static`；`inline` 加 `inline`；`const` 不支持 |
 
 - C 的 `visibility` 只影响自由函数/自由变量（`static` 与外部链接），不改变 class 或 class attribute。
-- class operation 的显式参数只来自 `<param>`，`const` 只改变生成器插入的隐式 receiver 类型。
+- class operation 的显式参数只来自 `<param>`；`receiver` 决定是否插入 `me` 及只读性，`value` 在 C 中仍使用可变指针。函数体存在 receiver 时使用 `me`，`receiver="none"` 时没有 `me`。
+- `receiver` 只允许出现在 class operation 上；package operation/attribute、class attribute 带 `receiver` 会报错。
 
 ### Rust
 
-| 元素 | visibility | 支持的 modifiers | 生成效果 |
-|---|---|---|---|
-| `class` | `public`（缺省）/ `private` | 不支持 | `pub struct` / `struct` |
-| class `attribute` | `public`（缺省）/ `private` | 不支持 | `pub field: T` / `field: T` |
-| class `operation` | `public`（缺省）/ `private` | `const`、`inline` | `pub fn` / `fn`；`const` 将 receiver 改为 `me: &Class`，否则 `me: &mut Class`（不是 `const fn`）；`inline` 加 `#[inline]` |
-| package `attribute` | `public`（缺省）/ `private` | `const`、`mut` | `pub` / 私有；`const` → `const`，`mut` → `static mut`，否则 `static`；必须有 `type` 与非空 `<code>` |
-| package `operation` | `public`（缺省）/ `private` | `const`、`inline` | `pub fn` / `fn`；`const` → `const fn`；`inline` 加 `#[inline]`；`mut` 不支持 |
+| 元素 | visibility | receiver | 支持的 modifiers | 生成效果 |
+|---|---|---|---|---|
+| `class` | `public`（缺省）/ `private` | 不适用 | 不支持 | `pub struct` / `struct` |
+| class `attribute` | `public`（缺省）/ `private` | 不适用 | 不支持 | `pub field: T` / `field: T` |
+| class `operation` | `public`（缺省）/ `private` | `ref_mut`（缺省）、`ref`、`value`、`none` | `inline` | `pub fn` / `fn`；`ref_mut` → `&mut self`，`ref` → `&self`，`value` → `self`，`none` 无 receiver（关联函数，例如 `pub fn new() -> Self`）；`inline` 加 `#[inline]` |
+| package `attribute` | `public`（缺省）/ `private` | 不适用 | `const`、`mut` | `pub` / 私有；`const` → `const`，`mut` → `static mut`，否则 `static`；必须有 `type` 与非空 `<code>` |
+| package `operation` | `public`（缺省）/ `private` | 不适用 | `const`、`inline` | `pub fn` / `fn`；`const` → `const fn`；`inline` 加 `#[inline]`；`mut` 不支持 |
 
-- Rust 的 `visibility` 控制 `pub`；class operation 的显式参数只来自 `<param>`，`const` 只改变隐式 receiver 类型。
-- `const` 与 `mut` 冲突，`mut` 仅用于 package attribute；class 和 class attribute 不接受 `modifiers`；未知、冲突或不适用于当前元素的 modifier 在代码生成时报错。
+- Rust 的 `visibility` 控制 `pub`；class operation 的显式参数只来自 `<param>`，receiver 由 `receiver` 属性插入。`receiver="none"` 时没有 `self`，可通过 `Class::op(...)` 或 `Self::op(...)` 调用。
+- `receiver` 与 `modifiers` 不再混用：class operation 的 `modifiers` 只接受 `inline`，旧写法 `modifiers="const"` / `"static"` / `"move"` 会报错并提示改用 `receiver`。
+- `const` 与 `mut` 冲突，`mut` 仅用于 package attribute；未知、冲突或不适用于当前元素的 modifier 在代码生成时报错。
 
 ## Examples
 

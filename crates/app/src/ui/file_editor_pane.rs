@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, v_flex};
 use gpui_kit::*;
 
 use crate::application::contracts::{Command, RenderProjection, WindowId};
 use crate::application::model_editing::ModelEditKind;
 use crate::ui::app_state::AppState;
+use crate::ui::editor_sync::sync_editor_text;
 
 fn language_for_path(path: &str) -> Option<&'static str> {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -37,7 +38,14 @@ impl FileEditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let editor = cx.new(|cx| EditorState::new(window, cx).soft_wrap(false));
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .soft_wrap(false)
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
+        });
         let editor_sub = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
             if !matches!(event, InputEvent::Change) {
                 return;
@@ -84,11 +92,8 @@ impl Render for FileEditorPane {
             RenderProjection::File { path, text, .. } => {
                 if edit_revision != self.last_edit_revision {
                     let language = language_for_path(&path).unwrap_or("text");
-                    let needs_value = self.editor.read(cx).value() != text.as_str();
                     self.editor.update(cx, |state, cx| {
-                        if needs_value {
-                            state.set_value(text, window, cx);
-                        }
+                        sync_editor_text(state, &text, window, cx);
                         state.set_highlighter(language, cx);
                     });
                     self.last_edit_revision = edit_revision;

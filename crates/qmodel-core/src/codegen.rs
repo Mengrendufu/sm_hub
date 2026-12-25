@@ -6,8 +6,8 @@
 //!
 //!   $declare_sm${<package>::<Class>}   state machine declarations (descriptors + state functions)
 //!   $define_sm${<package>::<Class>}    state machine definitions (descriptors + state functions)
-//!   $declare_ao${<package>::<Class>}   class struct and class operation declarations
-//!   $define_ao${<package>::<Class>}    class operation definitions
+//!   $declare_class${<package>::<Class>}   class struct and class operation declarations
+//!   $define_class${<package>::<Class>}    class operation definitions
 //!   $declare${<package>::<Object>}     generic declaration (class, package attribute, package operation)
 //!   $define${<package>::<Object>}      generic definition (class, package attribute, package operation)
 //!
@@ -186,8 +186,8 @@ enum CDirective {
     Define,
     DeclareSm,
     DefineSm,
-    DeclareAo,
-    DefineAo,
+    DeclareClass,
+    DefineClass,
 }
 
 const DIRECTIVE_BANNER_WIDTH: usize = 78;
@@ -211,11 +211,21 @@ fn directive_banner(fill: char, prefix: &str, reference: &str) -> String {
 }
 
 fn expand_directives(doc: &Doc, tmpl: &str, lang: Language) -> Result<String, String> {
+    for removed in ["$declare_ao${", "$define_ao${"] {
+        if tmpl.contains(removed) {
+            let replacement = removed.replace("_ao", "_class");
+            return Err(format!(
+                "unsupported directive {}; use {}",
+                removed.trim_end_matches('{'),
+                replacement.trim_end_matches('{')
+            ));
+        }
+    }
     const PREFIXES: [(&str, CDirective); 6] = [
         ("$declare_sm${", CDirective::DeclareSm),
         ("$define_sm${", CDirective::DefineSm),
-        ("$declare_ao${", CDirective::DeclareAo),
-        ("$define_ao${", CDirective::DefineAo),
+        ("$declare_class${", CDirective::DeclareClass),
+        ("$define_class${", CDirective::DefineClass),
         ("$declare${", CDirective::Declare),
         ("$define${", CDirective::Define),
     ];
@@ -255,8 +265,8 @@ fn expand_directives(doc: &Doc, tmpl: &str, lang: Language) -> Result<String, St
                 (Language::Rust, ObjectKind::Attribute | ObjectKind::Operation) => String::new(),
             },
             CDirective::Define => match (lang, object.kind) {
-                (Language::C, ObjectKind::Class) => gen_c_def_class(doc, object.node)?,
-                (Language::Rust, ObjectKind::Class) => gen_rust_def_class(doc, object.node)?,
+                (Language::C, ObjectKind::Class) => gen_c_def(doc, object.node)?,
+                (Language::Rust, ObjectKind::Class) => gen_rust_def(doc, object.node)?,
                 (Language::C, ObjectKind::Attribute) => {
                     gen_c_package_attribute(doc, object.node, reference, false)?
                 }
@@ -284,18 +294,18 @@ fn expand_directives(doc: &Doc, tmpl: &str, lang: Language) -> Result<String, St
                     Language::Rust => gen_rust_def_sm(doc, cls)?,
                 }
             }
-            CDirective::DeclareAo => {
+            CDirective::DeclareClass => {
                 let cls = require_class(&object, reference)?;
                 match lang {
-                    Language::C => gen_c_decl_ao(doc, cls)?,
-                    Language::Rust => gen_rust_decl_ao(doc, cls)?,
+                    Language::C => gen_c_decl_class(doc, cls)?,
+                    Language::Rust => gen_rust_decl_class(doc, cls)?,
                 }
             }
-            CDirective::DefineAo => {
+            CDirective::DefineClass => {
                 let cls = require_class(&object, reference)?;
                 match lang {
-                    Language::C => gen_c_def_ao(doc, cls)?,
-                    Language::Rust => gen_rust_def_ao(doc, cls)?,
+                    Language::C => gen_c_def_class(doc, cls)?,
+                    Language::Rust => gen_rust_def_class(doc, cls)?,
                 }
             }
         };
@@ -410,6 +420,7 @@ fn c_struct_members(
             let an = attr(doc, c, "name").unwrap_or("");
             let ty = attr(doc, c, "type").unwrap_or("int");
             let context = format!("class {} attribute {}", ctx.name, an);
+            reject_non_class_receiver(doc, c, &context)?;
             let _ = parse_visibility(doc, c, &context)?;
             let _ = parse_modifiers(doc, c, &[], &context)?;
             if !an.is_empty() {
@@ -436,7 +447,7 @@ fn c_evt_type(doc: &Doc, sc: Option<usize>, class_name: &str) -> String {
     }
 }
 
-fn gen_c_decl_ao(doc: &Doc, cls: usize) -> Result<String, String> {
+fn gen_c_decl_class(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let name = &ctx.name;
     let _ = parse_visibility(doc, cls, &format!("class {}", name))?;
@@ -507,7 +518,7 @@ fn gen_c_decl_sm(doc: &Doc, cls: usize) -> Result<String, String> {
 }
 
 fn gen_c_decl(doc: &Doc, cls: usize) -> Result<String, String> {
-    let mut out = gen_c_decl_ao(doc, cls)?;
+    let mut out = gen_c_decl_class(doc, cls)?;
     out.push('\n');
     out.push_str(&gen_c_decl_sm(doc, cls)?);
     Ok(out)
@@ -526,10 +537,12 @@ fn class_operation_params(
     doc: &Doc,
     node: usize,
     reference: &str,
-    receiver_name: &str,
+    receiver_name: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
     let params = operation_params(doc, node, reference)?;
-    if params.iter().any(|(name, _)| name == receiver_name) {
+    if let Some(receiver_name) = receiver_name
+        && params.iter().any(|(name, _)| name == receiver_name)
+    {
         return Err(format!(
             "class operation {} parameter name '{}' conflicts with receiver",
             reference, receiver_name
@@ -556,7 +569,8 @@ fn gen_c_class_operation(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("void");
-    let modifiers = parse_modifiers(doc, op, &["const", "inline"], &reference)?;
+    let modifiers = parse_class_operation_modifiers(doc, op, &reference)?;
+    let receiver_mode = parse_receiver(doc, op, &reference)?;
     let visible = parse_visibility(doc, op, &reference)?;
 
     let mut specifiers = Vec::new();
@@ -567,16 +581,28 @@ fn gen_c_class_operation(
         specifiers.push("inline");
     }
 
-    let params = class_operation_params(doc, op, &reference, "me")?;
-    let mut param_list = vec![if modifiers.is_const {
-        format!("{} const * const me", class_name)
+    let receiver = if receiver_mode == ReceiverMode::None {
+        None
     } else {
-        format!("{} * const me", class_name)
-    }];
+        Some("me")
+    };
+    let params = class_operation_params(doc, op, &reference, receiver)?;
+    let mut param_list = Vec::new();
+    if receiver_mode != ReceiverMode::None {
+        param_list.push(if receiver_mode == ReceiverMode::Ref {
+            format!("{} const * const me", class_name)
+        } else {
+            format!("{} * const me", class_name)
+        });
+    }
     for (name, ty) in params {
         param_list.push(format!("{} {}", ty, name));
     }
-    let params = param_list.join(", ");
+    let params = if param_list.is_empty() {
+        "void".to_string()
+    } else {
+        param_list.join(", ")
+    };
 
     let mut head = String::new();
     for specifier in specifiers {
@@ -611,7 +637,7 @@ fn gen_c_class_operation(
     Ok(out)
 }
 
-fn gen_c_def_ao(doc: &Doc, cls: usize) -> Result<String, String> {
+fn gen_c_def_class(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let mut out = String::new();
     for op in class_operations(doc, cls) {
@@ -623,8 +649,8 @@ fn gen_c_def_ao(doc: &Doc, cls: usize) -> Result<String, String> {
     Ok(out)
 }
 
-fn gen_c_def_class(doc: &Doc, cls: usize) -> Result<String, String> {
-    let mut out = gen_c_def_ao(doc, cls)?;
+fn gen_c_def(doc: &Doc, cls: usize) -> Result<String, String> {
+    let mut out = gen_c_def_class(doc, cls)?;
     if !out.is_empty() {
         out.push('\n');
     }
@@ -649,6 +675,55 @@ struct Modifiers {
     is_const: bool,
     is_mut: bool,
     is_inline: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverMode {
+    RefMut,
+    Ref,
+    Value,
+    None,
+}
+
+fn parse_receiver(doc: &Doc, node: usize, context: &str) -> Result<ReceiverMode, String> {
+    match attr(doc, node, "receiver").map(str::trim) {
+        None | Some("") | Some("ref_mut") => Ok(ReceiverMode::RefMut),
+        Some("ref") => Ok(ReceiverMode::Ref),
+        Some("value") => Ok(ReceiverMode::Value),
+        Some("none") => Ok(ReceiverMode::None),
+        Some(other) => Err(format!(
+            "invalid receiver `{other}` on {context}; expected `ref_mut`, `ref`, `value`, or `none`"
+        )),
+    }
+}
+
+fn parse_class_operation_modifiers(
+    doc: &Doc,
+    node: usize,
+    context: &str,
+) -> Result<Modifiers, String> {
+    if let Some(raw) = attr(doc, node, "modifiers") {
+        for word in raw.split_whitespace() {
+            if matches!(word, "const" | "static" | "move") {
+                return Err(format!(
+                    "modifier `{word}` is not supported on {context}; use receiver attribute (`ref_mut`, `ref`, `value`, or `none`)"
+                ));
+            }
+        }
+    }
+    parse_modifiers(doc, node, &["inline"], context)
+}
+
+fn reject_non_class_receiver(doc: &Doc, node: usize, context: &str) -> Result<(), String> {
+    if attr(doc, node, "receiver")
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Err(format!(
+            "receiver is only supported on class operations ({context})"
+        ));
+    }
+    Ok(())
 }
 
 /// `public` is the default; `private` is the only explicit non-public value.
@@ -729,6 +804,7 @@ fn gen_c_package_attribute(
     if name.is_empty() {
         return Err(format!("package attribute {} has empty name", reference));
     }
+    reject_non_class_receiver(doc, node, reference)?;
     let ty = attr(doc, node, "type")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -777,6 +853,7 @@ fn gen_c_package_operation(
     if name.is_empty() {
         return Err(format!("package operation {} has empty name", reference));
     }
+    reject_non_class_receiver(doc, node, reference)?;
     let return_type = attr(doc, node, "type")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -839,6 +916,7 @@ fn gen_rust_package_attribute(doc: &Doc, node: usize, reference: &str) -> Result
     if name.is_empty() {
         return Err(format!("package attribute {} has empty name", reference));
     }
+    reject_non_class_receiver(doc, node, reference)?;
     let ty = attr(doc, node, "type").unwrap_or("").trim();
     if ty.is_empty() {
         return Err(format!(
@@ -884,6 +962,7 @@ fn gen_rust_package_operation(doc: &Doc, node: usize, reference: &str) -> Result
     if name.is_empty() {
         return Err(format!("package operation {} has empty name", reference));
     }
+    reject_non_class_receiver(doc, node, reference)?;
     let params = operation_params(doc, node, reference)?;
     let params = params
         .into_iter()
@@ -1255,7 +1334,7 @@ fn rust_evt_type(doc: &Doc, sc: Option<usize>, class_name: &str) -> String {
     }
 }
 
-fn gen_rust_decl_ao(doc: &Doc, cls: usize) -> Result<String, String> {
+fn gen_rust_decl_class(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let name = &ctx.name;
     let cname = name;
@@ -1270,6 +1349,7 @@ fn gen_rust_decl_ao(doc: &Doc, cls: usize) -> Result<String, String> {
             let an = attr(doc, c, "name").unwrap_or("");
             let ty = attr(doc, c, "type").unwrap_or("");
             let context = format!("class {} attribute {}", name, an);
+            reject_non_class_receiver(doc, c, &context)?;
             let visible = parse_visibility(doc, c, &context)?;
             let _ = parse_modifiers(doc, c, &[], &context)?;
             if !an.is_empty() {
@@ -1570,7 +1650,7 @@ fn gen_rust_def_sm(doc: &Doc, cls: usize) -> Result<String, String> {
     Ok(out)
 }
 
-fn gen_rust_def_ao(doc: &Doc, cls: usize) -> Result<String, String> {
+fn gen_rust_def_class(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let class_name = &ctx.name;
     let operations = class_operations(doc, cls);
@@ -1587,7 +1667,14 @@ fn gen_rust_def_ao(doc: &Doc, cls: usize) -> Result<String, String> {
             ));
         }
         let reference = format!("{}::{}", class_name, op_name);
-        let params = class_operation_params(doc, op, &reference, "me")?;
+        let modifiers = parse_class_operation_modifiers(doc, op, &reference)?;
+        let receiver_mode = parse_receiver(doc, op, &reference)?;
+        let receiver_name = if receiver_mode == ReceiverMode::None {
+            None
+        } else {
+            Some("self")
+        };
+        let params = class_operation_params(doc, op, &reference, receiver_name)?;
         let code = block_text(doc, op, "code").unwrap_or_default();
         if code.trim().is_empty() {
             return Err(format!(
@@ -1602,7 +1689,6 @@ fn gen_rust_def_ao(doc: &Doc, cls: usize) -> Result<String, String> {
             format!(" -> {}", return_type)
         };
         let visible = parse_visibility(doc, op, &reference)?;
-        let modifiers = parse_modifiers(doc, op, &["const", "inline"], &reference)?;
         if modifiers.is_inline {
             out.push_str("    #[inline]\n");
         }
@@ -1613,17 +1699,20 @@ fn gen_rust_def_ao(doc: &Doc, cls: usize) -> Result<String, String> {
         out.push_str("fn ");
         out.push_str(op_name);
         out.push('(');
-        if modifiers.is_const {
-            out.push_str(&format!("me: &{}", class_name));
-        } else {
-            out.push_str(&format!("me: &mut {}", class_name));
+        let mut param_list = Vec::new();
+        if receiver_mode != ReceiverMode::None {
+            let receiver = match receiver_mode {
+                ReceiverMode::Value => "self",
+                ReceiverMode::Ref => "&self",
+                ReceiverMode::RefMut => "&mut self",
+                ReceiverMode::None => unreachable!(),
+            };
+            param_list.push(receiver.to_string());
         }
         for (name, ty) in params {
-            out.push_str(", ");
-            out.push_str(&name);
-            out.push_str(": ");
-            out.push_str(&ty);
+            param_list.push(format!("{name}: {ty}"));
         }
+        out.push_str(&param_list.join(", "));
         out.push(')');
         out.push_str(&return_suffix);
         out.push_str(" {\n");
@@ -1634,8 +1723,8 @@ fn gen_rust_def_ao(doc: &Doc, cls: usize) -> Result<String, String> {
     Ok(out)
 }
 
-fn gen_rust_def_class(doc: &Doc, cls: usize) -> Result<String, String> {
-    let mut out = gen_rust_def_ao(doc, cls)?;
+fn gen_rust_def(doc: &Doc, cls: usize) -> Result<String, String> {
+    let mut out = gen_rust_def_class(doc, cls)?;
     if !out.is_empty() {
         out.push('\n');
     }
@@ -1644,5 +1733,5 @@ fn gen_rust_def_class(doc: &Doc, cls: usize) -> Result<String, String> {
 }
 
 fn gen_rust_decl(doc: &Doc, cls: usize) -> Result<String, String> {
-    gen_rust_decl_ao(doc, cls)
+    gen_rust_decl_class(doc, cls)
 }

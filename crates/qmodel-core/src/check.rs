@@ -180,22 +180,23 @@ pub fn check(text: &str) -> Vec<Problem> {
     }
 
     for &cls in &classes {
-        // members
-        let members: Vec<usize> = doc.nodes[cls]
-            .children
-            .iter()
-            .copied()
-            .filter(|&m| matches!(doc.nodes[m].tag.as_str(), "attribute" | "operation"))
-            .collect();
-        let mut seen_m: HashMap<&str, usize> = HashMap::new();
-        for &m in &members {
-            if let Some(name) = attr(&doc, m, "name") {
-                if seen_m.insert(name, m).is_some() {
-                    probs.push(Problem {
-                        sev: Severity::Error,
-                        line: doc.nodes[m].line,
-                        msg: format!("duplicate member \"{}\"", name),
-                    });
+        // members: C struct fields / Rust struct fields and C functions / Rust
+        // inherent methods occupy separate namespaces, so an attribute and an
+        // operation may share a name; duplicates remain invalid within each kind.
+        for tag in ["attribute", "operation"] {
+            let mut seen_m: HashMap<&str, usize> = HashMap::new();
+            for &m in &doc.nodes[cls].children {
+                if doc.nodes[m].tag != tag {
+                    continue;
+                }
+                if let Some(name) = attr(&doc, m, "name") {
+                    if seen_m.insert(name, m).is_some() {
+                        probs.push(Problem {
+                            sev: Severity::Error,
+                            line: doc.nodes[m].line,
+                            msg: format!("duplicate {} \"{}\"", tag, name),
+                        });
+                    }
                 }
             }
         }

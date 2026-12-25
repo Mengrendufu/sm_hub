@@ -31,12 +31,12 @@ pub enum InputContextEvt {
     DISMISS_SIG,
 }
 
-// vvvvvvvvvvvvvvvv $declare_ao${PrivateHsm::InputContextCtx} vvvvvvvvvvvvvvvv
+// vvvvvvvvvvvvvv $declare_class${PrivateHsm::InputContextCtx} vvvvvvvvvvvvvvv
 pub struct InputContextCtx {
     phase: InputPhase,
     effects: Vec<InputEffect>,
 }
-// ^^^^^^^^^^^^^^^^ $declare_ao${PrivateHsm::InputContextCtx} ^^^^^^^^^^^^^^^^
+// ^^^^^^^^^^^^^^ $declare_class${PrivateHsm::InputContextCtx} ^^^^^^^^^^^^^^^
 
 // vvvvvvvvvvvvvvvv $define_sm${PrivateHsm::InputContextCtx} vvvvvvvvvvvvvvvvv
 impl HsmTrait for InputContextCtx {

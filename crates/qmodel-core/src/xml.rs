@@ -561,7 +561,7 @@ pub(crate) fn attr_order(tag: &str) -> &'static [&'static str] {
         "package" => &["name"],
         "class" => &["name", "super", "visibility"],
         "attribute" => &["name", "type", "visibility", "modifiers"],
-        "operation" => &["name", "type", "visibility", "modifiers"],
+        "operation" => &["name", "type", "visibility", "receiver", "modifiers"],
         "param" => &["name", "type"],
         "trace" => &["ref"],
         "statechart" => &["evt"],

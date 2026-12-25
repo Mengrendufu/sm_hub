@@ -14,6 +14,8 @@
 - 根节点为 `<model format="qmodel-1" framework="qpc|qpcpp" codegen="C|Rust">`。
 - package 可嵌套，包含 class、attribute、operation。
 - class 可包含 attribute、operation，最多一个 statechart。
+- class operation 可带 `receiver="ref_mut|ref|value|none"`，缺省 `ref_mut`；`receiver` 只属于 class operation，和 `visibility`、`modifiers` 正交。
+- class 内 attribute 与 operation 分属不同命名空间，可以同名；同一类成员内部仍不可重名。
 - statechart 包含 `initial` 和状态；state 可包含 prologue、entry、exit、initial、history、tran 及子状态。
 - transition 可包含 trigger、target、via、action，以及 `choice` / `else` 条件分支。
 - `<file path="...">` 定义生成目标，`<text>` 中是代码生成模板。

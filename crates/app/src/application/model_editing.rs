@@ -192,6 +192,30 @@ fn qmodel_visibility_edit(doc: &qxml::Doc, node: usize) -> InspectorEdit {
     )
 }
 
+fn qmodel_receiver_edit(doc: &qxml::Doc, node: usize) -> InspectorEdit {
+    let receiver = qxml::attr(doc, node, "receiver")
+        .filter(|receiver| matches!(*receiver, "ref_mut" | "ref" | "value" | "none"))
+        .unwrap_or("ref_mut");
+    qmodel_select(
+        "Receiver",
+        ModelEditKind::Attribute("receiver"),
+        receiver.to_string(),
+        vec![
+            "ref_mut".to_string(),
+            "ref".to_string(),
+            "value".to_string(),
+            "none".to_string(),
+        ],
+    )
+}
+
+fn is_class_operation(doc: &qxml::Doc, node: usize) -> bool {
+    doc.nodes[node].tag == "operation"
+        && doc.nodes[node]
+            .parent
+            .is_some_and(|parent| doc.nodes[parent].tag == "class")
+}
+
 fn qmodel_block(doc: &qxml::Doc, node: usize, tag: &str, label: &str) -> InspectorEdit {
     InspectorEdit {
         label: label.to_string(),
@@ -398,15 +422,21 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
             qmodel_attr(doc, node, "modifiers", "Modifiers"),
             qmodel_block(doc, node, "doc", "Doc"),
         ],
-        "operation" => vec![
-            qmodel_attr(doc, node, "name", "Name"),
-            qmodel_attr(doc, node, "type", "Return type"),
-            qmodel_params_edit(doc, node),
-            qmodel_visibility_edit(doc, node),
-            qmodel_attr(doc, node, "modifiers", "Modifiers"),
-            qmodel_block(doc, node, "code", "Code"),
-            qmodel_block(doc, node, "doc", "Doc"),
-        ],
+        "operation" => {
+            let mut edits = vec![
+                qmodel_attr(doc, node, "name", "Name"),
+                qmodel_attr(doc, node, "type", "Return type"),
+                qmodel_params_edit(doc, node),
+                qmodel_visibility_edit(doc, node),
+            ];
+            if is_class_operation(doc, node) {
+                edits.push(qmodel_receiver_edit(doc, node));
+            }
+            edits.push(qmodel_attr(doc, node, "modifiers", "Modifiers"));
+            edits.push(qmodel_block(doc, node, "code", "Code"));
+            edits.push(qmodel_block(doc, node, "doc", "Doc"));
+            edits
+        }
         "state" => {
             let history = qxml::kids(doc, node, "history").into_iter().next();
             let history_edit = if let Some(history) = history {
@@ -878,6 +908,7 @@ fn static_attr_name(name: &str) -> &'static str {
         "name" => "name",
         "type" => "type",
         "visibility" => "visibility",
+        "receiver" => "receiver",
         "modifiers" => "modifiers",
         "role" => "role",
         "label" => "label",
@@ -1080,12 +1111,33 @@ fn apply_qmodel(text: &str, spec: &ModelEditSpec) -> Result<String, ModelEditErr
                 if !rename_qmodel_file_path_doc(&mut doc, node, &spec.value)? {
                     return Ok(text.to_string());
                 }
+            } else if name == "receiver" {
+                if !is_class_operation(&doc, node) {
+                    return Err(edit_error("receiver edit requires a class operation"));
+                }
+                let receiver = normalize_attribute_value(&spec.value);
+                if !matches!(receiver.as_str(), "ref_mut" | "ref" | "value" | "none") {
+                    return Err(edit_error(
+                        "receiver must be ref_mut, ref, value, or none",
+                    ));
+                }
+                set_attribute(&mut doc.nodes[node].attrs, "receiver", &receiver)?;
             } else {
                 let value = if name == "super" && spec.value.trim() == "(top-level)" {
                     ""
                 } else {
                     spec.value.as_str()
                 };
+                if name == "modifiers" && is_class_operation(&doc, node) {
+                    if let Some(word) = value
+                        .split_whitespace()
+                        .find(|word| matches!(*word, "const" | "static" | "move"))
+                    {
+                        return Err(edit_error(format!(
+                            "modifier `{word}` is not supported on class operation; use receiver attribute (`ref_mut`, `ref`, `value`, or `none`)"
+                        )));
+                    }
+                }
                 set_attribute(&mut doc.nodes[node].attrs, name, value)?;
             }
         }
@@ -4717,6 +4769,22 @@ mod tests {
         ));
         let operation = named_node_q(&doc, "operation", "run");
         let operation_edits = editable_fields(&parsed, operation);
+        let receiver = operation_edits
+            .iter()
+            .find(|edit| edit.label == "Receiver")
+            .expect("class operation must expose Receiver");
+        assert_eq!(receiver.value, "ref_mut");
+        assert_eq!(receiver.target, ModelEditKind::Attribute("receiver"));
+        assert!(matches!(
+            &receiver.control,
+            InspectorEditControl::Select(options)
+                if options == &vec![
+                    "ref_mut".to_string(),
+                    "ref".to_string(),
+                    "value".to_string(),
+                    "none".to_string()
+                ]
+        ));
         let code_index = operation_edits
             .iter()
             .position(|edit| edit.label == "Code")
@@ -4749,6 +4817,50 @@ mod tests {
             .any(|edit| edit.label == "Name"));
         let operation = named_node_q(&doc, "operation", "run");
         assert_eq!(name_edit(operation, "Name").value, "run");
+        let operation_path = path_for_node(&parsed, operation).unwrap();
+        let with_receiver = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: operation_path.clone(),
+                target: ModelEditKind::Attribute("receiver"),
+                value: "none".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            with_receiver.contains(r#"<operation name="run" type="void" receiver="none"/>"#),
+            "{with_receiver}"
+        );
+        let bad_receiver = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: operation_path,
+                target: ModelEditKind::Attribute("receiver"),
+                value: "self".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(bad_receiver.message.contains("receiver must be"), "{bad_receiver}");
+        let legacy_modifier = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(
+                    &ModelCore::parse(ModelFormat::QModel, text).unwrap(),
+                    operation,
+                )
+                .unwrap(),
+                target: ModelEditKind::Attribute("modifiers"),
+                value: "static".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            legacy_modifier.message.contains("use receiver attribute"),
+            "{legacy_modifier}"
+        );
 
         let file = named_node_q_file(&doc, "src/a.rs");
         let file_path = path_for_node(&parsed, file).unwrap();

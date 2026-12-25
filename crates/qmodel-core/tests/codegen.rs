@@ -86,8 +86,8 @@ fn generated_blocks_have_centered_comment_banners() {
         ),
         (
             Language::Rust,
-            "$declare_ao${SMs::Blinky}\n$define_sm${SMs::Blinky}",
-            ["$declare_ao${SMs::Blinky}", "$define_sm${SMs::Blinky}"],
+            "$declare_class${SMs::Blinky}\n$define_sm${SMs::Blinky}",
+            ["$declare_class${SMs::Blinky}", "$define_sm${SMs::Blinky}"],
         ),
     ] {
         let model = blinky_model("gen/blinky", body);
@@ -133,7 +133,7 @@ fn generates_c_state_machine_from_template() {
 fn generates_rust_state_machine_from_template() {
     let model = blinky_model(
         "gen/blinky.rs",
-        "$declare_ao${SMs::Blinky}\n$define_sm${SMs::Blinky}",
+        "$declare_class${SMs::Blinky}\n$define_sm${SMs::Blinky}",
     );
     let problems: Vec<_> = check(&model)
         .into_iter()
@@ -238,7 +238,7 @@ fn specialized_class_directive_rejects_package_member() {
     <attribute name="count" type="uint8_t"/>
 </package>
 <file path="gen/bad.c">
-    <text><![CDATA[$declare_ao${Shared::count}]]></text>
+    <text><![CDATA[$declare_class${Shared::count}]]></text>
 </file>
 </model>
 "#;
@@ -276,7 +276,7 @@ fn rejects_unknown_class_reference() {
 }
 
 #[test]
-fn generates_c_class_operations_in_ao_directives() {
+fn generates_c_class_operations_in_class_directives() {
     let model = r#"<?xml version="1.0" encoding="UTF-8"?>
 <model format="qmodel-1" framework="qpc" codegen="C">
 <package name="AOs">
@@ -288,7 +288,7 @@ fn generates_c_class_operations_in_ao_directives() {
 me->flashCtr = init;
         ]]></code>
     </operation>
-    <operation name="isFlashOn" type="bool" visibility="private" modifiers="const">
+    <operation name="isFlashOn" type="bool" visibility="private" receiver="ref">
         <code><![CDATA[
 return (me->flashCtr & 1U) == 0U;
         ]]></code>
@@ -296,14 +296,14 @@ return (me->flashCtr & 1U) == 0U;
 </class>
 </package>
 <file path="gen/pelican.h">
-    <text><![CDATA[$declare_ao${AOs::Pelican}]]></text>
+    <text><![CDATA[$declare_class${AOs::Pelican}]]></text>
 </file>
 <file path="gen/pelican.c">
-    <text><![CDATA[$define_ao${AOs::Pelican}]]></text>
+    <text><![CDATA[$define_class${AOs::Pelican}]]></text>
 </file>
 </model>
 "#;
-    let files = generate_files(model, Language::C).expect("generate C class AO");
+    let files = generate_files(model, Language::C).expect("generate C class");
     assert_eq!(files.len(), 2);
     let header = &files[0].content;
     for expected in [
@@ -332,7 +332,7 @@ return (me->flashCtr & 1U) == 0U;
 }
 
 #[test]
-fn generates_rust_class_operations_in_ao_directives() {
+fn generates_rust_class_operations_in_class_directives() {
     let model = r#"<?xml version="1.0" encoding="UTF-8"?>
 <model format="qmodel-1" framework="qpc" codegen="Rust">
 <package name="AOs">
@@ -341,38 +341,267 @@ fn generates_rust_class_operations_in_ao_directives() {
     <operation name="bump" type="void" visibility="public">
         <param name="by" type="u32"/>
         <code><![CDATA[
-me.value += by;
+self.value += by;
         ]]></code>
     </operation>
-    <operation name="read" type="u32" visibility="private" modifiers="const">
+    <operation name="read" type="u32" visibility="private" receiver="ref">
         <code><![CDATA[
-me.value
+self.value
         ]]></code>
     </operation>
 </class>
 </package>
 <file path="gen/counter.rs">
-    <text><![CDATA[$declare_ao${AOs::Counter}
-$define_ao${AOs::Counter}]]></text>
+    <text><![CDATA[$declare_class${AOs::Counter}
+$define_class${AOs::Counter}]]></text>
 </file>
 </model>
 "#;
-    let files = generate_files(model, Language::Rust).expect("generate Rust class AO");
+    let files = generate_files(model, Language::Rust).expect("generate Rust class");
     let content = &files[0].content;
     for expected in [
         "pub struct Counter {",
         "value: u32,",
         "impl Counter {",
-        "pub fn bump(me: &mut Counter, by: u32) {",
-        "me.value += by;",
-        "fn read(me: &Counter) -> u32 {",
-        "me.value",
+        "pub fn bump(&mut self, by: u32) {",
+        "self.value += by;",
+        "fn read(&self) -> u32 {",
+        "self.value",
     ] {
         assert!(
             content.contains(expected),
             "missing `{expected}` in:\n{content}"
         );
     }
+}
+
+#[test]
+fn class_operations_support_receiver_modes() {
+    let model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="AOs">
+<class name="SmHsmTst">
+    <attribute name="value" type="u32" visibility="private"/>
+    <operation name="new" type="Self" visibility="public" receiver="none">
+        <code><![CDATA[
+Self { value: 0 }
+        ]]></code>
+    </operation>
+    <operation name="read" type="u32" visibility="public" receiver="ref">
+        <code><![CDATA[
+self.value
+        ]]></code>
+    </operation>
+    <operation name="into_trace" type="String" visibility="public" receiver="value">
+        <code><![CDATA[
+String::new()
+        ]]></code>
+    </operation>
+    <operation name="bump" type="void" visibility="public">
+        <code><![CDATA[
+self.value += 1;
+        ]]></code>
+    </operation>
+</class>
+</package>
+<file path="gen/smhsmtst.h">
+    <text><![CDATA[$declare_class${AOs::SmHsmTst}]]></text>
+</file>
+<file path="gen/smhsmtst.c">
+    <text><![CDATA[$define_class${AOs::SmHsmTst}]]></text>
+</file>
+<file path="gen/smhsmtst.rs">
+    <text><![CDATA[$declare_class${AOs::SmHsmTst}
+$define_class${AOs::SmHsmTst}]]></text>
+</file>
+</model>
+"#;
+    let c_files = generate_files(model, Language::C).expect("generate C class");
+    let header = &c_files[0].content;
+    for expected in [
+        "Self SmHsmTst_new(void);",
+        "u32 SmHsmTst_read(SmHsmTst const * const me);",
+        "String SmHsmTst_into_trace(SmHsmTst * const me);",
+        "void SmHsmTst_bump(SmHsmTst * const me);",
+    ] {
+        assert!(
+            header.contains(expected),
+            "missing `{expected}` in:\n{header}"
+        );
+    }
+    let source = &c_files[1].content;
+    for expected in [
+        "Self SmHsmTst_new(void) {",
+        "u32 SmHsmTst_read(SmHsmTst const * const me) {",
+        "String SmHsmTst_into_trace(SmHsmTst * const me) {",
+        "void SmHsmTst_bump(SmHsmTst * const me) {",
+    ] {
+        assert!(
+            source.contains(expected),
+            "missing `{expected}` in:\n{source}"
+        );
+    }
+
+    let rust_files = generate_files(model, Language::Rust).expect("generate Rust class");
+    let rust = rust_files
+        .iter()
+        .map(|f| f.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "pub fn new() -> Self {",
+        "pub fn read(&self) -> u32 {",
+        "pub fn into_trace(self) -> String {",
+        "pub fn bump(&mut self) {",
+    ] {
+        assert!(
+            rust.contains(expected),
+            "missing `{expected}` in:\n{rust}"
+        );
+    }
+}
+
+#[test]
+fn rejects_invalid_receivers_and_receiver_modifiers() {
+    for receiver in ["self", "mut", "value_ref"] {
+        let model = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="AOs">
+<class name="Counter">
+    <operation name="run" type="void" receiver="{receiver}">
+        <code><![CDATA[]]></code>
+    </operation>
+</class>
+</package>
+<file path="gen/counter.rs">
+    <text><![CDATA[$define_class${{AOs::Counter}}]]></text>
+</file>
+</model>
+"#
+        );
+        let err = generate_files(&model, Language::Rust).expect_err(receiver);
+        assert!(err.contains("invalid receiver"), "{receiver}: {err}");
+    }
+
+    for modifier in ["const", "static", "move"] {
+        let model = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="AOs">
+<class name="Counter">
+    <operation name="run" type="void" modifiers="{modifier}">
+        <code><![CDATA[]]></code>
+    </operation>
+</class>
+</package>
+<file path="gen/counter.rs">
+    <text><![CDATA[$define_class${{AOs::Counter}}]]></text>
+</file>
+</model>
+"#
+        );
+        let err = generate_files(&model, Language::Rust).expect_err(modifier);
+        assert!(
+            err.contains("use receiver attribute"),
+            "{modifier}: {err}"
+        );
+    }
+}
+
+#[test]
+fn class_attribute_and_operation_may_share_name() {
+    let model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="C">
+<package name="AOs">
+<class name="SmHsmTst">
+    <attribute name="init" type="VC_Handler" visibility="private"/>
+    <attribute name="dispatch" type="VC_Handler" visibility="private"/>
+    <operation name="init" type="void" visibility="private">
+        <code><![CDATA[// noop]]></code>
+    </operation>
+    <operation name="dispatch" type="void" visibility="private">
+        <code><![CDATA[// noop]]></code>
+    </operation>
+</class>
+</package>
+<file path="gen/smhsmtst.h">
+    <text><![CDATA[$declare_class${AOs::SmHsmTst}]]></text>
+</file>
+<file path="gen/smhsmtst.c">
+    <text><![CDATA[$define_class${AOs::SmHsmTst}]]></text>
+</file>
+</model>
+"#;
+    let problems: Vec<_> = check(model)
+        .into_iter()
+        .filter(|p| p.sev == qmodel_core::xml::Severity::Error)
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "attribute and operation may share a name: {problems:?}"
+    );
+
+    let c_files = generate_files(model, Language::C).expect("generate C class members");
+    let header = &c_files[0].content;
+    for expected in [
+        "VC_Handler init;",
+        "VC_Handler dispatch;",
+        "static void SmHsmTst_init(SmHsmTst * const me);",
+        "static void SmHsmTst_dispatch(SmHsmTst * const me);",
+    ] {
+        assert!(
+            header.contains(expected),
+            "missing `{expected}` in:\n{header}"
+        );
+    }
+
+    let rust_files = generate_files(model, Language::Rust).expect("generate Rust class members");
+    let content = rust_files
+        .iter()
+        .map(|f| f.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "init: VC_Handler,",
+        "dispatch: VC_Handler,",
+        "fn init(&mut self) {",
+        "fn dispatch(&mut self) {",
+    ] {
+        assert!(
+            content.contains(expected),
+            "missing `{expected}` in:\n{content}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_attribute_and_duplicate_operation_are_still_rejected() {
+    let model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="C">
+<package name="AOs">
+<class name="Sample">
+    <attribute name="same" type="int"/>
+    <attribute name="same" type="int"/>
+    <operation name="run" type="void"><code><![CDATA[// noop]]></code></operation>
+    <operation name="run" type="void"><code><![CDATA[// noop]]></code></operation>
+</class>
+</package>
+</model>
+"#;
+    let errors: Vec<String> = check(model)
+        .into_iter()
+        .filter(|p| p.sev == qmodel_core::xml::Severity::Error)
+        .map(|p| p.msg)
+        .collect();
+    assert!(
+        errors.iter().any(|m| m.contains("duplicate attribute \"same\"")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|m| m.contains("duplicate operation \"run\"")),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -393,7 +622,7 @@ fn visibility_and_modifiers_are_orthogonal_in_c() {
 <package name="AOs">
 <class name="Counter" visibility="private">
     <attribute name="value" type="uint32_t" visibility="public"/>
-    <operation name="read" type="uint32_t" visibility="public" modifiers="const inline">
+    <operation name="read" type="uint32_t" visibility="public" receiver="ref" modifiers="inline">
         <code><![CDATA[return me->value;]]></code>
     </operation>
     <operation name="reset" type="void" visibility="private">
@@ -405,13 +634,13 @@ fn visibility_and_modifiers_are_orthogonal_in_c() {
     <text><![CDATA[$declare${Shared::shared}
 $declare${Shared::hidden}
 $declare${Shared::helper}
-$declare_ao${AOs::Counter}]]></text>
+$declare_class${AOs::Counter}]]></text>
 </file>
 <file path="gen/def.c">
     <text><![CDATA[$define${Shared::shared}
 $define${Shared::hidden}
 $define${Shared::helper}
-$define_ao${AOs::Counter}]]></text>
+$define_class${AOs::Counter}]]></text>
 </file>
 </model>
 "#;
@@ -465,11 +694,11 @@ fn visibility_and_modifiers_are_orthogonal_in_rust() {
 <package name="AOs">
 <class name="Counter" visibility="private">
     <attribute name="value" type="u32" visibility="public"/>
-    <operation name="read" type="u32" visibility="public" modifiers="const inline">
-        <code><![CDATA[me.value]]></code>
+    <operation name="read" type="u32" visibility="public" receiver="ref" modifiers="inline">
+        <code><![CDATA[self.value]]></code>
     </operation>
     <operation name="reset" type="void" visibility="private">
-        <code><![CDATA[me.value = 0;]]></code>
+        <code><![CDATA[self.value = 0;]]></code>
     </operation>
 </class>
 </package>
@@ -477,13 +706,13 @@ fn visibility_and_modifiers_are_orthogonal_in_rust() {
     <text><![CDATA[$declare${Shared::shared}
 $declare${Shared::hidden}
 $declare${Shared::helper}
-$declare_ao${AOs::Counter}]]></text>
+$declare_class${AOs::Counter}]]></text>
 </file>
 <file path="gen/def.rs">
     <text><![CDATA[$define${Shared::shared}
 $define${Shared::hidden}
 $define${Shared::helper}
-$define_ao${AOs::Counter}]]></text>
+$define_class${AOs::Counter}]]></text>
 </file>
 </model>
 "#;
@@ -510,8 +739,8 @@ $define_ao${AOs::Counter}]]></text>
         "pub const shared: u32 = 1;",
         "static mut hidden: u32 = 2;",
         "#[inline]\npub const fn helper() -> u32 {",
-        "    #[inline]\n    pub fn read(me: &Counter) -> u32 {",
-        "    fn reset(me: &mut Counter) {",
+        "    #[inline]\n    pub fn read(&self) -> u32 {",
+        "    fn reset(&mut self) {",
     ] {
         assert!(def.contains(expected), "missing `{expected}` in:\n{def}");
     }
@@ -575,7 +804,7 @@ fn ticker_model(body: &str) -> String {
 }
 
 #[test]
-fn generic_class_directives_include_ao_and_sm_generation() {
+fn generic_class_directives_include_class_and_sm_generation() {
     let model = ticker_model("$declare${SMs::Ticker}\n$define${SMs::Ticker}");
 
     let c = generate_files(&model, Language::C).expect("generate C class");
@@ -593,7 +822,7 @@ fn generic_class_directives_include_ao_and_sm_generation() {
     let rust = &rust[0].content;
     for expected in [
         "impl Ticker {",
-        "pub fn tick(me: &mut Ticker) {",
+        "pub fn tick(&mut self) {",
         "impl HsmTrait for Ticker {",
         "type Event = TickerEvt;",
     ] {
@@ -653,7 +882,7 @@ fn class_attribute_order_is_preserved_for_sm_hsm_members() {
 </class>
 </package>
 <file path="gen/ctx.c">
-    <text><![CDATA[$declare_ao${SMs::Ctx}]]></text>
+    <text><![CDATA[$declare_class${SMs::Ctx}]]></text>
 </file>
 </model>
 "#;
@@ -682,7 +911,7 @@ fn class_operation_definition_requires_code() {
 </class>
 </package>
 <file path="gen/bad.rs">
-    <text><![CDATA[$define_ao${AOs::Counter}]]></text>
+    <text><![CDATA[$define_class${AOs::Counter}]]></text>
 </file>
 </model>
 "#;
@@ -691,4 +920,32 @@ fn class_operation_definition_requires_code() {
         err.contains("Counter::bump") && err.contains("<code>"),
         "{err}"
     );
+}
+
+#[test]
+fn removed_ao_directives_are_rejected() {
+    for (directive, replacement) in [
+        ("$declare_ao${AOs::Counter}", "$declare_class"),
+        ("$define_ao${AOs::Counter}", "$define_class"),
+    ] {
+        let model = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="AOs">
+<class name="Counter">
+    <operation name="bump" type="void"><code><![CDATA[]]></code></operation>
+</class>
+</package>
+<file path="gen/bad.rs">
+    <text><![CDATA[{directive}]]></text>
+</file>
+</model>
+"#
+        );
+        let err = generate_files(&model, Language::Rust).expect_err("_ao directive must be rejected");
+        assert!(
+            err.contains("unsupported directive") && err.contains(replacement),
+            "{err}"
+        );
+    }
 }

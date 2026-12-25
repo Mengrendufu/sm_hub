@@ -5,6 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::ui::app_state::AppState;
+use crate::ui::editor_sync::sync_editor_text;
 use crate::application::contracts::{Command, FieldError, InspectorInfo, NodeId, PendingEdit};
 use crate::application::model_core::{DiagnosticSeverity, ModelDiagnostic};
 use crate::application::model_editing::{InspectorEdit, InspectorEditControl, ModelEditKind};
@@ -29,12 +30,16 @@ impl EditorControl {
         }
     }
 
-    fn set_value(&self, value: String, window: &mut Window, cx: &mut Context<InspectorPane>) {
+    fn set_value(&self, value: &str, window: &mut Window, cx: &mut Context<InspectorPane>) {
         match self {
-            Self::Single(state) => state.update(cx, |state, cx| state.set_value(value, window, cx)),
-            Self::Multi(state) => state.update(cx, |state, cx| state.set_value(value, window, cx)),
+            Self::Single(state) => state.update(cx, |state, cx| {
+                sync_editor_text(state, value, window, cx);
+            }),
+            Self::Multi(state) => state.update(cx, |state, cx| {
+                sync_editor_text(state, value, window, cx);
+            }),
             Self::Select { state, .. } => state.update(cx, |state, cx| {
-                state.set_selected_value(&value, window, cx);
+                state.set_selected_value(&value.to_string(), window, cx);
             }),
         }
     }
@@ -308,7 +313,7 @@ impl InspectorPane {
                     .find(|editor| editor.target == edit.target)
                     && editor.control.value(cx) != edit.value
                 {
-                    editor.control.set_value(edit.value.clone(), window, cx);
+                    editor.control.set_value(&edit.value, window, cx);
                 }
             }
             self.editor_revision = revision;

@@ -328,7 +328,7 @@ pub enum DocumentLifecycleEvt {
     RELOAD_FAILED_SIG,
 }
 
-$declare_ao${PrivateHsm::DocumentLifecycleCtx}
+$declare_class${PrivateHsm::DocumentLifecycleCtx}
 
 $define_sm${PrivateHsm::DocumentLifecycleCtx}
 
@@ -393,7 +393,7 @@ pub enum SaveTransactionEvt {
     COMMIT_FAILED_SIG,
 }
 
-$declare_ao${PrivateHsm::SaveTransactionCtx}
+$declare_class${PrivateHsm::SaveTransactionCtx}
 
 $define_sm${PrivateHsm::SaveTransactionCtx}
 
@@ -450,7 +450,7 @@ pub enum WindowSessionEvt {
     FINALIZE_SIG,
 }
 
-$declare_ao${PrivateHsm::WindowSessionCtx}
+$declare_class${PrivateHsm::WindowSessionCtx}
 
 $define_sm${PrivateHsm::WindowSessionCtx}
 
@@ -516,7 +516,7 @@ pub enum InputContextEvt {
     DISMISS_SIG,
 }
 
-$declare_ao${PrivateHsm::InputContextCtx}
+$declare_class${PrivateHsm::InputContextCtx}
 
 $define_sm${PrivateHsm::InputContextCtx}
 

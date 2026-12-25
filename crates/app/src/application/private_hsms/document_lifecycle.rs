@@ -37,12 +37,12 @@ pub enum DocumentLifecycleEvt {
     RELOAD_FAILED_SIG,
 }
 
-// vvvvvvvvvvvvv $declare_ao${PrivateHsm::DocumentLifecycleCtx} vvvvvvvvvvvvvv
+// vvvvvvvvvvvv $declare_class${PrivateHsm::DocumentLifecycleCtx} vvvvvvvvvvvv
 pub struct DocumentLifecycleCtx {
     phase: DocumentPhase,
     effects: Vec<DocumentEffect>,
 }
-// ^^^^^^^^^^^^^ $declare_ao${PrivateHsm::DocumentLifecycleCtx} ^^^^^^^^^^^^^^
+// ^^^^^^^^^^^^ $declare_class${PrivateHsm::DocumentLifecycleCtx} ^^^^^^^^^^^^
 
 // vvvvvvvvvvvvvv $define_sm${PrivateHsm::DocumentLifecycleCtx} vvvvvvvvvvvvvv
 impl HsmTrait for DocumentLifecycleCtx {

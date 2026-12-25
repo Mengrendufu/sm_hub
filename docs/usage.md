@@ -18,7 +18,7 @@
 ## 编辑与快捷键
 
 - `Ctrl-S`：提交 Inspector 中尚未提交的字段并保存到权威模型文件。
-- `Ctrl-Z` / `Ctrl-Y`：单步撤销/重做。
+- `Ctrl-Z` / `Ctrl-Y`：单步撤销/重做；同步模型文本时保留编辑器的光标、选区与滚动位置。
 - `Esc`：清空选择并清除 hover/焦点衰减，恢复全亮。
 - Outline 右键菜单：按当前元素类型添加或删除元素；QModel 支持 package/class/statechart/attribute/operation/state/transition/choice branch，UModel 支持 package/subsystem/component/interface/attribute/operation/dependency/realize。
 - Outline 中的文件/目录可拖拽调整层级；上移/下移通过工具栏按钮执行。
