@@ -37,11 +37,14 @@ pub enum DocumentLifecycleEvt {
     RELOAD_FAILED_SIG,
 }
 
+// vvvvvvvvvvvvv $declare_ao${PrivateHsm::DocumentLifecycleCtx} vvvvvvvvvvvvvv
 pub struct DocumentLifecycleCtx {
     phase: DocumentPhase,
     effects: Vec<DocumentEffect>,
 }
+// ^^^^^^^^^^^^^ $declare_ao${PrivateHsm::DocumentLifecycleCtx} ^^^^^^^^^^^^^^
 
+// vvvvvvvvvvvvvv $define_sm${PrivateHsm::DocumentLifecycleCtx} vvvvvvvvvvvvvv
 impl HsmTrait for DocumentLifecycleCtx {
     type Event = DocumentLifecycleEvt;
 
@@ -233,6 +236,7 @@ fn DocumentLifecycleCtx_reloading_(me: &mut DocumentLifecycleCtx, event: &Docume
         _ => HsmStateRet::SM_SUPER,
     }
 }
+// ^^^^^^^^^^^^^^ $define_sm${PrivateHsm::DocumentLifecycleCtx} ^^^^^^^^^^^^^^
 
 pub struct DocumentLifecycleHsm {
     hsm: Hsm<DocumentLifecycleCtx>,

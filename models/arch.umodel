@@ -137,7 +137,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
                     <operation name="dispatch(command)" type="Result&lt;(), String>"/>
 
                     <note><![CDATA[
-前端侧唯一命令入口契约：dispatch(command) 接收语义 Command（打开、新建、选择、字段提交、结构编辑、保存/另存、外部检查、撤销/重做、窗口操作、代码生成与目标语言设置），由 CommandRouter 顺序分派给对应状态所有者和纯模型服务；GenerateCode 先经 DocumentRuntime 提交携带的 pending edits，再以当前工作文本、基础目录与目标语言调用 CodegenRuntime，SetCodegenLanguage 更新文档 qmodel 的 codegen 字段并在成功后清空生成状态；返回 Result，AppBridge 依据后端 version 变化通知 GPUI 视图重新读取投影，Cli 直接读取投影生成输出与退出码。前端不调用状态所有者，不传字符串 key，不把后端对象或 GPUI 类型作为命令内容。
+前端侧唯一命令入口契约：dispatch(command) 接收语义 Command（打开、新建、选择、字段提交、结构编辑、保存/另存、外部检查、撤销/重做、窗口操作、代码生成与目标语言设置），由 CommandRouter 顺序分派给对应状态所有者和纯模型服务；GenerateCode 先经 DocumentRuntime 提交携带的 pending edits，并确保 qmodel 根节点带显式 codegen 印记，再以当前工作文本、基础目录与目标语言调用 CodegenRuntime，SetCodegenLanguage 更新文档 qmodel 的 codegen 字段并在成功后清空生成状态；返回 Result，AppBridge 依据后端 version 变化通知 GPUI 视图重新读取投影，Cli 直接读取投影生成输出与退出码。前端不调用状态所有者，不传字符串 key，不把后端对象或 GPUI 类型作为命令内容。
                     ]]></note>
                 </interface>
 
@@ -180,7 +180,7 @@ headless 输入适配组件：只拥有本次调用的解析结果和输出/退�
                     <operation name="setCodegenLanguage(language)" type="Result&lt;(), String>"/>
 
                     <note><![CDATA[
-文档控制契约：所有编辑/保存入口都经此接口，写入工作文本、解析快照、NodeId 目录与历史之后再对外返回；commitPending 仅把 pendingEdits 依次应用并校验到当前工作文本/历史（失败置 field_error），不写模型文件也不触碰磁盘基线；save/saveAs 先应用 pendingEdits 并校验，任何字段失败则拒绝写入并把错误放入 EditProjection.field_error；保存前检查磁盘基线，变化/缺失/不可读一律拒绝覆盖；检测到外部变化（save/saveAs 或 pollExternal）时外部内容优先：立即重新加载权威磁盘内容、丢弃本地编辑与撤销/重做历史，保存返回说明错误的 Err 且不改写磁盘，缺失/不可读仅拒绝；只有 ModelFileStore 原子写入成功并更新基线后才清除 dirty；setCodegenLanguage 仅对 qmodel 根节点更新 codegen 字段并写入当前工作文本/历史，不直接写模型文件或磁盘基线，非 qmodel 返回错误。open/newAt/pollExternal/undo/redo 只改变当前文档工作状态，不触碰 UI。
+文档控制契约：所有编辑/保存入口都经此接口，写入工作文本、解析快照、NodeId 目录与历史之后再对外返回；commitPending 仅把 pendingEdits 依次应用并校验到当前工作文本/历史（失败置 field_error），不写模型文件也不触碰磁盘基线；save/saveAs 先应用 pendingEdits 并校验、补齐缺省 qmodel codegen 印记，任何字段失败则拒绝写入并把错误放入 EditProjection.field_error；保存前检查磁盘基线，变化/缺失/不可读一律拒绝覆盖；检测到外部变化（save/saveAs 或 pollExternal）时外部内容优先：立即重新加载权威磁盘内容、丢弃本地编辑与撤销/重做历史，保存返回说明错误的 Err 且不改写磁盘，缺失/不可读仅拒绝；只有 ModelFileStore 原子写入成功并更新基线后才清除 dirty；setCodegenLanguage 仅对 qmodel 根节点更新 codegen 字段并写入当前工作文本/历史，不直接写模型文件或磁盘基线，非 qmodel 返回错误。open/newAt/pollExternal/undo/redo 只改变当前文档工作状态，不触碰 UI。
                     ]]></note>
                 </interface>
 

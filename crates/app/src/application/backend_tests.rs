@@ -1933,6 +1933,59 @@ fn codegen_generates_rust_files_readonly_and_reports_status() {
 }
 
 #[test]
+fn rust_generation_stamps_missing_codegen_attribute_until_save() {
+    let path = temp_path("qmodel");
+    let unstamped = codegen_text().replace(" codegen=\"Rust\"", "");
+    let mut router = open_qmodel(&path, &unstamped);
+
+    assert_eq!(
+        router.shell_projection().codegen_language,
+        Some(CodegenLanguage::Rust)
+    );
+    assert!(!router.edit_projection().source_text.contains("codegen="));
+
+    router
+        .dispatch(Command::GenerateCode {
+            pending: Vec::new(),
+        })
+        .unwrap();
+    assert!(router.display_projection().dirty);
+    assert!(router
+        .edit_projection()
+        .source_text
+        .contains("codegen=\"Rust\""));
+    assert!(!read_fixture(&path).contains("codegen="));
+
+    router
+        .dispatch(Command::Save {
+            pending: Vec::new(),
+        })
+        .unwrap();
+    assert!(read_fixture(&path).contains("codegen=\"Rust\""));
+    assert!(!router.display_projection().dirty);
+    assert!(path.parent().unwrap().join("gen/flow.txt").exists());
+
+    cleanup(&path);
+}
+
+#[test]
+fn save_stamps_missing_codegen_attribute_with_default_rust() {
+    let path = temp_path("qmodel");
+    let unstamped = codegen_text().replace(" codegen=\"Rust\"", "");
+    let mut router = open_qmodel(&path, &unstamped);
+
+    router
+        .dispatch(Command::Save {
+            pending: Vec::new(),
+        })
+        .unwrap();
+    assert!(read_fixture(&path).contains("codegen=\"Rust\""));
+    assert!(!router.display_projection().dirty);
+
+    cleanup(&path);
+}
+
+#[test]
 fn codegen_language_switch_is_dirty_until_save_and_changes_output() {
     let path = temp_path("qmodel");
     let mut router = open_qmodel(&path, codegen_text());

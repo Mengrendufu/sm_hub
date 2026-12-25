@@ -180,6 +180,18 @@ fn qmodel_attr(doc: &qxml::Doc, node: usize, attr: &str, label: &str) -> Inspect
     }
 }
 
+fn qmodel_visibility_edit(doc: &qxml::Doc, node: usize) -> InspectorEdit {
+    let visibility = qxml::attr(doc, node, "visibility")
+        .filter(|visibility| matches!(*visibility, "public" | "private"))
+        .unwrap_or("public");
+    qmodel_select(
+        "Visibility",
+        ModelEditKind::Attribute("visibility"),
+        visibility.to_string(),
+        vec!["public".to_string(), "private".to_string()],
+    )
+}
+
 fn qmodel_block(doc: &qxml::Doc, node: usize, tag: &str, label: &str) -> InspectorEdit {
     InspectorEdit {
         label: label.to_string(),
@@ -366,8 +378,13 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
         return Vec::new();
     };
     match n.tag.as_str() {
-        "package" | "class" => vec![
+        "package" => vec![
             qmodel_attr(doc, node, "name", "Name"),
+            qmodel_block(doc, node, "doc", "Doc"),
+        ],
+        "class" => vec![
+            qmodel_attr(doc, node, "name", "Name"),
+            qmodel_visibility_edit(doc, node),
             qmodel_block(doc, node, "doc", "Doc"),
         ],
         "statechart" => vec![
@@ -377,7 +394,7 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
         "attribute" => vec![
             qmodel_attr(doc, node, "name", "Name"),
             qmodel_attr(doc, node, "type", "Type"),
-            qmodel_attr(doc, node, "visibility", "Visibility"),
+            qmodel_visibility_edit(doc, node),
             qmodel_attr(doc, node, "modifiers", "Modifiers"),
             qmodel_block(doc, node, "doc", "Doc"),
         ],
@@ -385,10 +402,10 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
             qmodel_attr(doc, node, "name", "Name"),
             qmodel_attr(doc, node, "type", "Return type"),
             qmodel_params_edit(doc, node),
-            qmodel_attr(doc, node, "visibility", "Visibility"),
+            qmodel_visibility_edit(doc, node),
             qmodel_attr(doc, node, "modifiers", "Modifiers"),
-            qmodel_block(doc, node, "doc", "Doc"),
             qmodel_block(doc, node, "code", "Code"),
+            qmodel_block(doc, node, "doc", "Doc"),
         ],
         "state" => {
             let history = qxml::kids(doc, node, "history").into_iter().next();
@@ -448,6 +465,7 @@ fn qmodel_editable_fields(doc: &qxml::Doc, node: usize) -> Vec<InspectorEdit> {
                 .iter()
                 .any(|&child| matches!(doc.nodes[child].tag.as_str(), "choice" | "else"));
             let mut edits = Vec::new();
+            edits.push(qmodel_attr(doc, node, "trig", "Trigger"));
             if !nested_branches {
                 edits.push(qmodel_target_edit(doc, node, "Target"));
             }
@@ -865,6 +883,7 @@ fn static_attr_name(name: &str) -> &'static str {
         "label" => "label",
         "to" => "to",
         "super" => "super",
+        "trig" => "trig",
         "path" => "path",
         _ => "",
     }
@@ -2811,6 +2830,15 @@ mod tests {
         let path = path_for_node(&parsed, attr).unwrap();
         let edits = editable_fields(&parsed, attr);
         assert!(edits.iter().any(|edit| edit.label == "Type" && edit.target == ModelEditKind::Attribute("type")));
+        let visibility = edits
+            .iter()
+            .find(|edit| edit.label == "Visibility")
+            .expect("missing Visibility field");
+        assert_eq!(visibility.value, "public");
+        assert!(matches!(
+            &visibility.control,
+            InspectorEditControl::Select(options) if options == &vec!["public".to_string(), "private".to_string()]
+        ));
 
         let type_edit = ModelEditSpec {
             path: path.clone(),
@@ -4678,6 +4706,33 @@ mod tests {
         assert_eq!(class_edits[0].label, "Name");
         assert_eq!(class_edits[0].target, ModelEditKind::Attribute("name"));
         assert_eq!(class_edits[0].value, "Flow");
+        let class_visibility = class_edits
+            .iter()
+            .find(|edit| edit.label == "Visibility")
+            .expect("class must expose Visibility");
+        assert_eq!(class_visibility.value, "public");
+        assert!(matches!(
+            &class_visibility.control,
+            InspectorEditControl::Select(options) if options == &vec!["public".to_string(), "private".to_string()]
+        ));
+        let operation = named_node_q(&doc, "operation", "run");
+        let operation_edits = editable_fields(&parsed, operation);
+        let code_index = operation_edits
+            .iter()
+            .position(|edit| edit.label == "Code")
+            .expect("operation must expose Code");
+        let doc_index = operation_edits
+            .iter()
+            .position(|edit| edit.label == "Doc")
+            .expect("operation must expose Doc");
+        assert!(
+            code_index < doc_index,
+            "operation Code must render above Doc: {:?}",
+            operation_edits
+                .iter()
+                .map(|edit| edit.label.as_str())
+                .collect::<Vec<_>>()
+        );
         let attribute = named_node_q(&doc, "attribute", "mode");
         let attr_edits = editable_fields(&parsed, attribute);
         assert_eq!(attr_edits[0].label, "Name");
@@ -4898,6 +4953,56 @@ mod tests {
             ModelEditing::move_sibling(ModelFormat::UModel, text, &first_path, 0).unwrap(),
             text
         );
+    }
+
+    #[test]
+    fn qmodel_transition_trigger_is_editable_above_target() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model format="qmodel-1" framework="qpc" codegen="Rust">
+<package name="Demo">
+<class name="Flow">
+<statechart evt="FlowEvt">
+<initial target="idle"/>
+<state name="idle">
+<tran trig="START" target="running"/>
+</state>
+<state name="running"/>
+</statechart>
+</class>
+</package>
+</model>
+"#;
+        let parsed = ModelCore::parse(ModelFormat::QModel, text).unwrap();
+        let doc = match &parsed {
+            crate::application::model_core::ParsedModel::QModel(doc) => doc.clone(),
+            _ => unreachable!(),
+        };
+        let tran = named_node_q_tag(&doc, "tran");
+        let edits = editable_fields(&parsed, tran);
+        let trigger_pos = edits
+            .iter()
+            .position(|edit| edit.label == "Trigger")
+            .expect("Trigger field");
+        let target_pos = edits
+            .iter()
+            .position(|edit| edit.target == ModelEditKind::Target)
+            .expect("Target field");
+        assert!(trigger_pos < target_pos);
+        assert_eq!(edits[trigger_pos].target, ModelEditKind::Attribute("trig"));
+        assert_eq!(edits[trigger_pos].value, "START");
+
+        let updated = ModelEditing::apply(
+            ModelFormat::QModel,
+            text,
+            &ModelEditSpec {
+                path: path_for_node(&parsed, tran).unwrap(),
+                target: ModelEditKind::Attribute("trig"),
+                value: "STOP".into(),
+            },
+        )
+        .unwrap();
+        assert!(updated.contains("<tran trig=\"STOP\" target=\"running\"/>"));
+        assert_valid_model(ModelFormat::QModel, &updated);
     }
 
     #[test]

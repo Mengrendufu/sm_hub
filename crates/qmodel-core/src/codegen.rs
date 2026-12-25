@@ -6,14 +6,14 @@
 //!
 //!   $declare_sm${<package>::<Class>}   state machine declarations (descriptors + state functions)
 //!   $define_sm${<package>::<Class>}    state machine definitions (descriptors + state functions)
-//!   $declare_ao${<package>::<Class>}   class struct definition (typedef struct Class { ... } Class;)
-//!   $define_ao${<package>::<Class>}    class struct definition (struct Class { ... };)
-//!   $declare${<package>::<Class>}      legacy combined declaration (struct + state machine declarations)
-//!   $define${<package>::<Class>}       legacy combined production (state machine definitions)
+//!   $declare_ao${<package>::<Class>}   class struct and class operation declarations
+//!   $define_ao${<package>::<Class>}    class operation definitions
+//!   $declare${<package>::<Object>}     generic declaration (class, package attribute, package operation)
+//!   $define${<package>::<Object>}      generic definition (class, package attribute, package operation)
 //!
 //! Nested packages use "::" as separator, e.g. $declare_sm${Outer::Inner::Foo}.
 
-use crate::xml::{self, Doc, attr, block_text, kids, trig_list};
+use crate::xml::{self, attr, block_text, kids, trig_list, Doc};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +60,54 @@ pub fn generate_files(text: &str, lang: Language) -> Result<Vec<GeneratedFile>, 
     Ok(out)
 }
 
-fn find_class(doc: &Doc, reference: &str) -> Result<usize, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectKind {
+    Class,
+    Attribute,
+    Operation,
+}
+
+impl ObjectKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Class => "class",
+            Self::Attribute => "package attribute",
+            Self::Operation => "package operation",
+        }
+    }
+}
+
+struct ObjectRef {
+    node: usize,
+    kind: ObjectKind,
+}
+
+fn object_kind(tag: &str) -> Option<ObjectKind> {
+    match tag {
+        "class" => Some(ObjectKind::Class),
+        "attribute" => Some(ObjectKind::Attribute),
+        "operation" => Some(ObjectKind::Operation),
+        _ => None,
+    }
+}
+
+fn package_path_exists(doc: &Doc, parts: &[&str]) -> bool {
+    let mut node = doc.root;
+    for &part in parts {
+        let Some(next) = doc.nodes[node]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| doc.nodes[c].tag == "package" && attr(doc, c, "name") == Some(part))
+        else {
+            return false;
+        };
+        node = next;
+    }
+    true
+}
+
+fn find_object(doc: &Doc, reference: &str) -> Result<ObjectRef, String> {
     let parts: Vec<&str> = reference
         .split("::")
         .map(|s| s.trim())
@@ -69,44 +116,68 @@ fn find_class(doc: &Doc, reference: &str) -> Result<usize, String> {
     if parts.is_empty() {
         return Err("empty object reference".into());
     }
-    let cname = parts[parts.len() - 1];
+    let leaf = parts[parts.len() - 1];
     let want_pkg = &parts[..parts.len() - 1];
+    let mut found = Vec::new();
+
     fn walk(
         doc: &Doc,
         node: usize,
         path: &mut Vec<String>,
         want: &[&str],
-        cname: &str,
-        found: &mut Option<usize>,
+        leaf: &str,
+        found: &mut Vec<ObjectRef>,
     ) {
-        if found.is_some() {
-            return;
-        }
-        for &c in &doc.nodes[node].children {
-            let tag = doc.nodes[c].tag.as_str();
-            if tag == "class" {
-                if attr(doc, c, "name") == Some(cname)
-                    && path.len() == want.len()
-                    && path.iter().zip(want.iter()).all(|(a, b)| a == b)
-                {
-                    *found = Some(c);
-                    return;
-                }
-            } else if tag == "package" {
-                let name = attr(doc, c, "name").unwrap_or("").to_string();
-                path.push(name);
-                walk(doc, c, path, want, cname, found);
-                path.pop();
-                if found.is_some() {
-                    return;
+        if path.len() == want.len() && path.iter().zip(want.iter()).all(|(a, b)| a == b) {
+            for &c in &doc.nodes[node].children {
+                let Some(kind) = object_kind(doc.nodes[c].tag.as_str()) else {
+                    continue;
+                };
+                if attr(doc, c, "name") == Some(leaf) {
+                    found.push(ObjectRef { node: c, kind });
                 }
             }
         }
+        for &c in &doc.nodes[node].children {
+            if doc.nodes[c].tag == "package" {
+                let name = attr(doc, c, "name").unwrap_or("").to_string();
+                path.push(name);
+                walk(doc, c, path, want, leaf, found);
+                path.pop();
+            }
+        }
     }
-    let mut found = None;
-    let mut path = Vec::new();
-    walk(doc, doc.root, &mut path, want_pkg, cname, &mut found);
-    found.ok_or_else(|| format!("no class {}", reference))
+
+    walk(doc, doc.root, &mut Vec::new(), want_pkg, leaf, &mut found);
+    match found.len() {
+        0 => {
+            if package_path_exists(doc, &parts) {
+                Err(format!(
+                    "package {} cannot be declared or defined directly; reference a class, package attribute, or package operation",
+                    reference
+                ))
+            } else {
+                Err(format!("no object {}", reference))
+            }
+        }
+        1 => Ok(found.remove(0)),
+        n => Err(format!(
+            "ambiguous object reference {} ({} matches)",
+            reference, n
+        )),
+    }
+}
+
+fn require_class(object: &ObjectRef, reference: &str) -> Result<usize, String> {
+    if object.kind == ObjectKind::Class {
+        Ok(object.node)
+    } else {
+        Err(format!(
+            "{} is a {}, not a class",
+            reference,
+            object.kind.label()
+        ))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -116,7 +187,27 @@ enum CDirective {
     DeclareSm,
     DefineSm,
     DeclareAo,
-    RemovedDefineAo,
+    DefineAo,
+}
+
+const DIRECTIVE_BANNER_WIDTH: usize = 78;
+
+fn directive_banner(fill: char, prefix: &str, reference: &str) -> String {
+    let label = format!("{}{}}}", prefix, reference);
+    let comment = "// ";
+    let content_width = DIRECTIVE_BANNER_WIDTH - comment.len();
+    let label_width = label.chars().count();
+    if label_width + 2 > content_width {
+        return format!("{comment}{label}");
+    }
+    let padding = content_width - label_width - 2;
+    let left = padding / 2;
+    let right = padding - left;
+    format!(
+        "{comment}{} {label} {}",
+        fill.to_string().repeat(left),
+        fill.to_string().repeat(right)
+    )
 }
 
 fn expand_directives(doc: &Doc, tmpl: &str, lang: Language) -> Result<String, String> {
@@ -124,7 +215,7 @@ fn expand_directives(doc: &Doc, tmpl: &str, lang: Language) -> Result<String, St
         ("$declare_sm${", CDirective::DeclareSm),
         ("$define_sm${", CDirective::DefineSm),
         ("$declare_ao${", CDirective::DeclareAo),
-        ("$define_ao${", CDirective::RemovedDefineAo),
+        ("$define_ao${", CDirective::DefineAo),
         ("$declare${", CDirective::Declare),
         ("$define${", CDirective::Define),
     ];
@@ -150,26 +241,72 @@ fn expand_directives(doc: &Doc, tmpl: &str, lang: Language) -> Result<String, St
             return Err(format!("unterminated {}", prefix.trim_end_matches('{')));
         };
         let reference = after[..end].trim();
-        let cls = find_class(doc, reference)?;
-        let snippet = match lang {
-            Language::C => match kind {
-                CDirective::Declare => gen_c_decl(doc, cls)?,
-                CDirective::Define => gen_c_def(doc, cls)?,
-                CDirective::DeclareSm => gen_c_decl_sm(doc, cls)?,
-                CDirective::DefineSm => gen_c_def(doc, cls)?,
-                CDirective::DeclareAo => gen_c_decl_ao(doc, cls)?,
-                CDirective::RemovedDefineAo => String::new(),
+        let object = find_object(doc, reference)?;
+        let snippet = match kind {
+            CDirective::Declare => match (lang, object.kind) {
+                (Language::C, ObjectKind::Class) => gen_c_decl(doc, object.node)?,
+                (Language::Rust, ObjectKind::Class) => gen_rust_decl(doc, object.node)?,
+                (Language::C, ObjectKind::Attribute) => {
+                    gen_c_package_attribute(doc, object.node, reference, true)?
+                }
+                (Language::C, ObjectKind::Operation) => {
+                    gen_c_package_operation(doc, object.node, reference, true)?
+                }
+                (Language::Rust, ObjectKind::Attribute | ObjectKind::Operation) => String::new(),
             },
-            Language::Rust => match kind {
-                CDirective::Declare => gen_rust_decl(doc, cls)?,
-                CDirective::Define => gen_rust_def_sm(doc, cls)?,
-                CDirective::DeclareSm => String::new(),
-                CDirective::DefineSm => gen_rust_def_sm(doc, cls)?,
-                CDirective::DeclareAo => gen_rust_decl_ao(doc, cls)?,
-                CDirective::RemovedDefineAo => String::new(),
+            CDirective::Define => match (lang, object.kind) {
+                (Language::C, ObjectKind::Class) => gen_c_def_class(doc, object.node)?,
+                (Language::Rust, ObjectKind::Class) => gen_rust_def_class(doc, object.node)?,
+                (Language::C, ObjectKind::Attribute) => {
+                    gen_c_package_attribute(doc, object.node, reference, false)?
+                }
+                (Language::Rust, ObjectKind::Attribute) => {
+                    gen_rust_package_attribute(doc, object.node, reference)?
+                }
+                (Language::C, ObjectKind::Operation) => {
+                    gen_c_package_operation(doc, object.node, reference, false)?
+                }
+                (Language::Rust, ObjectKind::Operation) => {
+                    gen_rust_package_operation(doc, object.node, reference)?
+                }
             },
+            CDirective::DeclareSm => {
+                let cls = require_class(&object, reference)?;
+                match lang {
+                    Language::C => gen_c_decl_sm(doc, cls)?,
+                    Language::Rust => String::new(),
+                }
+            }
+            CDirective::DefineSm => {
+                let cls = require_class(&object, reference)?;
+                match lang {
+                    Language::C => gen_c_def_sm(doc, cls)?,
+                    Language::Rust => gen_rust_def_sm(doc, cls)?,
+                }
+            }
+            CDirective::DeclareAo => {
+                let cls = require_class(&object, reference)?;
+                match lang {
+                    Language::C => gen_c_decl_ao(doc, cls)?,
+                    Language::Rust => gen_rust_decl_ao(doc, cls)?,
+                }
+            }
+            CDirective::DefineAo => {
+                let cls = require_class(&object, reference)?;
+                match lang {
+                    Language::C => gen_c_def_ao(doc, cls)?,
+                    Language::Rust => gen_rust_def_ao(doc, cls)?,
+                }
+            }
         };
-        out.push_str(snippet.trim_end_matches('\n'));
+        let snippet = snippet.trim_end_matches('\n');
+        if !snippet.is_empty() {
+            out.push_str(&directive_banner('v', prefix, reference));
+            out.push('\n');
+            out.push_str(snippet);
+            out.push('\n');
+            out.push_str(&directive_banner('^', prefix, reference));
+        }
         pos += idx + prefix.len() + end + 1;
     }
     Ok(out)
@@ -262,35 +399,30 @@ fn state_has_block(doc: &Doc, s: usize, tag: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn c_struct_members(doc: &Doc, ctx: &ClassCtx, cls: usize) -> Vec<String> {
-    // SM_Hsm member stays at offset 0 so the sm_hsm return macros
-    // (_SM_TRAN / _SM_HIST cast their argument to SM_Hsm *) work with the
-    // container pointer defined by the user prologue.
-    let mut hsm_members: Vec<String> = Vec::new();
+fn c_struct_members(
+    doc: &Doc,
+    ctx: &ClassCtx,
+    cls: usize,
+) -> Result<Vec<String>, String> {
     let mut members: Vec<String> = Vec::new();
     for &c in &doc.nodes[cls].children {
         if doc.nodes[c].tag == "attribute" {
             let an = attr(doc, c, "name").unwrap_or("");
             let ty = attr(doc, c, "type").unwrap_or("int");
+            let context = format!("class {} attribute {}", ctx.name, an);
+            let _ = parse_visibility(doc, c, &context)?;
+            let _ = parse_modifiers(doc, c, &[], &context)?;
             if !an.is_empty() {
-                let line = format!("    {} {};", ty, an);
-                if ty.trim() == "SM_Hsm" {
-                    hsm_members.push(line);
-                } else {
-                    members.push(line);
-                }
+                members.push(format!("    {} {};", ty, an));
             }
         }
     }
-    let mut ordered = hsm_members;
-    ordered.append(&mut members);
-    let mut members = ordered;
     for &s in &ctx.ordered {
         if !kids(doc, s, "history").is_empty() {
             members.push(format!("    SM_StatePtr hist_{};", state_name(doc, s)));
         }
     }
-    members
+    Ok(members)
 }
 
 fn c_evt_type(doc: &Doc, sc: Option<usize>, class_name: &str) -> String {
@@ -307,12 +439,20 @@ fn c_evt_type(doc: &Doc, sc: Option<usize>, class_name: &str) -> String {
 fn gen_c_decl_ao(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let name = &ctx.name;
+    let _ = parse_visibility(doc, cls, &format!("class {}", name))?;
     let mut out = format!("typedef struct {} {{\n", name);
-    for m in c_struct_members(doc, &ctx, cls) {
+    for m in c_struct_members(doc, &ctx, cls)? {
         out.push_str(&m);
         out.push('\n');
     }
     out.push_str(&format!("}} {};\n", name));
+    let operations = class_operations(doc, cls);
+    if !operations.is_empty() {
+        out.push('\n');
+        for op in operations {
+            out.push_str(&gen_c_class_operation(doc, name, op, true)?);
+        }
+    }
     Ok(out)
 }
 
@@ -373,6 +513,125 @@ fn gen_c_decl(doc: &Doc, cls: usize) -> Result<String, String> {
     Ok(out)
 }
 
+fn class_operations(doc: &Doc, cls: usize) -> Vec<usize> {
+    doc.nodes[cls]
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| doc.nodes[c].tag == "operation")
+        .collect()
+}
+
+fn class_operation_params(
+    doc: &Doc,
+    node: usize,
+    reference: &str,
+    receiver_name: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let params = operation_params(doc, node, reference)?;
+    if params.iter().any(|(name, _)| name == receiver_name) {
+        return Err(format!(
+            "class operation {} parameter name '{}' conflicts with receiver",
+            reference, receiver_name
+        ));
+    }
+    Ok(params)
+}
+
+fn gen_c_class_operation(
+    doc: &Doc,
+    class_name: &str,
+    op: usize,
+    declare: bool,
+) -> Result<String, String> {
+    let op_name = attr(doc, op, "name").unwrap_or("").trim();
+    if op_name.is_empty() {
+        return Err(format!(
+            "class {} has an operation with empty name",
+            class_name
+        ));
+    }
+    let reference = format!("{}::{}", class_name, op_name);
+    let return_type = attr(doc, op, "type")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("void");
+    let modifiers = parse_modifiers(doc, op, &["const", "inline"], &reference)?;
+    let visible = parse_visibility(doc, op, &reference)?;
+
+    let mut specifiers = Vec::new();
+    if !visible {
+        specifiers.push("static");
+    }
+    if modifiers.is_inline {
+        specifiers.push("inline");
+    }
+
+    let params = class_operation_params(doc, op, &reference, "me")?;
+    let mut param_list = vec![if modifiers.is_const {
+        format!("{} const * const me", class_name)
+    } else {
+        format!("{} * const me", class_name)
+    }];
+    for (name, ty) in params {
+        param_list.push(format!("{} {}", ty, name));
+    }
+    let params = param_list.join(", ");
+
+    let mut head = String::new();
+    for specifier in specifiers {
+        head.push_str(&specifier);
+        head.push(' ');
+    }
+    head.push_str(return_type);
+    head.push(' ');
+    head.push_str(class_name);
+    head.push('_');
+    head.push_str(op_name);
+    head.push('(');
+    head.push_str(&params);
+    head.push(')');
+
+    if declare {
+        head.push_str(";\n");
+        return Ok(head);
+    }
+
+    let code = block_text(doc, op, "code").unwrap_or_default();
+    if code.trim().is_empty() {
+        return Err(format!(
+            "class operation {} has no <code> definition",
+            reference
+        ));
+    }
+    let mut out = head;
+    out.push_str(" {\n");
+    push_code(&mut out, &code, "    ");
+    out.push_str("}\n");
+    Ok(out)
+}
+
+fn gen_c_def_ao(doc: &Doc, cls: usize) -> Result<String, String> {
+    let ctx = build_ctx(doc, cls)?;
+    let mut out = String::new();
+    for op in class_operations(doc, cls) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&gen_c_class_operation(doc, &ctx.name, op, false)?);
+    }
+    Ok(out)
+}
+
+fn gen_c_def_class(doc: &Doc, cls: usize) -> Result<String, String> {
+    let mut out = gen_c_def_ao(doc, cls)?;
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&gen_c_def_sm(doc, cls)?);
+    Ok(out)
+}
+
 fn push_code(out: &mut String, code: &str, indent: &str) {
     for line in code.lines() {
         if line.trim().is_empty() {
@@ -383,6 +642,290 @@ fn push_code(out: &mut String, code: &str, indent: &str) {
             out.push('\n');
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Modifiers {
+    is_const: bool,
+    is_mut: bool,
+    is_inline: bool,
+}
+
+/// `public` is the default; `private` is the only explicit non-public value.
+/// Visibility is the sole owner of access/linkage decisions.
+fn parse_visibility(doc: &Doc, node: usize, context: &str) -> Result<bool, String> {
+    match attr(doc, node, "visibility").map(str::trim) {
+        None | Some("") | Some("public") => Ok(true),
+        Some("private") => Ok(false),
+        Some(other) => Err(format!(
+            "invalid visibility `{other}` on {context}; expected `public` or `private`"
+        )),
+    }
+}
+
+/// Modifiers are a closed semantic vocabulary, never raw language keywords.
+/// Unsupported or conflicting words are rejected instead of passed through.
+fn parse_modifiers(
+    doc: &Doc,
+    node: usize,
+    allowed: &[&str],
+    context: &str,
+) -> Result<Modifiers, String> {
+    let raw = attr(doc, node, "modifiers").unwrap_or("");
+    let mut out = Modifiers::default();
+    for word in raw.split_whitespace() {
+        if !allowed.contains(&word) {
+            let allowed_text = if allowed.is_empty() {
+                "(none)".to_string()
+            } else {
+                allowed.join(", ")
+            };
+            return Err(format!(
+                "modifier `{word}` is not supported on {context}; allowed: {allowed_text}"
+            ));
+        }
+        match word {
+            "const" => out.is_const = true,
+            "mut" => out.is_mut = true,
+            "inline" => out.is_inline = true,
+            _ => unreachable!(),
+        }
+    }
+    if out.is_const && out.is_mut {
+        return Err(format!(
+            "conflicting modifiers `const` and `mut` on {context}"
+        ));
+    }
+    Ok(out)
+}
+
+fn operation_params(
+    doc: &Doc,
+    node: usize,
+    reference: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let mut params = Vec::new();
+    for p in kids(doc, node, "param") {
+        let name = attr(doc, p, "name").unwrap_or("").trim();
+        let ty = attr(doc, p, "type").unwrap_or("").trim();
+        if name.is_empty() || ty.is_empty() {
+            return Err(format!(
+                "operation {} has a parameter with missing name or type",
+                reference
+            ));
+        }
+        params.push((name.to_string(), ty.to_string()));
+    }
+    Ok(params)
+}
+
+fn gen_c_package_attribute(
+    doc: &Doc,
+    node: usize,
+    reference: &str,
+    declare: bool,
+) -> Result<String, String> {
+    let name = attr(doc, node, "name").unwrap_or("").trim();
+    if name.is_empty() {
+        return Err(format!("package attribute {} has empty name", reference));
+    }
+    let ty = attr(doc, node, "type")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("int");
+    let modifiers = parse_modifiers(doc, node, &["const", "mut"], reference)?;
+    let visible = parse_visibility(doc, node, reference)?;
+
+    let mut specifiers = Vec::new();
+    if !visible {
+        specifiers.push("static");
+    } else if declare {
+        specifiers.push("extern");
+    }
+    if modifiers.is_const {
+        specifiers.push("const");
+    }
+
+    let mut out = String::new();
+    for specifier in specifiers {
+        out.push_str(specifier);
+        out.push(' ');
+    }
+    out.push_str(ty);
+    out.push(' ');
+    out.push_str(name);
+    if !declare {
+        if let Some(init) = block_text(doc, node, "code")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(" = ");
+            out.push_str(&init);
+        }
+    }
+    out.push_str(";\n");
+    Ok(out)
+}
+
+fn gen_c_package_operation(
+    doc: &Doc,
+    node: usize,
+    reference: &str,
+    declare: bool,
+) -> Result<String, String> {
+    let name = attr(doc, node, "name").unwrap_or("").trim();
+    if name.is_empty() {
+        return Err(format!("package operation {} has empty name", reference));
+    }
+    let return_type = attr(doc, node, "type")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("void");
+    let modifiers = parse_modifiers(doc, node, &["inline"], reference)?;
+    let visible = parse_visibility(doc, node, reference)?;
+
+    let mut specifiers = Vec::new();
+    if !visible {
+        specifiers.push("static");
+    }
+    if modifiers.is_inline {
+        specifiers.push("inline");
+    }
+
+    let params = operation_params(doc, node, reference)?;
+    let params = if params.is_empty() {
+        "void".to_string()
+    } else {
+        params
+            .into_iter()
+            .map(|(name, ty)| format!("{} {}", ty, name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mut head = String::new();
+    for specifier in specifiers {
+        head.push_str(specifier);
+        head.push(' ');
+    }
+    head.push_str(return_type);
+    head.push(' ');
+    head.push_str(name);
+    head.push('(');
+    head.push_str(&params);
+    head.push(')');
+
+    if declare {
+        head.push_str(";\n");
+        return Ok(head);
+    }
+
+    let code = block_text(doc, node, "code").unwrap_or_default();
+    if code.trim().is_empty() {
+        return Err(format!(
+            "package operation {} has no <code> definition",
+            reference
+        ));
+    }
+    let mut out = head;
+    out.push_str(" {\n");
+    push_code(&mut out, &code, "    ");
+    out.push_str("}\n");
+    Ok(out)
+}
+
+fn gen_rust_package_attribute(doc: &Doc, node: usize, reference: &str) -> Result<String, String> {
+    let name = attr(doc, node, "name").unwrap_or("").trim();
+    if name.is_empty() {
+        return Err(format!("package attribute {} has empty name", reference));
+    }
+    let ty = attr(doc, node, "type").unwrap_or("").trim();
+    if ty.is_empty() {
+        return Err(format!(
+            "package attribute {} has empty type for Rust",
+            reference
+        ));
+    }
+    let init = block_text(doc, node, "code")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "package attribute {} has no <code> initializer for Rust",
+                reference
+            )
+        })?;
+    let visible = parse_visibility(doc, node, reference)?;
+    let modifiers = parse_modifiers(doc, node, &["const", "mut"], reference)?;
+    let keyword = if modifiers.is_const {
+        "const"
+    } else if modifiers.is_mut {
+        "static mut"
+    } else {
+        "static"
+    };
+    let mut out = String::new();
+    if visible {
+        out.push_str("pub ");
+    }
+    out.push_str(keyword);
+    out.push(' ');
+    out.push_str(name);
+    out.push_str(": ");
+    out.push_str(ty);
+    out.push_str(" = ");
+    out.push_str(&init);
+    out.push_str(";\n");
+    Ok(out)
+}
+
+fn gen_rust_package_operation(doc: &Doc, node: usize, reference: &str) -> Result<String, String> {
+    let name = attr(doc, node, "name").unwrap_or("").trim();
+    if name.is_empty() {
+        return Err(format!("package operation {} has empty name", reference));
+    }
+    let params = operation_params(doc, node, reference)?;
+    let params = params
+        .into_iter()
+        .map(|(name, ty)| format!("{}: {}", name, ty))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let return_type = attr(doc, node, "type").unwrap_or("").trim();
+    let return_suffix = if return_type.is_empty() || return_type == "void" {
+        String::new()
+    } else {
+        format!(" -> {}", return_type)
+    };
+    let code = block_text(doc, node, "code").unwrap_or_default();
+    if code.trim().is_empty() {
+        return Err(format!(
+            "package operation {} has no <code> definition",
+            reference
+        ));
+    }
+    let visible = parse_visibility(doc, node, reference)?;
+    let modifiers = parse_modifiers(doc, node, &["const", "inline"], reference)?;
+
+    let mut out = String::new();
+    if modifiers.is_inline {
+        out.push_str("#[inline]\n");
+    }
+    if visible {
+        out.push_str("pub ");
+    }
+    if modifiers.is_const {
+        out.push_str("const ");
+    }
+    out.push_str("fn ");
+    out.push_str(name);
+    out.push('(');
+    out.push_str(&params);
+    out.push(')');
+    out.push_str(&return_suffix);
+    out.push_str(" {\n");
+    push_code(&mut out, &code, "    ");
+    out.push_str("}\n");
+    Ok(out)
 }
 
 fn push_guard(out: &mut String, head: &str, guard: &str, indent: &str) {
@@ -509,7 +1052,7 @@ fn push_prologue(out: &mut String, doc: &Doc, node: usize, indent: &str) {
     }
 }
 
-fn gen_c_def(doc: &Doc, cls: usize) -> Result<String, String> {
+fn gen_c_def_sm(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let name = &ctx.name;
     let sc = ctx
@@ -716,13 +1259,26 @@ fn gen_rust_decl_ao(doc: &Doc, cls: usize) -> Result<String, String> {
     let ctx = build_ctx(doc, cls)?;
     let name = &ctx.name;
     let cname = name;
-    let mut out = format!("pub struct {} {{\n", cname);
+    let class_visible = parse_visibility(doc, cls, &format!("class {}", name))?;
+    let mut out = format!(
+        "{}struct {} {{\n",
+        if class_visible { "pub " } else { "" },
+        cname
+    );
     for &c in &doc.nodes[cls].children {
         if doc.nodes[c].tag == "attribute" {
             let an = attr(doc, c, "name").unwrap_or("");
             let ty = attr(doc, c, "type").unwrap_or("");
-            if !an.is_empty() && ty.trim() != "SM_Hsm" {
-                out.push_str(&format!("    {}: {},\n", an, ty));
+            let context = format!("class {} attribute {}", name, an);
+            let visible = parse_visibility(doc, c, &context)?;
+            let _ = parse_modifiers(doc, c, &[], &context)?;
+            if !an.is_empty() {
+                out.push_str(&format!(
+                    "    {}{}: {},\n",
+                    if visible { "pub " } else { "" },
+                    an,
+                    ty
+                ));
             }
         }
     }
@@ -1011,6 +1567,79 @@ fn gen_rust_def_sm(doc: &Doc, cls: usize) -> Result<String, String> {
         }
         out.push_str("    }\n}\n\n");
     }
+    Ok(out)
+}
+
+fn gen_rust_def_ao(doc: &Doc, cls: usize) -> Result<String, String> {
+    let ctx = build_ctx(doc, cls)?;
+    let class_name = &ctx.name;
+    let operations = class_operations(doc, cls);
+    if operations.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = format!("impl {} {{\n", class_name);
+    for op in operations {
+        let op_name = attr(doc, op, "name").unwrap_or("").trim();
+        if op_name.is_empty() {
+            return Err(format!(
+                "class {} has an operation with empty name",
+                class_name
+            ));
+        }
+        let reference = format!("{}::{}", class_name, op_name);
+        let params = class_operation_params(doc, op, &reference, "me")?;
+        let code = block_text(doc, op, "code").unwrap_or_default();
+        if code.trim().is_empty() {
+            return Err(format!(
+                "class operation {} has no <code> definition",
+                reference
+            ));
+        }
+        let return_type = attr(doc, op, "type").unwrap_or("").trim();
+        let return_suffix = if return_type.is_empty() || return_type == "void" {
+            String::new()
+        } else {
+            format!(" -> {}", return_type)
+        };
+        let visible = parse_visibility(doc, op, &reference)?;
+        let modifiers = parse_modifiers(doc, op, &["const", "inline"], &reference)?;
+        if modifiers.is_inline {
+            out.push_str("    #[inline]\n");
+        }
+        out.push_str("    ");
+        if visible {
+            out.push_str("pub ");
+        }
+        out.push_str("fn ");
+        out.push_str(op_name);
+        out.push('(');
+        if modifiers.is_const {
+            out.push_str(&format!("me: &{}", class_name));
+        } else {
+            out.push_str(&format!("me: &mut {}", class_name));
+        }
+        for (name, ty) in params {
+            out.push_str(", ");
+            out.push_str(&name);
+            out.push_str(": ");
+            out.push_str(&ty);
+        }
+        out.push(')');
+        out.push_str(&return_suffix);
+        out.push_str(" {\n");
+        push_code(&mut out, &code, "        ");
+        out.push_str("    }\n");
+    }
+    out.push_str("}\n");
+    Ok(out)
+}
+
+fn gen_rust_def_class(doc: &Doc, cls: usize) -> Result<String, String> {
+    let mut out = gen_rust_def_ao(doc, cls)?;
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&gen_rust_def_sm(doc, cls)?);
     Ok(out)
 }
 

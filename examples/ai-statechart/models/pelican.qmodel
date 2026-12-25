@@ -19,7 +19,7 @@ duration, then pedestrians get WALK, then a flashing DON'T WALK.
 
     <attribute name="flashCtr" type="uint8_t" visibility="private"/>
 
-    <attribute name="CARS_GREEN_MIN_TOUT" type="uint16_t" visibility="public" modifiers="static const">
+    <attribute name="CARS_GREEN_MIN_TOUT" type="uint16_t" visibility="private" modifiers="const">
     <doc><![CDATA[
 Minimum green time for cars [ticks].
     ]]></doc>

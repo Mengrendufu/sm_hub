@@ -559,7 +559,7 @@ pub(crate) fn attr_order(tag: &str) -> &'static [&'static str] {
     match tag {
         "model" => &["format", "framework", "codegen"],
         "package" => &["name"],
-        "class" => &["name", "super"],
+        "class" => &["name", "super", "visibility"],
         "attribute" => &["name", "type", "visibility", "modifiers"],
         "operation" => &["name", "type", "visibility", "modifiers"],
         "param" => &["name", "type"],

@@ -22,11 +22,14 @@ pub enum WindowSessionEvt {
     FINALIZE_SIG,
 }
 
+// vvvvvvvvvvvvvvv $declare_ao${PrivateHsm::WindowSessionCtx} vvvvvvvvvvvvvvvv
 pub struct WindowSessionCtx {
     phase: WindowPhase,
     effects: Vec<WindowEffect>,
 }
+// ^^^^^^^^^^^^^^^ $declare_ao${PrivateHsm::WindowSessionCtx} ^^^^^^^^^^^^^^^^
 
+// vvvvvvvvvvvvvvvv $define_sm${PrivateHsm::WindowSessionCtx} vvvvvvvvvvvvvvvv
 impl HsmTrait for WindowSessionCtx {
     type Event = WindowSessionEvt;
 
@@ -123,6 +126,7 @@ fn WindowSessionCtx_closed_(me: &mut WindowSessionCtx, event: &WindowSessionEvt)
         _ => HsmStateRet::SM_SUPER,
     }
 }
+// ^^^^^^^^^^^^^^^^ $define_sm${PrivateHsm::WindowSessionCtx} ^^^^^^^^^^^^^^^^
 
 pub struct WindowSessionHsm {
     hsm: Hsm<WindowSessionCtx>,

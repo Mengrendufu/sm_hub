@@ -31,11 +31,14 @@ pub enum InputContextEvt {
     DISMISS_SIG,
 }
 
+// vvvvvvvvvvvvvvvv $declare_ao${PrivateHsm::InputContextCtx} vvvvvvvvvvvvvvvv
 pub struct InputContextCtx {
     phase: InputPhase,
     effects: Vec<InputEffect>,
 }
+// ^^^^^^^^^^^^^^^^ $declare_ao${PrivateHsm::InputContextCtx} ^^^^^^^^^^^^^^^^
 
+// vvvvvvvvvvvvvvvv $define_sm${PrivateHsm::InputContextCtx} vvvvvvvvvvvvvvvvv
 impl HsmTrait for InputContextCtx {
     type Event = InputContextEvt;
 
@@ -188,6 +191,7 @@ fn InputContextCtx_modal_(me: &mut InputContextCtx, event: &InputContextEvt) -> 
         _ => HsmStateRet::SM_SUPER,
     }
 }
+// ^^^^^^^^^^^^^^^^ $define_sm${PrivateHsm::InputContextCtx} ^^^^^^^^^^^^^^^^^
 
 pub struct InputContextHsm {
     hsm: Hsm<InputContextCtx>,

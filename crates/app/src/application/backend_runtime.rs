@@ -356,6 +356,10 @@ impl CommandRouter {
             self.codegen.record_failure(&error);
             return Err(error);
         };
+        if let Err(error) = self.document.ensure_codegen_stamp() {
+            self.codegen.record_failure(&error);
+            return Err(error);
+        }
         let Some(language) = self.document.codegen_language() else {
             let error = "code generation language is unavailable".to_string();
             self.codegen.record_failure(&error);

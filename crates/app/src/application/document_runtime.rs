@@ -156,6 +156,25 @@ impl DocumentRuntime {
         self.commit_field(root, ModelEditKind::Attribute("codegen"), language.label())
     }
 
+    /// Ensure a persisted qmodel carries an explicit `codegen` stamp. Older
+    /// models may omit the attribute and rely on the Rust default; stamping
+    /// makes the effective language visible in the authoritative text.
+    pub fn ensure_codegen_stamp(&mut self) -> Result<(), String> {
+        if self.format() != Some(ModelFormat::QModel) {
+            return Ok(());
+        }
+        let Some(ParsedModel::QModel(doc)) = self.parsed.as_ref() else {
+            return Ok(());
+        };
+        if qxml::attr(doc, doc.root, "codegen").is_some() {
+            return Ok(());
+        }
+        let language = self
+            .codegen_language()
+            .unwrap_or(CodegenLanguage::Rust);
+        self.set_codegen_language(language)
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -971,6 +990,7 @@ impl DocumentRuntime {
         if self.save_transaction.phase() != SavePhase::Idle {
             return self.save_error("save transaction already in progress".to_string());
         }
+        self.ensure_codegen_stamp()?;
 
         let effects = self
             .save_transaction
@@ -1018,6 +1038,7 @@ impl DocumentRuntime {
         if self.save_transaction.phase() != SavePhase::Idle {
             return self.save_error("save transaction already in progress".to_string());
         }
+        self.ensure_codegen_stamp()?;
 
         let effects = self
             .save_transaction

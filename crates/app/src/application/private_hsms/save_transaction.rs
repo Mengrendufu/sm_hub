@@ -30,11 +30,14 @@ pub enum SaveTransactionEvt {
     COMMIT_FAILED_SIG,
 }
 
+// vvvvvvvvvvvvvv $declare_ao${PrivateHsm::SaveTransactionCtx} vvvvvvvvvvvvvvv
 pub struct SaveTransactionCtx {
     phase: SavePhase,
     effects: Vec<SaveEffect>,
 }
+// ^^^^^^^^^^^^^^ $declare_ao${PrivateHsm::SaveTransactionCtx} ^^^^^^^^^^^^^^^
 
+// vvvvvvvvvvvvvvv $define_sm${PrivateHsm::SaveTransactionCtx} vvvvvvvvvvvvvvv
 impl HsmTrait for SaveTransactionCtx {
     type Event = SaveTransactionEvt;
 
@@ -142,6 +145,7 @@ fn SaveTransactionCtx_finalizing_(me: &mut SaveTransactionCtx, event: &SaveTrans
         _ => HsmStateRet::SM_SUPER,
     }
 }
+// ^^^^^^^^^^^^^^^ $define_sm${PrivateHsm::SaveTransactionCtx} ^^^^^^^^^^^^^^^
 
 pub struct SaveTransactionHsm {
     hsm: Hsm<SaveTransactionCtx>,
